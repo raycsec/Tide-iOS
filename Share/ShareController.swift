@@ -42,7 +42,7 @@ struct ShareRoot:View {
                 }.padding().navigationTitle("拾流").navigationBarTitleDisplayMode(.inline)
                     .toolbar{ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark",action:done)}}
             }
-        }.task{await load()}
+        }.tint(.tide).task{await load()}
     }
     func load() async {
         guard localIDs.isEmpty else{return}
@@ -59,6 +59,6 @@ struct ShareRoot:View {
                 }
             }
         }
-        status="分享内容里没有可识别的链接。"
+        status=tr("分享内容里没有可识别的链接。")
     }
 }

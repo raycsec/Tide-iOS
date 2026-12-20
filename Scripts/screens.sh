@@ -1,26 +1,44 @@
 #!/bin/bash
 set -euo pipefail
-UDID=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"];print(next(d["udid"] for runtime,rows in devices.items() for d in rows if "iOS-27" in runtime and d["name"]=="iPhone 18 Pro"))')
-xcrun simctl boot "$UDID" || true
-xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$UDID" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -quiet build
-xcrun simctl bootstatus "$UDID" -b
+xcrun simctl list devices available --json > build/devices.json
+pick() {
+  python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; print(next(d["udid"] for rt,rows in all.items() for d in rows if "iOS-27" in rt and d["name"]==sys.argv[1]))' "$1"
+}
+PHONE=$(pick "iPhone 18 Pro")
+DUO=$(pick "iPhone Duo")
 bundle=app.raycsec.tide
-xcrun simctl install "$UDID" build/Simulator/Build/Products/Debug-iphonesimulator/Tide.app
-xcrun simctl privacy "$UDID" grant photos-add "$bundle" || true
-xcrun simctl privacy "$UDID" grant photos "$bundle" || true
-xcrun simctl launch "$UDID" "$bundle" -TideUITest
-data=$(xcrun simctl get_app_container "$UDID" "$bundle" data)
-sleep 4
-xcrun simctl io "$UDID" screenshot out/Tide.png
-sleep 3
-xcrun simctl io "$UDID" screenshot out/Downloads.png
-sleep 5
-xcrun simctl io "$UDID" screenshot out/Preview.png
-for t in $(seq 1 25); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
-echo >> out/Build.txt
-if test -f "$data/Documents/res.txt"; then
-  cat "$data/Documents/res.txt" | tee -a out/Build.txt
-else
-  echo "Simulator probe did not finish" | tee -a out/Build.txt
-fi
-xcrun simctl terminate "$UDID" "$bundle" || true
+boot() {
+  xcrun simctl boot "$1" || true
+}
+install() {
+  xcrun simctl bootstatus "$1" -b
+  xcrun simctl install "$1" build/Simulator/Build/Products/Debug-iphonesimulator/Tide.app
+  xcrun simctl privacy "$1" grant photos-add "$bundle" || true
+  xcrun simctl privacy "$1" grant photos "$bundle" || true
+}
+shot() {
+  device=$1; language=$2; style=$3; flag=$4; name=$5
+  xcrun simctl ui "$device" appearance "$style"
+  xcrun simctl launch --terminate-running-process "$device" "$bundle" -TideUITest "$flag" -AppleLanguages "($language)"
+  sleep 4
+  xcrun simctl io "$device" screenshot "out/$name.png"
+}
+boot "$PHONE"
+xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -quiet build
+install "$PHONE"
+shot "$PHONE" zh-Hans light -URLProbe Tide
+data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
+for t in $(seq 1 32); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
+if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
+shot "$PHONE" zh-Hans dark -HomeProbe Night
+shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
+shot "$PHONE" zh-Hans light -PreviewProbe Preview
+shot "$PHONE" zh-Hans light -HistoryProbe History
+shot "$PHONE" en dark -ConfigProbe Settings
+xcrun simctl shutdown "$PHONE" || true
+boot "$DUO"
+install "$DUO"
+shot "$DUO" en light -HomeProbe Duo
+shot "$DUO" zh-Hant dark -GalleryProbe DuoGallery
+shot "$DUO" zh-Hant dark -HomeProbe DuoNight
+xcrun simctl shutdown "$DUO" || true

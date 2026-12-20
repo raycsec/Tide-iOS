@@ -8,8 +8,8 @@ settings:
     SDKROOT: iphoneos
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.1"
+    CURRENT_PROJECT_VERSION: "2"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -20,7 +20,7 @@ targets:
   Tide:
     type: application
     platform: iOS
-    sources: [App, Shared]
+    sources: [App, Shared, Resources]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide
@@ -35,7 +35,10 @@ targets:
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortraitUpsideDown]
+        UIBackgroundModes: [processing]
+        BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).finalize"]
+        CFBundleLocalizations: [zh-Hans, zh-Hant, en]
         NSPhotoLibraryAddUsageDescription: 将你选中的图片和视频添加到系统相册。
         NSSupportsLiveActivities: true
         UIFileSharingEnabled: true
@@ -55,7 +58,7 @@ targets:
   TideActivity:
     type: app-extension
     platform: iOS
-    sources: [Widget, Shared/ActivityModel.swift]
+    sources: [Widget, Shared/ActivityModel.swift, Shared/Language.swift, Resources]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide.activity
@@ -72,7 +75,7 @@ targets:
   TideShare:
     type: app-extension
     platform: iOS
-    sources: [Share, Shared]
+    sources: [Share, Shared, Resources]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide.share

@@ -1,0 +1,140 @@
+import SwiftUI
+import UIKit
+import ImageIO
+
+extension Color {
+    static func adaptive(_ day:UInt32,_ night:UInt32)->Color {
+        Color(uiColor:UIColor { traits in
+            let c=traits.userInterfaceStyle == .dark ? night:day
+            return UIColor(red:CGFloat(c>>16)/255,green:CGFloat((c>>8)&255)/255,blue:CGFloat(c&255)/255,alpha:1)
+        })
+    }
+    static let tide=adaptive(0x404BDA,0xADB6FF)
+    static let canvas=adaptive(0xF3F5FA,0x0D0F16)
+    static let surface=adaptive(0xFFFFFF,0x191C26)
+    static let well=adaptive(0xF1F3FA,0x252938)
+    static let action=adaptive(0x434EDB,0xABB4FF)
+    static let onAction=adaptive(0xFFFFFF,0x101439)
+    static let soft=adaptive(0xE9ECFF,0x2A3053)
+}
+struct TideBackground:View {
+    var body:some View { Color.canvas.ignoresSafeArea() }
+}
+extension View {
+    func panel()->some View {
+        padding(18).background(Color.surface,in:.rect(cornerRadius:24))
+    }
+}
+struct ActionStyle:ButtonStyle {
+    var primary:Bool=false
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration:Configuration)->some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .symbolRenderingMode(.monochrome)
+            .lineLimit(1).minimumScaleFactor(0.72)
+            .padding(.horizontal,9)
+            .frame(maxWidth:.infinity,minHeight:52)
+            .foregroundStyle(primary ? Color.onAction:Color.tide)
+            .background(primary ? Color.action:Color.soft,in:.rect(cornerRadius:16))
+            .contentShape(.rect(cornerRadius:16))
+            .opacity(!enabled ? 0.5:configuration.isPressed ? 0.72:1)
+    }
+}
+struct SiteBadge:View {
+    let site:Site
+    var glyph:String {
+        switch site {
+        case .red:return "book.closed"
+        case .bili:return "play.tv"
+        case .douyin:return "music.note"
+        case .weibo:return "antenna.radiowaves.left.and.right"
+        case .youtube:return "play.rectangle"
+        case .web:return "globe"
+        }
+    }
+    var body:some View {
+        Image(systemName:glyph).font(.title3.weight(.medium)).foregroundStyle(Color.tide)
+            .frame(width:36,height:36).accessibilityHidden(true)
+    }
+}
+
+actor ImagePipeline {
+    static let shared=ImagePipeline()
+    private let cache=NSCache<NSString,UIImage>()
+    private var flights=[String:Task<UIImage?,Never>]()
+    private let network:URLSession
+    init(){
+        #if MAIN_APP
+        cache.totalCostLimit=64*1024*1024
+        #else
+        cache.totalCostLimit=16*1024*1024
+        #endif
+        let config=URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost=4
+        config.timeoutIntervalForRequest=12
+        network=URLSession(configuration:config)
+    }
+    func load(_ url:URL,site:Site,pixels:Int)async->UIImage? {
+        let key=url.absoluteString+"#"+String(pixels)
+        if let value=cache.object(forKey:key as NSString){return value}
+        if let task=flights[key]{return await task.value}
+        let connection=network
+        let task=Task.detached(priority:.utility){() -> UIImage? in
+            do {
+                let source:CGImageSource?
+                var temporary:URL?
+                defer {if let url=temporary {try? FileManager.default.removeItem(at:url)}}
+                if url.isFileURL {source=CGImageSourceCreateWithURL(url as CFURL,nil)}
+                else {
+                    let (file,response)=try await connection.download(for:Resolver.request(url,site:site))
+                    temporary=file
+                    guard let http=response as? HTTPURLResponse,(200...299).contains(http.statusCode) else{return nil}
+                    source=CGImageSourceCreateWithURL(file as CFURL,nil)
+                }
+                guard let source=source else{return nil}
+                let options:[CFString:Any]=[kCGImageSourceCreateThumbnailFromImageAlways:true,
+                    kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceShouldCacheImmediately:true,
+                    kCGImageSourceThumbnailMaxPixelSize:pixels]
+                guard let thumb=CGImageSourceCreateThumbnailAtIndex(source,0,options as CFDictionary) else{return nil}
+                return UIImage(cgImage:thumb)
+            } catch {return nil}
+        }
+        flights[key]=task
+        let img=await task.value
+        flights[key]=nil
+        if let img=img,let cg=img.cgImage{cache.setObject(img,forKey:key as NSString,cost:cg.bytesPerRow*cg.height)}
+        return img
+    }
+    func fetch(_ urls:[URL],site:Site,full:Bool)async->UIImage? {
+        var seen=Set<URL>()
+        for url in urls where seen.insert(url).inserted {
+            let retries=max(0,min(3,Space.defaults.object(forKey:"retries") as? Int ?? 2))
+            for n in 0...retries {
+                if Task.isCancelled {return nil}
+                if let result=await load(url,site:site,pixels:full ? 2880:640){return result}
+                if n<retries {try? await Task.sleep(for:.milliseconds(300*(n+1)))}
+            }
+        }
+        return nil
+    }
+}
+struct Thumb:View {
+    let url:URL?
+    let site:Site
+    var fallback:URL?=nil
+    @State private var image:UIImage?
+    @State private var failed=false
+    var body:some View {
+        Color.well.overlay {
+            if let image=image {Image(uiImage:image).resizable().scaledToFill()}
+            else if failed || url==nil {SiteBadge(site:site)}
+            else {ProgressView()}
+        }.clipped().task(id:url) {
+            image=nil;failed=false
+            let img=await ImagePipeline.shared.fetch([url,fallback].compactMap{$0},site:site,full:false)
+            guard !Task.isCancelled else{return}
+            image=img;failed=img==nil
+        }
+    }
+}

@@ -56,3 +56,15 @@ func checkParts() throws {
 }
 try checkParts()
 print("PASS: 2/4/6/8-way segment recombination")
+let yt=URL(string:"https://youtu.be/aaaaaaaaaaa")!
+precondition(YouTubeSource.canonical(yt)?.absoluteString=="https://www.youtube.com/watch?v=aaaaaaaaaaa")
+let testVideo=try YouTubeSource.extract(.init(url:yt,body:#"ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"Demo"},"streamingData":{"formats":[{"url":"https://r1.googlevideo.com/sample","mimeType":"video/mp4","fps":30,"width":1280,"height":720},{"signatureCipher":"unused","mimeType":"video/mp4","fps":120}],"adaptiveFormats":[{"url":"https://r1.googlevideo.com/picture","mimeType":"video/mp4","fps":60,"width":1920,"height":1080},{"url":"https://r1.googlevideo.com/sound","mimeType":"audio/mp4"}]}}"#))
+precondition(testVideo.videos.count==2 && testVideo.videos.last?.fps==60 && testVideo.videos.last?.audio.count==1)
+let formats:[Object]=["30000/1001","60","120"].map{["width":1920,"height":1080,"frameRate":$0,"baseUrl":"https://media.example.com/movie.mp4","codecs":"avc1"]}
+let allTracks=Resolver.biliPost(url:url,info:[:],play:["dash":["video":formats]])
+precondition(allTracks.videos.count==3 && allTracks.videos.contains{$0.fpsLabel=="29.97 fps"})
+let rangeHTTP=HTTPURLResponse(url:url,statusCode:206,httpVersion:nil,headerFields:["Content-Range":"bytes 0-0/8712345","Content-Length":"1"])!
+precondition(SizeHeader.length(rangeHTTP)==8712345)
+let jsonSource=ExpandedWeb.extract(page(#"<script type="application/ld+json">{"@type":"VideoObject","contentUrl":"https://media.example.com/film.mp4","name":"Test","fps":24}</script><img srcset="/first.jpg 360w, /second.jpg 2000w">"#),site:.web)
+precondition(jsonSource.videos.count==1 && jsonSource.videos.first?.fps==24 && jsonSource.images.first?.urls.first?.lastPathComponent=="second.jpg")
+print("PASS: direct YouTube, DASH, format identity, frame rates, byte ranges and generic web media")

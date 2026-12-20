@@ -43,7 +43,7 @@ struct LiveImport:Decodable,Identifiable {
                 guard let motion=entry.motion,(1...3).contains(motion.count) else{throw Problem("实况视频轨缺失，请重新解析。")}
                 r.motion=try motion.map{try validated($0,video:true)}
                 r.motionMillis=max(0,min(entry.duration ?? 0,90000))
-                r.tag=r.motionMillis>0 ? String(format:"%.1f 秒",Double(r.motionMillis)/1000):"实况"
+                r.tag=r.motionMillis>0 ? String(format:tr("%.1f 秒"),Double(r.motionMillis)/1000):"实况"
             }
             return r
         }

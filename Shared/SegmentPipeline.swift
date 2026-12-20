@@ -48,7 +48,7 @@ extension Transfers {
         } catch {fallback(t);return}
         plan.pieces[part].done=true;plan.pieces[part].bytes=size
         t.plan=plan
-        t.message="并行下载 · \(plan.pieces.count-1) 路"
+        t.message=fmt("并行下载 · %ld 路",plan.pieces.count-1)
         put(t)
         if part==0 {
             guard let u=t.urls.dropFirst(max(0,t.attempt-t.retries)).first else{fallback(t);return}
@@ -71,11 +71,20 @@ extension Transfers {
     }
     func assemble(_ original:Transfer) {
         guard let plan=original.plan,joining.insert(original.id).inserted else{return}
+        #if MAIN_APP
+        let window=UUID()
+        ProcessingWindow.shared.begin(window)
+        #endif
         var t=original
-        t.phase = .processing;t.message="校验分段";put(t)
+        t.phase = .processing;t.message=tr("校验分段");put(t)
         let folder=t.folder,output=t.primary
         Task {
-            defer {joining.remove(t.id);release(t.session)}
+            defer {
+                #if MAIN_APP
+                ProcessingWindow.shared.end(window)
+                #endif
+                joining.remove(t.id);release(t.session)
+            }
             do {
                 try await Task.detached(priority:.utility){try plan.concatenate(at:folder,output:output)}.value
                 clearParts(t);t.plan=nil;advance(t)

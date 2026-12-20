@@ -3,75 +3,15 @@ import Photos
 import AVKit
 import ImageIO
 
-extension Color {
-    static let tide=Color(red:0.015,green:0.55,blue:0.52)
-}
-struct TideBackground:View {
-    var body:some View {
-        ZStack {
-            Color(.systemGroupedBackground)
-            LinearGradient(colors:[Color.mint.opacity(0.18),Color.cyan.opacity(0.055),.clear],startPoint:.topLeading,endPoint:.center)
-        }.ignoresSafeArea()
-    }
-}
-extension View {
-    func panel()->some View { self.padding(18).background(Color(.secondarySystemGroupedBackground),in:.rect(cornerRadius:26)).overlay{RoundedRectangle(cornerRadius:26).strokeBorder(.primary.opacity(0.04))} }
-}
-struct SiteBadge:View {
-    var site:Site
-    var glyph:String {
-        switch site{case .red:return "book.closed.fill";case .bili:return "play.tv.fill";case .douyin:return "music.note";case .weibo:return "antenna.radiowaves.left.and.right";case .web:return "globe"}
-    }
-    var tint:Color {
-        switch site {case .red:return .red;case .bili:return .blue;case .douyin:return .primary;case .weibo:return .orange;case .web:return .tide}
-    }
-    var body:some View {
-        Image(systemName:glyph).font(.title3.weight(.medium)).foregroundStyle(tint).frame(width:43,height:43).background(tint.opacity(0.10),in:.rect(cornerRadius:15))
-    }
-}
-struct Thumb:View {
-    let url:URL?
-    let site:Site
-    var fallback:URL?=nil
-    var fit=false
-    @State private var image:UIImage?
-    @State private var failed=false
-    @State private var nonce=0
-    var body:some View {
-        ZStack {
-            Rectangle().fill(.quaternary)
-            if let image=image {Image(uiImage:image).resizable().aspectRatio(contentMode:fit ? .fit:.fill)}
-            else if failed || url==nil {SiteBadge(site:site)}
-            else {ProgressView()}
-        }.frame(maxWidth:.infinity,maxHeight:.infinity).clipped()
-        .task(id:"\(url?.absoluteString ?? "")\(nonce)"){
-            image=nil;failed=false
-            for u in [url,fallback].compactMap({$0}) {
-                for _ in 0...min(3,Space.defaults.object(forKey:"retries") as? Int ?? 2){
-                    if Task.isCancelled {return}
-                    let data:Data?
-                    if u.isFileURL {data=try? Data(contentsOf:u,options:.mappedIfSafe)}
-                    else {data=try? await URLSession.shared.data(for:Resolver.request(u,site:site)).0}
-                    if let data=data,
-                       let src=CGImageSourceCreateWithData(data as CFData,nil),
-                       let thumb=CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:fit ? 3000:700] as CFDictionary) {
-                        image=UIImage(cgImage:thumb);return
-                    }
-                    try? await Task.sleep(nanoseconds:350_000_000)
-                }
-            }
-            failed=true
-        }
-    }
-}
 struct Detail:View {
     let post:Post
-    @ObservedObject var center:Transfers
+    let center:Transfers
     var shareClose:(()->Void)?=nil
     var onSubmit:([UUID])->Void
     @Environment(\.dismiss) var dismiss
     @AppStorage("album",store:Space.defaults) var album=true
     @AppStorage("retries",store:Space.defaults) var retries=2
+    @State private var tracks=false
     @State var picked=Set<UUID>()
     @State var movie=false
     @State var withText=false
@@ -126,13 +66,19 @@ struct Detail:View {
         ScrollView {
             VStack(alignment:.leading,spacing:20){
                 VStack(alignment:.leading,spacing:10){
-                    HStack{SiteBadge(site:post.site);Text(post.author.isEmpty ? post.site.rawValue:post.author).font(.subheadline.bold());Spacer();Text(post.summary).font(.caption).foregroundStyle(.secondary)}
+                    HStack{SiteBadge(site:post.site);Text(post.author.isEmpty ? post.site.label:post.author).font(.subheadline.bold());Spacer();Text(post.summary).font(.caption).foregroundStyle(.secondary)}
                     Text(post.title).font(.title2.bold()).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                }
+                if let warning=post.warning {
+                    Label(warning,systemImage:"info.circle").font(.footnote).foregroundStyle(.secondary)
+                    if post.site == .youtube,let u=URL(string:"https://studio.youtube.com/") {
+                        Link("YouTube Studio",destination:u)
+                    }
                 }
                 if let v=current {videoSection(v)}
                 if !post.images.isEmpty {imagesSection}
                 if !post.caption.isEmpty {caption}
-            }.padding(18)
+            }.frame(maxWidth:980).padding(18).frame(maxWidth:.infinity)
         }.background(TideBackground())
         .navigationTitle("预览").navigationBarTitleDisplayMode(.inline)
         .toolbar{
@@ -141,6 +87,9 @@ struct Detail:View {
         }
         .safeAreaInset(edge:.bottom){dock}
         .onAppear{
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("-GalleryProbe") {viewer=true}
+            #endif
             guard !ready else{return};ready=true
             HistoryItem.record(post)
             edge=Space.defaults.integer(forKey:"edge")
@@ -149,7 +98,10 @@ struct Detail:View {
             let maxEdge=Space.defaults.integer(forKey:"video")
             if maxEdge>0 {videoIndex=post.videos.firstIndex(where:{min($0.w,$0.h)<=maxEdge}) ?? max(0,post.videos.count-1)}
         }
-        .fullScreenCover(isPresented:$viewer){gallery}
+        .fullScreenCover(isPresented:$viewer) {
+            PhotoViewer(items:post.images.map{adjusted($0).formatted(edge:edge,q:quality)},site:post.site,index:$position,picked:$picked)
+        }
+        .sheet(isPresented:$tracks){trackSheet}
         .sheet(isPresented:$qualities){qualitySheet}
         .sheet(isPresented:Binding(get:{playing != nil && !viewer},set:{if !$0 && !viewer {playing=nil}})){
             if let u=playing {MoviePreview(url:u)}
@@ -161,23 +113,26 @@ struct Detail:View {
                 Text("图片").font(.headline)
                 Text("\(picked.count) / \(post.images.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
-                Button(picked.count==post.images.count ? "取消全选":"全选"){picked=picked.count==post.images.count ? []:Set(post.images.map(\.id))}
+                if let pic=picked.count==1 ? post.images.first(where:{picked.contains($0.id)}) : post.images.first,
+                   let u=adjusted(pic).formatted(edge:edge,q:quality).urls.first {CopyLinkButton(url:u)}
+                Button(picked.count==post.images.count ? tr("取消全选"):tr("全选")){picked=picked.count==post.images.count ? []:Set(post.images.map(\.id))}
             }
             if post.images.contains(where:{!$0.key.isEmpty}) {
                 Button {qualities=true} label:{
                     HStack {
-                        Text(edge==0 ? "AUTO · 优先源文件":(edge<0 ? "原尺寸":"长边 \(edge)")+" · JPEG Q\(quality)")
+                        Text(edge==0 ? tr("AUTO · 优先源文件"):(edge<0 ? tr("原尺寸"):fmt("长边 %ld",edge))+" · JPEG Q\(quality)")
                         Spacer();Image(systemName:"slider.horizontal.3")
                     }.font(.subheadline).padding(.vertical,4)
                 }
             }
-            LazyVGrid(columns:[GridItem(.flexible(),spacing:10),GridItem(.flexible())],spacing:10){
+            LazyVGrid(columns:[GridItem(.adaptive(minimum:142,maximum:320),spacing:12)],spacing:12){
                 ForEach(Array(post.images.enumerated()),id:\.element.id){i,pic in
+                    VStack(alignment:.leading,spacing:6){
                     Color.clear.aspectRatio(0.85,contentMode:.fit)
                         .overlay{Thumb(url:pic.thumb,site:post.site,fallback:pic.urls.first).allowsHitTesting(false)}
                         .overlay(alignment:.bottomLeading){
                             HStack(spacing:3){
-                                if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):"实况")}
+                                if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):tr("实况"))}
                                 Spacer(minLength:1)
                                 Text(adjusted(pic).formatted(edge:edge,q:quality).resolution)
                             }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom))
@@ -185,6 +140,14 @@ struct Detail:View {
                         .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{position=i;viewer=true}
                         .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.accessibilityLabel("选择图片 \(i+1)")}
                         .task{await measure(pic)}
+                    HStack(spacing:5){
+                        FileSizeText(sources:adjusted(pic).formatted(edge:edge,q:quality).fileComponents,site:post.site)
+                        Spacer()
+                        if let link=adjusted(pic).formatted(edge:edge,q:quality).urls.first {
+                            CopyLinkButton(url:link,compact:true)
+                        }
+                    }.font(.caption).foregroundStyle(.secondary).padding(.leading,3)
+                    }
                 }
             }
         }
@@ -195,17 +158,26 @@ struct Detail:View {
     func toggle(_ item:Resource) {if picked.contains(item.id){picked.remove(item.id)}else{picked.insert(item.id)}}
     func videoSection(_ v:Resource)->some View {
         VStack(alignment:.leading,spacing:12) {
-            HStack{Text("视频").font(.headline);Spacer();Button(movie ? "取消选择":"选择视频"){movie.toggle()}}
+            HStack{Text("视频").font(.headline);Spacer();if let u=v.urls.first {CopyLinkButton(url:u)};Button(movie ? tr("取消选择"):tr("选择视频")){movie.toggle()}}
             Color.clear.aspectRatio(1.65,contentMode:.fit)
                 .overlay{Thumb(url:v.preview,site:post.site)}
                 .clipShape(.rect(cornerRadius:21))
                 .overlay{Button("播放",systemImage:"play.fill"){playing=v.urls.first}.labelStyle(.iconOnly).controlSize(.large).buttonStyle(.glass)}
                 .overlay(alignment:.topTrailing){Button{movie.toggle()}label:{mark(movie)}}
-            Picker("画质",selection:$videoIndex){ForEach(post.videos.indices,id:\.self){i in Text(post.videos[i].quality).tag(i)}}
-                .onChange(of:videoIndex){_,_ in audioIndex=0}
-            if v.sounds.count>1 {
-                Picker("音轨",selection:$audioIndex){ForEach(v.sounds.indices,id:\.self){i in Text(v.sounds[i].title).tag(i)}}
-            }
+            Button {tracks=true} label:{
+                HStack(spacing:12) {
+                    Image(systemName:"slider.horizontal.3")
+                    VStack(alignment:.leading,spacing:5){
+                        Text(v.quality).font(.subheadline.bold()).foregroundStyle(.primary)
+                        HStack{
+                            if v.sounds.indices.contains(audioIndex){Text(v.sounds[audioIndex].title)}
+                            FileSizeText(sources:withAudio(v).fileComponents,site:post.site)
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName:"chevron.right").font(.caption)
+                }.multilineTextAlignment(.leading).padding(15).background(Color.surface,in:.rect(cornerRadius:17))
+            }.buttonStyle(.plain)
             if !v.audio.isEmpty {Text("分轨视频预览不含声音，保存时合并音轨。").font(.caption).foregroundStyle(.secondary)}
         }
     }
@@ -220,21 +192,22 @@ struct Detail:View {
             Toggle("下载时复制文案",isOn:$withText).font(.subheadline)
         }.frame(maxWidth:.infinity,alignment:.leading).panel()
     }
-    func copy(_ s:String){UIPasteboard.general.string=s;notice="文案已复制"}
+    func copy(_ s:String){UIPasteboard.general.string=s;notice=tr("文案已复制")}
+    var selectionCount:Int {picked.count+(movie ? 1:0)}
     var dock:some View {
         VStack(spacing:8){
             if !notice.isEmpty {Text(notice).font(.footnote).foregroundStyle(.secondary).lineLimit(3)}
             HStack {
                 Button("全部下载"){
                     picked=Set(post.images.map(\.id));movie=current != nil;submit()
-                }.buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
+                }.buttonStyle(ActionStyle()).disabled(post.images.isEmpty && current==nil)
                 Button {submit()} label:{
-                    HStack{if saving{ProgressView()}else{Image(systemName:selected.isEmpty && withText ? "doc.on.doc":"arrow.down.to.line")}
-                        Text(selected.isEmpty ? (withText ? "复制文案":"请选择内容"):"下载 \(selected.count) 项").bold()}
+                    HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && withText ? "doc.on.doc":"arrow.down.to.line")}
+                        Text(selectionCount==0 ? (withText ? tr("复制文案"):tr("请选择内容")):fmt("下载 %ld 项",selectionCount)).bold()}
                         .frame(maxWidth:.infinity)
-                }.buttonStyle(.glassProminent).disabled(selected.isEmpty && !withText)
+                }.buttonStyle(ActionStyle(primary:true)).disabled(selectionCount==0 && !withText)
             }.controlSize(.large).disabled(saving)
-        }.padding(12).glassEffect(.regular,in:.rect(cornerRadius:32)).padding(.horizontal,12).padding(.bottom,4)
+        }.padding(.vertical,12).padding(.horizontal,18).frame(maxWidth:760).frame(maxWidth:.infinity).background(.ultraThinMaterial)
     }
     func submit(){
         let assets=selected
@@ -247,27 +220,51 @@ struct Detail:View {
             onSubmit(ids)
         }
     }
-    var gallery:some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            TabView(selection:$position){
-                ForEach(Array(post.images.enumerated()),id:\.element.id){i,p in
-                    Thumb(url:p.formatted(edge:edge,q:quality).urls.first,site:post.site,fallback:p.urls.dropFirst().first,fit:true).tag(i)
+    func withAudio(_ v:Resource)->Resource {
+        var copy=v
+        if copy.sounds.indices.contains(audioIndex){copy.audio=copy.sounds[audioIndex].urls}
+        return copy
+    }
+    var trackSheet:some View {
+        NavigationStack {
+            List {
+                Section("画质与帧率"){
+                    ForEach(post.videos.indices,id:\.self){i in
+                        let v=post.videos[i]
+                        Button {
+                            let name=current?.sounds.indices.contains(audioIndex)==true ? current?.sounds[audioIndex].title:nil
+                            videoIndex=i
+                            audioIndex=v.sounds.firstIndex(where:{$0.title==name}) ?? 0
+                        }label:{
+                            HStack(spacing:12) {
+                                VStack(alignment:.leading,spacing:4){
+                                    Text(v.resolution+(v.fpsLabel.isEmpty ? "":" · "+v.fpsLabel)).font(.body.weight(.semibold))
+                                    let info=[v.codec ?? "",v.tag==v.resolution ? "":tr(v.tag),v.rate>0 ? String(format:"%.1f Mbps",Double(v.rate)/1e6):""].filter{!$0.isEmpty}
+                                    if !info.isEmpty {Text(info.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)}
+                                }
+                                Spacer()
+                                FileSizeText(sources:withAudio(v).fileComponents,site:post.site).font(.subheadline)
+                                Image(systemName:"checkmark").foregroundStyle(Color.tide).opacity(videoIndex==i ? 1:0)
+                            }.contentShape(.rect).padding(.vertical,5)
+                        }.buttonStyle(.plain)
+                    }
                 }
-            }.tabViewStyle(.page(indexDisplayMode:.never))
-            VStack{
-                HStack{
-                    Button(picked.contains(post.images[position].id) ? "已选":"选择"){toggle(post.images[position])}.fixedSize()
-                    Spacer()
-                    Button("关闭",systemImage:"xmark"){viewer=false}.labelStyle(.iconOnly)
-                }.overlay{Text("\(position+1) / \(post.images.count)").monospacedDigit()}.buttonStyle(.glass)
-                Spacer()
-                let item=post.images[position]
-                if let motion=item.motion.first {Button("实况预览",systemImage:"livephoto"){playing=motion}.buttonStyle(.glass)}
-                Text(adjusted(item).formatted(edge:edge,q:quality).quality).font(.subheadline)
-            }.padding()
-        }.preferredColorScheme(.dark)
-        .sheet(isPresented:Binding(get:{playing != nil},set:{if !$0 {playing=nil}})){if let u=playing{MoviePreview(url:u)}}
+                if let v=current,!v.sounds.isEmpty {
+                    Section("音轨"){
+                        ForEach(v.sounds.indices,id:\.self){i in
+                            Button {audioIndex=i} label:{
+                                HStack {
+                                    Text(tr(v.sounds[i].title));Spacer()
+                                    FileSizeText(sources:Array(v.sounds[i].urls.prefix(1)),site:post.site)
+                                    Image(systemName:"checkmark").foregroundStyle(Color.tide).opacity(audioIndex==i ? 1:0)
+                                }.contentShape(.rect)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }.navigationTitle("视频规格").navigationBarTitleDisplayMode(.inline)
+            .toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){tracks=false}}}
+        }.presentationDetents([.medium,.large])
     }
     var qualitySheet:some View {
         let sample=adjusted(post.images.first{picked.contains($0.id)} ?? post.images[0])
@@ -277,8 +274,12 @@ struct Detail:View {
                     ForEach([0,-1,2160,1440,1080,720],id:\.self){n in
                         Button {edge=n} label:{
                             HStack{
-                                VStack(alignment:.leading){Text(n==0 ? "AUTO":n<0 ? "原尺寸 JPEG":"长边 ≤ \(n)");Text(n==0 ? "优先源文件":"JPEG · Q\(quality)").font(.caption).foregroundStyle(.secondary)}
-                                Spacer();Text(sample.formatted(edge:n,q:quality).resolution).font(.subheadline.monospacedDigit())
+                                VStack(alignment:.leading){Text(n==0 ? "AUTO":n<0 ? tr("原尺寸 JPEG"):fmt("长边 ≤ %ld",n));Text(n==0 ? tr("优先源文件"):"JPEG · Q\(quality)").font(.caption).foregroundStyle(.secondary)}
+                                Spacer()
+                                VStack(alignment:.trailing,spacing:4){
+                                    Text(sample.formatted(edge:n,q:quality).resolution).font(.subheadline.monospacedDigit())
+                                    FileSizeText(sources:sample.formatted(edge:n,q:quality).fileComponents,site:post.site).font(.caption).foregroundStyle(.secondary)
+                                }
                                 Image(systemName:"checkmark").opacity(n==edge ? 1:0)
                             }
                         }

@@ -4,25 +4,28 @@ typealias Object = [String:Any]
 struct Problem: LocalizedError {
     let message: String
     init(_ message:String) { self.message=message }
-    var errorDescription:String? { message }
+    var errorDescription:String? { tr(message) }
 }
 enum Site:String, Codable, CaseIterable {
-    case red="小红书", bili="哔哩哔哩", douyin="抖音", weibo="微博", web="网页"
+    case red="小红书", bili="哔哩哔哩", douyin="抖音", weibo="微博", youtube="YouTube", web="网页"
     static func detect(_ u:URL) -> Site {
         let host=u.host?.lowercased() ?? ""
         func isHost(_ d:String)->Bool { host==d || host.hasSuffix("."+d) }
+        if isHost("youtube.com") || isHost("youtu.be") || isHost("youtube-nocookie.com") {return .youtube}
         if isHost("xiaohongshu.com") || isHost("xhslink.com") {return .red}
         if isHost("bilibili.com") || isHost("b23.tv") || isHost("bili2233.cn") {return .bili}
         if isHost("douyin.com") || isHost("iesdouyin.com") {return .douyin}
         if isHost("weibo.com") || isHost("weibo.cn") {return .weibo}
         return .web
     }
+    var label:String {tr(rawValue)}
     var ref:String? {
         switch self {
         case .bili:return "https://www.bilibili.com/"
         case .red:return "https://www.xiaohongshu.com/"
         case .douyin:return "https://www.douyin.com/"
         case .weibo:return "https://m.weibo.cn/"
+        case .youtube:return "https://www.youtube.com/"
         case .web:return nil
         }
     }
@@ -44,12 +47,18 @@ struct Resource: Codable, Identifiable, Hashable {
     var w:Int=0
     var h:Int=0
     var rate:Int=0
+    var fps:Double?=nil
+    var codec:String?=nil
     var tag:String=""
     var key:String=""
-    var resolution:String {w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? "源文件" : tag}
+    var resolution:String {w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? tr("源文件") : tr(tag)}
     var quality:String {
-        let extra=[tag==resolution ? "" : tag,rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000):""].filter{!$0.isEmpty}.joined(separator:" · ")
+        let extra=[tag==resolution ? "" : tr(tag), fpsLabel,codec ?? "",rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000):""].filter{!$0.isEmpty}.joined(separator:" · ")
         return resolution+(extra.isEmpty ? "" : " · "+extra)
+    }
+    var fpsLabel:String {
+        guard let fps=fps,fps.isFinite,fps>0 else{return ""}
+        return String(format:fps.rounded()==fps ? "%.0f fps":"%.2f fps",fps)
     }
     var thumb:URL? {preview ?? (kind == .image ? urls.first : nil)}
     func formatted(edge:Int,q:Int)->Resource {
@@ -75,9 +84,10 @@ struct Post:Identifiable {
     var text:String=""
     var images:[Resource]=[]
     var videos:[Resource]=[]
+    var warning:String?=nil
     var caption:String {(!text.isEmpty && text.hasPrefix(title)) ? text : [title,text].filter{!$0.isEmpty}.joined(separator:"\n\n")}
     var cover:URL? {images.first?.thumb ?? videos.first?.thumb}
-    var summary:String { [images.isEmpty ? "" : "\(images.count) 张图片",videos.isEmpty ? "" : "视频",text.isEmpty ? "" : "文案"].filter{!$0.isEmpty}.joined(separator:" · ") }
+    var summary:String { [images.isEmpty ? "" : fmt("%ld 张图片",images.count),videos.isEmpty ? "" : tr("视频"),text.isEmpty ? "" : tr("文案")].filter{!$0.isEmpty}.joined(separator:" · ") }
 }
 extension String {
     func hits(_ regex:String,group:Int=1)->[String] {
@@ -120,7 +130,7 @@ enum Resolver {
     }
     static func request(_ u:URL,site:Site)->URLRequest {
         var r=URLRequest(url:u,timeoutInterval:20)
-        r.setValue(site == .bili ? desktop:mobile,forHTTPHeaderField:"User-Agent")
+        r.setValue((site == .bili || site == .youtube) ? desktop:mobile,forHTTPHeaderField:"User-Agent")
         if let ref=site.ref {r.setValue(ref,forHTTPHeaderField:"Referer")}
         return r
     }
@@ -134,7 +144,7 @@ enum Resolver {
         let (stream,response)=try await URLSession.shared.bytes(for:request(u,site:site))
         let final=response.url ?? u
         let status=(response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else {throw Problem("平台返回 HTTP \(status)，请检查链接或稍后重试。")}
+        guard (200..<300).contains(status) else {throw Problem(fmt("平台返回 HTTP %ld，请检查链接或稍后重试。",status))}
         let mime=response.mimeType ?? ""
         if mime.hasPrefix("video/") || mime.hasPrefix("image/") {return Page(url:final,body:"",mime:mime)}
         var data=Data()
@@ -153,11 +163,13 @@ enum Resolver {
                 post.images=post.images.filter{!$0.urls.isEmpty}
                 post.videos=post.videos.filter{!$0.urls.isEmpty}.sorted{
                     let a=$0.w*$0.h,b=$1.w*$1.h
-                    return a==b ? $0.rate>$1.rate : a>b
+                    if a != b {return a>b}
+                    if ($0.fps ?? 0) != ($1.fps ?? 0) {return ($0.fps ?? 0)>($1.fps ?? 0)}
+                    return $0.rate>$1.rate
                 }
                 guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
                 if post.title.isEmpty {post.title=String(post.text.prefix(36))}
-                if post.title.isEmpty {post.title=post.site.rawValue+"作品"}
+                if post.title.isEmpty {post.title=post.site.label+tr("作品")}
                 return post
             } catch {
                 last=error
@@ -173,6 +185,7 @@ enum Resolver {
         case "jpeg","jpg","png","heic","webp","gif","avif":return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[u])])
         default:break
         }
+        if site == .youtube {return try await YouTubeSource.resolve(u)}
         let page:Page
         do {page=try await fetch(u,site:site)}
         catch {
@@ -205,9 +218,10 @@ enum Resolver {
             if !code.one(#"^([a-zA-Z0-9]{7,24})$"#).isEmpty,
                let a=URL(string:"https://m.weibo.cn/statuses/show?id="+code),
                let reply=try? await fetch(a,site:.weibo),let post=weibo(reply.json.obj("data"),url:page.url){return post}
+        case .youtube:return try YouTubeSource.extract(page)
         case .web:break
         }
-        return generic(page,site:platform)
+        return ExpandedWeb.extract(page,site:platform)
     }
     static func state(_ s:String,_ marker:String)->Object {
         guard let rg=s.range(of:marker),let start=s[rg.upperBound...].firstIndex(of:"{") else{return [:]}
@@ -265,7 +279,7 @@ enum Resolver {
                 if item.motion.isEmpty {item.motionMillis=v.num("duration")}
                 item.motion += (candidates+v.urls("backupUrls")+v.urls("backup_urls")).filter{$0.pathExtension != "m3u8"}
             }
-            if !item.motion.isEmpty {item.tag=item.motionMillis>0 ? String(format:"实况 %.1f 秒",Double(item.motionMillis)/1000):"实况"}
+            if !item.motion.isEmpty {item.tag=item.motionMillis>0 ? String(format:tr("实况 %.1f 秒"),Double(item.motionMillis)/1000):"实况"}
             if !key.one(#"^([a-zA-Z0-9_./~-]+)$"#).isEmpty && !key.contains("..") {
                 item.key=key
                 let ci="https://ci.xiaohongshu.com/"+key+"?imageView2/"
@@ -279,7 +293,7 @@ enum Resolver {
         for list in groups.values {
             for row in list as? [Object] ?? [] {
                 let urls=([row.str("masterUrl").address].compactMap{$0}+row.urls("backupUrls")).filter{$0.pathExtension != "m3u8"}
-                if !urls.isEmpty {p.videos.append(Resource(kind:.video,urls:urls,preview:p.cover,w:row.num("width"),h:row.num("height"),rate:row.num("videoBitrate")))}
+                if !urls.isEmpty {p.videos.append(Resource(kind:.video,urls:urls,preview:p.cover,w:row.num("width"),h:row.num("height"),rate:row.num("videoBitrate"),fps:row.frames,codec:row.encoding))}
             }
         }
         let orig=video.obj("consumer").str("originVideoKey")
@@ -308,7 +322,7 @@ enum Resolver {
             let a=stream.obj("play_addr")
             let urls=a.urls().filter{$0.pathExtension != "m3u8"}
             if let url=urls.first,seen.insert(url).inserted {
-                p.videos.append(Resource(kind:.video,urls:urls,preview:cover,w:a.num("width")>0 ? a.num("width"):v.num("width"),h:a.num("height")>0 ? a.num("height"):v.num("height"),rate:stream.num("bit_rate"),tag:stream.str("gear_name")))
+                p.videos.append(Resource(kind:.video,urls:urls,preview:cover,w:a.num("width")>0 ? a.num("width"):v.num("width"),h:a.num("height")>0 ? a.num("height"):v.num("height"),rate:stream.num("bit_rate"),fps:stream.frames ?? v.frames,codec:stream.encoding,tag:stream.str("gear_name")))
             }
         }
         if p.images.isEmpty,let c=cover {p.images=[Resource(kind:.image,urls:[c],tag:"封面")]}
@@ -401,9 +415,9 @@ enum Resolver {
             let codec=v.str("codecs")
             guard v.num("drm_type")==0,codec.isEmpty || ["avc","hev","hvc","dvhe","dvh1","av01"].contains(where:{codec.hasPrefix($0)}) else{continue}
             let urls=sources(v)
-            let tag=v.num("id")==126 || codec.hasPrefix("dv") ? "杜比视界" : v.num("id")==125 ? "HDR" : v.str("frameRate").hasPrefix("60") ? "60 fps":""
-            guard !urls.isEmpty, seen.insert("\(v.num("width"))x\(v.num("height"))\(tag)").inserted else{continue}
-            p.videos.append(Resource(kind:.video,urls:urls,audio:sounds.first?.urls ?? [],sounds:sounds,preview:cover,w:v.num("width"),h:v.num("height"),rate:v.num("bandwidth"),tag:tag))
+            let tag=v.num("id")==126 || codec.hasPrefix("dv") ? "杜比视界" : v.num("id")==125 ? "HDR" : ""
+            guard !urls.isEmpty, seen.insert("\(v.num("width"))x\(v.num("height"))\(tag)|\(v.frames ?? 0)|\(v.encoding ?? "")").inserted else{continue}
+            p.videos.append(Resource(kind:.video,urls:urls,audio:sounds.first?.urls ?? [],sounds:sounds,preview:cover,w:v.num("width"),h:v.num("height"),rate:v.num("bandwidth"),fps:v.frames,codec:v.encoding,tag:tag))
         }
         if play.rows("durl").count==1,let v=play.rows("durl").first,!sources(v).isEmpty {
             let size=info.obj("dimension")

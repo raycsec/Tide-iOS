@@ -6,6 +6,30 @@ import UIKit
 import CoreImage
 
 @MainActor enum SimulatorProbe {
+    static func example() -> Post {
+        let file=URL.temporaryDirectory.appendingPathComponent("test-photo.jpg")
+        let format=UIGraphicsImageRendererFormat()
+        format.scale=1
+        let cg=UIGraphicsImageRenderer(size:CGSize(width:1080,height:1440),format:format)
+        let data=cg.jpegData(withCompressionQuality:0.94){ctx in
+            let g=ctx.cgContext
+            let colors=[UIColor.systemIndigo.cgColor,UIColor.systemPink.cgColor,UIColor.systemOrange.cgColor]
+            let gradient=CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(),colors:colors as CFArray,locations:[0,0.6,1])!
+            g.drawLinearGradient(gradient,start:.zero,end:CGPoint(x:480,y:1440),options:[.drawsAfterEndLocation])
+            UIColor.white.withAlphaComponent(0.9).setFill()
+            g.fillEllipse(in:CGRect(x:340,y:530,width:400,height:400))
+            for index in 0..<3 {
+                UIColor(red:0.12,green:0.08,blue:0.30,alpha:0.3+CGFloat(index)*0.18).setFill()
+                let path=UIBezierPath()
+                let y:CGFloat=900+CGFloat(index)*120
+                path.move(to:CGPoint(x:0,y:y))
+                path.addCurve(to:CGPoint(x:1080,y:y-120),controlPoint1:CGPoint(x:500,y:y-310),controlPoint2:CGPoint(x:590,y:y+210))
+                path.addLine(to:CGPoint(x:1080,y:1440));path.addLine(to:CGPoint(x:0,y:1440));path.fill()
+            }
+        }
+        try? data.write(to:file)
+        return Post(source:URL(string:"https://example.org/photo")!,site:.web,title:"Sunset · 01",images:[Resource(kind:.image,urls:[file],w:1080,h:1440)])
+    }
     static func run() async {
         let remote=URL(string:"https://raw.githubusercontent.com/github/explore/main/topics/swift/swift.png")!
         let request=Resource(kind:.image,urls:[remote])

@@ -6,6 +6,10 @@ import Combine
 import QuickLook
 
 final class Lifecycle:NSObject,UIApplicationDelegate {
+    func application(_ application:UIApplication,didFinishLaunchingWithOptions launchOptions:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool {
+        ProcessingWindow.shared.register()
+        return true
+    }
     func application(_ application:UIApplication,handleEventsForBackgroundURLSession identifier:String,completionHandler:@escaping ()->Void) {
         Transfers.shared.reconnect(identifier,completion:completionHandler)
     }
@@ -34,23 +38,26 @@ struct ImportLink:AppIntent {
     @Published var url:URL?
 }
 struct Root:View {
-    @StateObject private var center=Transfers.shared
+    private let center=Transfers.shared
+    @State private var badgeCount=0
+    @State private var completedIDs=[UUID]()
     @ObservedObject private var incoming=Incoming.shared
     @Environment(\.scenePhase) private var phase
     @AppStorage("autoClip",store:Space.defaults) private var autoClip=true
     @AppStorage("retries",store:Space.defaults) private var retries=2
     @State private var tab=0
+    private var downloads:[Transfer] {center.rows.filter{$0.phase == .finished}}
     @State private var history=HistoryItem.load()
     @State private var historyTab=0
     @State private var previewFile:URL?
     @State private var deleting:Transfer?
     @State private var value=""
     @State private var hint=""
+    @State private var parsedInput:URL?
     @State private var card:Post?
     @State private var link:URL?
     @State private var selected:Post?
     @State private var busy=false
-    @State private var settings=false
     @State private var lastChange = -1
     @State private var lookup:Task<Void,Never>?
     @State private var clipTask:Task<Void,Never>?
@@ -60,11 +67,14 @@ struct Root:View {
     @FocusState private var focused:Bool
     var body:some View {
         TabView(selection:$tab) {
-            Tab("提取",systemImage:"square.and.arrow.down",value:0){home}
+            Tab("提取",systemImage:"link",value:0){home}
             Tab("下载",systemImage:"arrow.down.circle",value:1){QueueView(center:center)}
-                .badge(center.rows.filter(\.active).count)
+                .badge(badgeCount)
+            Tab("历史",systemImage:"clock",value:2){historyPage}
+            Tab("设置",systemImage:"gearshape",value:3){Settings()}
         }
-        .sheet(isPresented:$settings){Settings()}
+        .onReceive(center.$rows.map{$0.filter(\.active).count}.removeDuplicates()){badgeCount=$0}
+        .onReceive(center.$rows.map{$0.filter{$0.phase == .finished}.map(\.id)}.removeDuplicates()){completedIDs=$0}
         .quickLookPreview($previewFile)
         .confirmationDialog("删除此下载记录和本地文件？相册内容会保留。",isPresented:Binding(get:{deleting != nil},set:{if !$0 {deleting=nil}}),titleVisibility:.visible){
             Button("删除",role:.destructive){if let t=deleting {center.remove(t)}}
@@ -89,111 +99,145 @@ struct Root:View {
         .onChange(of:phase,initial:true){_,now in
             if now == .active {center.reload();history=HistoryItem.load();readPasteboard()}
         }
-        .onChange(of:tab){_,current in if current==0 {readPasteboard()}}
+        .onChange(of:tab){_,current in if current==0 {readPasteboard()};if current==2 {history=HistoryItem.load()}}
         .onChange(of:autoClip){_,on in
             lastChange = -1
             if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil}
         }
         #if DEBUG && targetEnvironment(simulator)
         .task {
-            if ProcessInfo.processInfo.arguments.contains("-TideUITest") {
-                await SimulatorProbe.run()
-            }
-        }
-        .task {
-            if ProcessInfo.processInfo.arguments.contains("-TideUITest") {
-                try? await Task.sleep(nanoseconds:5_000_000_000)
-                route(URL(string:"tide://downloads")!)
-                try? await Task.sleep(nanoseconds:3_000_000_000)
-                route(URL(string:"tide://download?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgithub%2Fexplore%2Fmain%2Ftopics%2Fswift%2Fswift.png")!)
-            }
+            let args=ProcessInfo.processInfo.arguments
+            guard args.contains("-TideUITest") else{return}
+            let sample=SimulatorProbe.example()
+            card=sample;link=sample.source
+            if args.contains("-GalleryProbe"){selected=sample}
+            else if args.contains("-PreviewProbe"){selected=sample}
+            else if args.contains("-HistoryProbe"){tab=2}
+            else if args.contains("-ConfigProbe"){tab=3}
+            else if args.contains("-DownloadProbe"){tab=1}
+            else if args.contains("-URLProbe"){await SimulatorProbe.run()}
         }
         #endif
     }
     var home:some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment:.leading,spacing:22) {
-                    if let u=link {
-                        VStack(alignment:.leading,spacing:14){
-                            Label("来自剪贴板",systemImage:"doc.on.clipboard").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                            HStack(spacing:14){
-                                Thumb(url:card?.cover,site:Site.detect(u)).frame(width:82,height:92).clipShape(.rect(cornerRadius:17))
-                                VStack(alignment:.leading,spacing:6){
-                                    Text(Site.detect(u).rawValue).font(.caption.bold()).foregroundStyle(Color.tide)
-                                    Text(card?.title ?? u.host ?? "链接").font(.headline).lineLimit(2)
-                                    Text(card?.summary ?? "轻点查看内容").foregroundStyle(.secondary).font(.caption)
-                                }
-                                Spacer(minLength:0)
-                            }
-                            Button{if let post=card {selected=post} else{open(u.absoluteString)}} label:{
-                                Label("直接预览",systemImage:"eye").frame(maxWidth:.infinity)
-                            }.buttonStyle(.glassProminent).controlSize(.large)
-                        }.panel()
+            GeometryReader{geo in
+                ScrollView {
+                    let wide=geo.size.width >= 720 && link != nil
+                    let layout=wide ? AnyLayout(HStackLayout(alignment:.top,spacing:18)) : AnyLayout(VStackLayout(alignment:.leading,spacing:18))
+                    layout {
+                        if let u=link {
+                            clipboardCard(u).frame(maxWidth:.infinity)
+                        }
+                        inputCard.frame(maxWidth:.infinity)
                     }
-                    VStack(alignment:.leading,spacing:14){
-                        HStack {
-                            Label("分享链接",systemImage:"link").font(.headline)
-                            Spacer()
-                            if !value.isEmpty {Button{value="";hint=""} label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}}
-                        }
-                        TextField("粘贴链接或整段分享文案",text:$value,axis:.vertical)
-                            .focused($focused).lineLimit(3...6).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                            .padding(15).background(Color(.tertiarySystemFill),in:.rect(cornerRadius:17))
-                        if !hint.isEmpty {Text(hint).foregroundStyle(.secondary).font(.footnote)}
-                        HStack(spacing:12) {
-                            PasteButton(payloadType:String.self){texts in value=texts.first ?? "";hint=""}.labelStyle(.iconOnly).buttonBorderShape(.circle).controlSize(.large).tint(.tide)
-                            Button {
-                                if busy {lookup?.cancel();busy=false} else {open(value)}
-                            } label:{
-                                HStack{if busy {ProgressView().tint(.white)};Text(busy ? "取消解析":"解析链接").bold()}.frame(maxWidth:.infinity)
-                            }.buttonStyle(.glassProminent).controlSize(.large)
-                        }
-                    }.panel()
-                    historySection
-                }.padding(18).padding(.bottom,30)
-            }.scrollDismissesKeyboard(.interactively)
-            .background(TideBackground()).navigationTitle("拾流")
-            .toolbar {ToolbarItem(placement:.topBarTrailing){Button("设置",systemImage:"gearshape"){settings=true}}}
+                    .frame(maxWidth:wide ? 1024:600)
+                    .padding(.horizontal,geo.size.width>500 ? 26:17).padding(.vertical,16)
+                    .frame(maxWidth:.infinity)
+                }.scrollDismissesKeyboard(.interactively)
+            }.background(TideBackground()).navigationTitle("拾流")
         }
     }
-    var downloads:[Transfer] {center.rows.filter{$0.phase == .finished}}
-    @ViewBuilder var historySection:some View {
-        if !history.isEmpty || !downloads.isEmpty {
-            VStack(alignment:.leading,spacing:14){
-                HStack{
-                    Text("历史记录").font(.title3.bold())
+    func clipboardCard(_ u:URL)->some View {
+        VStack(alignment:.leading,spacing:12){
+            HStack {
+                Label("来自剪贴板",systemImage:"doc.on.clipboard").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                Spacer()
+                CopyLinkButton(url:u)
+            }
+            HStack(spacing:14) {
+                Color.clear.frame(width:86,height:96)
+                    .overlay{Thumb(url:card?.cover,site:Site.detect(u))}.clipShape(.rect(cornerRadius:15))
+                VStack(alignment:.leading,spacing:6){
+                    Text(Site.detect(u).label).font(.caption.bold()).foregroundStyle(Color.tide)
+                    Text(card?.title ?? u.host ?? tr("链接")).font(.headline).lineLimit(2)
+                    Text(card?.summary ?? u.absoluteString).foregroundStyle(.secondary).font(.caption).lineLimit(1)
+                }
+                Spacer(minLength:0)
+            }.padding(.bottom,6)
+            Button {
+                if let post=card {selected=post} else {open(u.absoluteString)}
+            } label:{Label("直接预览",systemImage:"eye")}
+            .buttonStyle(ActionStyle(primary:true)).disabled(busy)
+        }.panel()
+    }
+    var inputCard:some View {
+        VStack(alignment:.leading,spacing:14){
+            HStack {
+                Label("分享链接",systemImage:"link").font(.headline)
+                Spacer()
+                if !value.isEmpty {
+                    Button {value="";hint="";parsedInput=nil}label:{
+                        Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary).frame(width:32,height:32)
+                    }.accessibilityLabel("清空")
+                }
+            }.frame(minHeight:32)
+            TextField("粘贴链接或整段分享文案",text:$value,axis:.vertical)
+                .focused($focused).lineLimit(4...7).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .padding(15).background(Color.well,in:.rect(cornerRadius:16))
+                .onChange(of:value){_,s in hint="";parsedInput=Resolver.link(s)}
+            if let u=parsedInput {
+                HStack(spacing:6) {
+                    Image(systemName:"checkmark.circle").foregroundStyle(Color.tide)
+                    Text(u.host ?? u.absoluteString).font(.footnote).lineLimit(1).foregroundStyle(.secondary)
                     Spacer()
+                    CopyLinkButton(url:u)
+                }
+            }
+            if !hint.isEmpty {Text(hint).foregroundStyle(.secondary).font(.footnote)}
+            HStack(spacing:12){
+                Button {
+                    let pb=UIPasteboard.general
+                    let content=pb.string ?? pb.url?.absoluteString ?? ""
+                    if content.isEmpty {hint=tr("剪贴板中没有可用文字")}else{value=content;hint=""}
+                } label:{Label("粘贴",systemImage:"doc.on.clipboard")}
+                .buttonStyle(ActionStyle())
+                Button {
+                    if busy {lookup?.cancel();busy=false} else {open(value)}
+                } label:{
+                    if busy {Label("取消解析",systemImage:"xmark")}
+                    else {Label("解析链接",systemImage:"arrow.right")}
+                }.buttonStyle(ActionStyle(primary:true))
+            }
+        }.panel()
+    }
+    var historyPage:some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing:20) {
                     Picker("类别",selection:$historyTab){
                         Text("解析过").tag(0);Text("下载过").tag(1)
-                    }.pickerStyle(.segmented).frame(width:170)
-                }
-                if historyTab==0 {
-                    if history.isEmpty {Text("暂无解析记录").foregroundStyle(.secondary).padding(.vertical)}
-                    LazyVStack(spacing:12){
-                        ForEach(history){item in
-                            historyCard(item,subtitle:"重新预览"){open(item.url.absoluteString)}
-                                .contextMenu{
-                                    Button("复制链接",systemImage:"link"){UIPasteboard.general.url=item.url}
-                                    Button("删除记录",systemImage:"trash",role:.destructive){HistoryItem.remove(item);history=HistoryItem.load()}
-                                }
+                    }.pickerStyle(.segmented).frame(maxWidth:510)
+                    let grid=[GridItem(.adaptive(minimum:300,maximum:560),spacing:14)]
+                    if historyTab==0 {
+                        if history.isEmpty {ContentUnavailableView("暂无解析记录",systemImage:"clock")}
+                        LazyVGrid(columns:grid,spacing:14){
+                            ForEach(history){item in
+                                historyCard(item,subtitle:tr("重新预览")){open(item.url.absoluteString)}
+                                    .contextMenu{
+                                        Button("复制链接",systemImage:"link"){UIPasteboard.general.string=item.url.absoluteString}
+                                        Button("删除记录",systemImage:"trash",role:.destructive){HistoryItem.remove(item);history=HistoryItem.load()}
+                                    }
+                            }
                         }
-                    }
-                } else {
-                    if downloads.isEmpty {Text("暂无已完成的下载").foregroundStyle(.secondary).padding(.vertical)}
-                    LazyVStack(spacing:12){
-                        ForEach(downloads){t in
-                            historyCard(HistoryItem(t),subtitle:"本地预览"){
-                                previewFile=t.asset.kind == .live ? t.file("paired.mov"):t.resultURL
-                            }.contextMenu{
-                                if t.asset.kind == .live {Button("查看实况封面",systemImage:"photo"){previewFile=t.resultURL}}
-                                ForEach(t.exportFiles,id:\.self){file in ShareLink(item:file){Label("导出 "+file.lastPathComponent,systemImage:"square.and.arrow.up")}}
-                                Button("删除本地文件",systemImage:"trash",role:.destructive){deleting=t}
+                    } else {
+                    if completedIDs.isEmpty {ContentUnavailableView("暂无已完成的下载",systemImage:"arrow.down.circle")}
+                        LazyVGrid(columns:grid,spacing:14){
+                            ForEach(downloads){t in
+                                historyCard(HistoryItem(t),subtitle:tr("本地预览")){
+                                    previewFile=t.asset.kind == .live ? t.file("paired.mov"):t.resultURL
+                                }.contextMenu{
+                                    if let u=t.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
+                                    if t.asset.kind == .live {Button("查看实况封面",systemImage:"photo"){previewFile=t.resultURL}}
+                                    ForEach(t.exportFiles,id:\.self){file in ShareLink(item:file){Label(tr("导出 ")+file.lastPathComponent,systemImage:"square.and.arrow.up")}}
+                                    Button("删除本地文件",systemImage:"trash",role:.destructive){deleting=t}
+                                }
                             }
                         }
                     }
-                }
-            }.onAppear{if history.isEmpty {historyTab=1}}
+                }.frame(maxWidth:1150).padding(18).frame(maxWidth:.infinity)
+            }.navigationTitle("历史").background(TideBackground())
+            .onAppear{if history.isEmpty && !downloads.isEmpty {historyTab=1}}
         }
     }
     func historyCard(_ item:HistoryItem,subtitle:String,action:@escaping ()->Void)->some View{
@@ -203,21 +247,21 @@ struct Root:View {
                     .overlay{Thumb(url:item.thumb,site:item.site)}
                     .clipShape(.rect(cornerRadius:16))
                 VStack(alignment:.leading,spacing:6){
-                    HStack{Text(item.site.rawValue).foregroundStyle(Color.tide);Spacer();Text(item.date,style:.relative).foregroundStyle(.secondary)}.font(.caption)
+                    HStack{Text(item.site.label).foregroundStyle(Color.tide);Spacer();Text(item.date,style:.relative).foregroundStyle(.secondary)}.font(.caption)
                     Text(item.title).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
                     Text(item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     Label(subtitle,systemImage:"eye").font(.caption.bold()).foregroundStyle(Color.tide)
                 }.frame(maxWidth:.infinity,alignment:.leading)
-            }.contentShape(.rect).padding(13).background(Color(.secondarySystemGroupedBackground),in:.rect(cornerRadius:23))
+            }.contentShape(.rect).padding(13).background(Color.surface,in:.rect(cornerRadius:23))
         }.buttonStyle(.plain)
     }
     func route(_ url:URL){
         let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
-        if url.host=="downloads" {selected=nil;settings=false;tab=1;return}
+        if url.host=="downloads" {selected=nil;tab=1;return}
         if url.host=="live",let raw=args.first(where:{$0.name=="job"})?.value {
             do {
                 let task=try LiveImport.parse(raw)
-                selected=nil;settings=false
+                selected=nil
                 if liveImport {accept(task)} else {pending=task}
             } catch {importError=error.localizedDescription}
             return
@@ -230,15 +274,15 @@ struct Root:View {
             do {
                 let assets=try task.assets()
                 _=await Library.prepare()
-                let post=Post(source:URL(string:"https://www.xiaohongshu.com/")!,site:.red,title:task.title.isEmpty ? "小红书实况":task.title)
+                let post=Post(source:URL(string:"https://www.xiaohongshu.com/")!,site:.red,title:task.title.isEmpty ? tr("小红书实况"):task.title)
                 _=center.enqueue(assets,post:post,album:true,retries:task.retries)
                 tab=1
             } catch {importError=error.localizedDescription}
         }
     }
     func open(_ text:String){
-        guard let url=Resolver.link(text) else {hint="没有识别到有效链接";return}
-        lookup?.cancel();focused=false;busy=true;tab=0;hint="";settings=false
+        guard let url=Resolver.link(text) else {hint=tr("没有识别到有效链接");return}
+        lookup?.cancel();focused=false;busy=true;tab=0;hint=""
         lookup=Task {
             defer{if !Task.isCancelled {busy=false}}
             do {
@@ -249,9 +293,9 @@ struct Root:View {
     }
     func readPasteboard(){
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-TideUITest"){return}
+        if ProcessInfo.processInfo.arguments.contains("-TideUITest") || ProcessInfo.processInfo.arguments.contains("-GalleryProbe"){return}
         #endif
-        guard autoClip,tab==0,selected==nil,!settings,!busy,pending==nil else{return}
+        guard autoClip,tab==0,selected==nil,!busy,pending==nil else{return}
         let pb=UIPasteboard.general
         guard lastChange != pb.changeCount else{return}
         lastChange=pb.changeCount
@@ -260,8 +304,8 @@ struct Root:View {
         clipTask=Task {
             guard !Task.isCancelled,let u=Resolver.link(pb.string ?? pb.url?.absoluteString ?? "") else{return}
             let direct=["mp4","mov","m4v","jpg","jpeg","webp","png","heic"].contains(u.pathExtension.lowercased())
-            guard Site.detect(u) != .web || direct || u.host?.lowercased()=="t.cn" else{return}
             link=u
+            guard Site.detect(u) != .web || direct || u.host?.lowercased()=="t.cn" else{return}
             let post=try? await Resolver.resolve(u,retries:0)
             if !Task.isCancelled {card=post}
         }
@@ -292,7 +336,7 @@ struct QueueView:View {
             SiteBadge(site:item.site)
             VStack(alignment:.leading,spacing:5){
                 Text(item.title).font(.headline).lineLimit(1)
-                Text([item.asset.kind == .live ? "实况":item.asset.kind == .video ? "视频":"图片",item.asset.quality,item.phase.rawValue].joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)
+                Text([tr(item.asset.kind == .live ? "实况":item.asset.kind == .video ? "视频":"图片"),item.asset.quality,tr(item.phase.rawValue)].joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)
                 if item.active {
                     ProgressView(value:item.progress)
                     Text("\(Int(item.progress*100))%  "+item.message).monospacedDigit().font(.caption)
@@ -300,11 +344,12 @@ struct QueueView:View {
             }
             Spacer(minLength:0)
             Menu {
+                if let u=item.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
                 if item.phase == .running {Button("取消下载",role:.destructive){center.cancel(item)}}
                 if !item.active {
                     if item.phase != .finished {Button("重试",systemImage:"arrow.clockwise"){center.retry(item)}}
                     if !item.saved && item.phase == .finished {Button("存入相册",systemImage:"photo"){center.retry(item,save:true)}}
-                    ForEach(item.exportFiles,id:\.self){u in ShareLink(item:u){Label("导出 "+u.lastPathComponent,systemImage:"square.and.arrow.up")}}
+                    ForEach(item.exportFiles,id:\.self){u in ShareLink(item:u){Label(tr("导出 ")+u.lastPathComponent,systemImage:"square.and.arrow.up")}}
                     Button("删除本地记录",systemImage:"trash",role:.destructive){remove=item}
                 }
             } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:34,height:42)}.disabled(item.phase == .processing)

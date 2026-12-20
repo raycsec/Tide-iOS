@@ -2,7 +2,7 @@ import SwiftUI
 import WebKit
 
 struct Settings:View {
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.openURL) private var openURL
     @AppStorage("theme",store:Space.defaults) var theme=0
     @AppStorage("autoClip",store:Space.defaults) var clip=true
     @AppStorage("liveImport",store:Space.defaults) var liveImport=false
@@ -19,34 +19,45 @@ struct Settings:View {
     var body:some View {
         NavigationStack {
             Form {
+                Section("显示与语言") {
+                    Picker("外观",selection:$theme){Text("跟随系统").tag(0);Text("浅色").tag(1);Text("深色").tag(2)}
+                    Button {
+                        if let u=URL(string:UIApplication.openSettingsURLString){openURL(u)}
+                    }label:{
+                        HStack{
+                            Label("应用语言",systemImage:"globe").foregroundStyle(.primary)
+                            Spacer()
+                            Text(Locale.current.localizedString(forIdentifier:Bundle.main.preferredLocalizations.first ?? "zh-Hans") ?? "").foregroundStyle(.secondary)
+                            Image(systemName:"arrow.up.right").font(.footnote)
+                        }
+                    }
+                }
                 Section("常用") {
                     Toggle("剪贴板识别",isOn:$clip)
                     Toggle("保存到相册",isOn:$album)
                     Toggle("实时活动",isOn:$activity)
                     Toggle("自动接收实况下载链接",isOn:$liveImport)
                     Toggle("默认勾选文案",isOn:$copy)
-                    Picker("外观",selection:$theme){Text("跟随系统").tag(0);Text("浅色").tag(1);Text("深色").tag(2)}
                 }
                 Section("默认画质"){
-                    Picker("小红书图片",selection:$edge){ForEach([0,-1,2160,1440,1080,720],id:\.self){v in Text(v==0 ? "AUTO":v<0 ? "原尺寸 JPEG":"长边 \(v)").tag(v)}}
+                    Picker("小红书图片",selection:$edge){ForEach([0,-1,2160,1440,1080,720],id:\.self){v in Text(v==0 ? "AUTO":v<0 ? tr("原尺寸 JPEG"):fmt("长边 %ld",v)).tag(v)}}
                     Picker("JPEG 质量",selection:$quality){ForEach([95,90,85,75],id:\.self){Text("Q\($0)").tag($0)}}
-                    Picker("视频",selection:$video){ForEach([0,4320,2160,1440,1080,720,480],id:\.self){v in Text(v==0 ? "最高":"\(v)p").tag(v)}}
+                    Picker("视频",selection:$video){ForEach([0,4320,2160,1440,1080,720,480],id:\.self){v in Text(v==0 ? tr("最高"):"\(v)p").tag(v)}}
                     Stepper("失败重试 \(retries) 次",value:$retries,in:0...3)
                     Picker("并行下载",selection:$lanes){
-                        ForEach([1,2,4,6,8],id:\.self){n in Text(n==1 ? "单路":"\(n) 路").tag(n)}
+                        ForEach([1,2,4,6,8],id:\.self){n in Text(n==1 ? tr("单路"):fmt("%ld 路",n)).tag(n)}
                     }
                     Text("支持分段的大视频会并行下载。实际并发由系统和服务器决定。").font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
-                    ForEach(Site.allCases.filter{$0 != .web},id:\.self){site in
+                    ForEach(Site.allCases.filter{$0 != .web && $0 != .youtube},id:\.self){site in
                         Button {login=site} label:{
-                            HStack{SiteBadge(site:site);Text(site.rawValue).foregroundStyle(.primary);Spacer();Text(synced.contains(site) ? "已有会话":"网页登录").font(.subheadline);Image(systemName:"chevron.right").font(.caption)}
+                            HStack{SiteBadge(site:site);Text(site.label).foregroundStyle(.primary);Spacer();Text(synced.contains(site) ? tr("已有会话"):tr("网页登录")).font(.subheadline);Image(systemName:"chevron.right").font(.caption)}
                         }.contextMenu{Button("清除此平台登录状态",role:.destructive){clear(site)}}
                     }
                 } header:{Text("平台账号")} footer:{Text("在平台官方网页完成登录，点「完成」同步到主应用。长按平台可清除会话。登录状态不代表拥有所有画质权限。分享扩展独立运行。")}
                 Section {Text("仅下载你有权保存的内容。后台传输由 iOS 调度，强制退出会中止传输。下载记录保留本机原件，删除记录可释放空间。").font(.footnote).foregroundStyle(.secondary)}
-            }.navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
-            .toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
+            }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("设置")
             .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {login=nil}})){
                 if let s=login {Browser(site:s){sync(s)}}
             }.onAppear{refresh()}

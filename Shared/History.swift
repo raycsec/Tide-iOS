@@ -15,7 +15,7 @@ struct HistoryItem:Codable,Identifiable {
         url=t.source ?? t.resultURL
         title=t.title;site=t.site;date=t.created
         thumb=t.asset.kind == .video ? t.asset.preview:t.resultURL
-        summary=t.asset.kind == .live ? "实况照片":t.asset.kind == .video ? "视频":"图片"
+        summary=t.asset.kind == .live ? tr("实况照片"):t.asset.kind == .video ? tr("视频"):tr("图片")
         summary += " · "+t.asset.resolution
     }
     static var path:URL {Space.root.appendingPathComponent("history.json")}

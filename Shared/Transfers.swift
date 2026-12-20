@@ -1,5 +1,8 @@
 import Foundation
 import ActivityKit
+#if MAIN_APP
+import UIKit
+#endif
 import Photos
 import Combine
 import ImageIO
@@ -115,8 +118,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func reload(){
         let disk=Transfer.readAll()
-        let own=rows.filter{$0.session==Space.own && $0.active}
-        rows=disk.map{d in own.first{$0.id==d.id} ?? d}
+        let own=Dictionary(uniqueKeysWithValues:rows.filter{$0.session==Space.own && $0.active}.map{($0.id,$0)})
+        rows=disk.map{own[$0.id] ?? $0}
         for item in rows where item.phase == .processing && !processing.contains(item.id) && item.session==Space.own {
             if item.plan != nil {assemble(item)} else {finish(item)}
         }
@@ -125,6 +128,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         for a in Activity<TransferAttributes>.activities where activity?.id != a.id {
             if rows.contains(where:{$0.active}) && activity==nil {activity=a;batch=Set(rows.filter(\.active).map(\.id))}
             else {Task{await a.end(nil,dismissalPolicy:.immediate)}}
+        }
+        let active=rows.filter(\.active)
+        if !active.isEmpty, UIApplication.shared.applicationState == .active {
+            batch.formUnion(active.map(\.id))
+            beginActivity(active.first?.title ?? tr("拾流"))
+            updateActivity(force:true)
         }
         #endif
     }
@@ -151,7 +160,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         if index>0 {item.usedBackup=true}
         item.generation=UUID()
         item.phase = .running
-        item.message=item.attempt>0 ? (index>0 ? "备用地址":"重试 \(item.attempt)") : item.isSecond ? (item.asset.kind == .live ? "实况视频":"音轨") : ""
+        item.message=item.attempt>0 ? (index>0 ? tr("备用地址"):fmt("重试 %ld",item.attempt)) : item.isSecond ? (item.asset.kind == .live ? tr("实况视频"):tr("音轨")) : ""
         let probe=item.asset.kind == .video && !item.isSecond && item.plain != true && lanes>1
         if probe {
             req.setValue("bytes=0-\(SegmentPlan.first-1)",forHTTPHeaderField:"Range")
@@ -172,11 +181,11 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             if var plan=item.plan,plan.pieces.indices.contains(index) {
                 plan.pieces[index].bytes=min(plan.pieces[index].count,totalBytesWritten)
                 item.plan=plan
-                item.progress=Double(plan.pieces.map(\.bytes).reduce(0,+))/Double(plan.total)*(item.dual ? 0.55:0.95)
-                put(item,persist:false)
+                let value=Double(plan.pieces.map(\.bytes).reduce(0,+))/Double(plan.total)*(item.dual ? 0.55:0.95)
+                if value-item.progress>=0.005 {item.progress=value;put(item,persist:false)}
             } else if (downloadTask.response as? HTTPURLResponse)?.statusCode==200 {
-                item.progress=Double(totalBytesWritten)/Double(totalBytesExpectedToWrite)*(item.dual ? 0.55:0.95)
-                put(item,persist:false)
+                let value=Double(totalBytesWritten)/Double(totalBytesExpectedToWrite)*(item.dual ? 0.55:0.95)
+                if value-item.progress>=0.005 {item.progress=value;put(item,persist:false)}
             }
             return
         }
@@ -201,7 +210,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             guard total==Int64(length) else{error(item,"文件返回不完整。");return}
         }
         guard (200...299).contains(code),!mime.contains("html"),!mime.contains("json"),!mime.contains("mpegurl") else {
-            error(item,"HTTP \(code)，链接失效或没有访问权限。");return
+            error(item,fmt("HTTP %ld，链接失效或没有访问权限。",code));return
         }
         if !item.isSecond && item.asset.kind != .video {
             guard let img=CGImageSourceCreateWithURL(location as CFURL,nil),CGImageSourceGetCount(img)>0,
@@ -246,16 +255,24 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         } else {fail(t,reason)}
     }
     func fail(_ item:Transfer,_ reason:String){
-        var t=item;t.phase = .failed;t.message=reason;put(t)
+        var t=item;t.phase = .failed;t.message=tr(reason);put(t)
     }
     func finish(_ input:Transfer) {
         guard processing.insert(input.id).inserted else{return}
+        #if MAIN_APP
+        ProcessingWindow.shared.begin(input.id)
+        #endif
         var t=input
         t.phase = .processing;t.progress=0.96
-        t.message=t.asset.kind == .live ? "合成实况":t.dual ? "合并音视频":"保存中"
+        t.message=t.asset.kind == .live ? tr("合成实况"):t.dual ? tr("合并音视频"):tr("保存中")
         put(t)
         Task {
-            defer { processing.remove(t.id);release(t.session) }
+            defer {
+                #if MAIN_APP
+                ProcessingWindow.shared.end(input.id)
+                #endif
+                processing.remove(t.id);release(t.session)
+            }
             do {
                 if t.asset.kind == .live {
                     try await Library.pair(t.primary,motion:t.secondary,output:t.resultURL,video:t.file("paired.mov"))
@@ -264,11 +281,11 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 }
                 if t.album && !t.saved {try await Library.add(t);t.saved=true}
                 t.phase = .finished;t.progress=1
-                t.message=t.saved ? (t.asset.kind == .live ? "实况已存入相册":"已存入相册"):"已保存在下载中"
-                if t.usedBackup {t.message += t.asset.kind == .image && t.fileExt=="jpg" ? " · 回退 JPG":" · 使用备用源"}
+                t.message=t.saved ? (t.asset.kind == .live ? tr("实况已存入相册"):tr("已存入相册")):tr("已保存在下载中")
+                if t.usedBackup {t.message += t.asset.kind == .image && t.fileExt=="jpg" ? tr(" · 回退 JPG"):tr(" · 使用备用源")}
                 put(t)
             }catch{
-                fail(t,error.localizedDescription+(t.exportFiles.isEmpty ? "" : " 原件已保留。"))
+                fail(t,error.localizedDescription+(t.exportFiles.isEmpty ? "" : tr(" 原件已保留。")))
             }
         }
     }
@@ -289,7 +306,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     func cancel(_ item:Transfer){
         guard item.phase == .running else{return}
         var t=item
-        t.phase = .cancelled;t.message="已停止";put(t)
+        t.phase = .cancelled;t.message=tr("已停止");put(t)
         stopTasks(item)
     }
     func remove(_ item:Transfer){
@@ -309,8 +326,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func beginActivity(_ title:String) {
         #if MAIN_APP
-        guard activity==nil,ActivityAuthorizationInfo().areActivitiesEnabled,Space.defaults.object(forKey:"activity") as? Bool != false else{return}
-        let state=TransferAttributes.ContentState(progress:0,detail:"正在下载",total:batch.count,ended:false)
+        guard activity==nil,UIApplication.shared.applicationState == .active,ActivityAuthorizationInfo().areActivitiesEnabled,Space.defaults.object(forKey:"activity") as? Bool != false else{return}
+        let state=TransferAttributes.ContentState(progress:0,detail:tr("正在下载"),total:batch.count,ended:false)
         activity=try? Activity.request(attributes:TransferAttributes(title:String(title.prefix(52))),content:ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:1800)),pushType:nil)
         #endif
     }
@@ -323,7 +340,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let done=items.filter{$0.phase == .finished}.count
         let ended=items.allSatisfy{!$0.active}
         let value=items.map(\.progress).reduce(0,+)/Double(items.count)
-        let detail=ended ? "已完成 \(done) / \(items.count) 项" : "\(items.count) 项 · 已完成 \(done)"
+        let detail=ended ? fmt("已完成 %ld / %ld 项",done,items.count) : fmt("%ld 项 · 已完成 %ld",items.count,done)
         let state=TransferAttributes.ContentState(progress:value,detail:detail,total:items.count,ended:ended)
         let content=ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:900))
         if ended {

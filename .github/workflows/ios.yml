@@ -24,7 +24,7 @@ jobs:
           xcrun simctl list devices available | head -30 || true
       - name: Parser tests
         run: |
-          swiftc -swift-version 5 Shared/Resolver.swift Shared/LiveImport.swift Shared/Ranges.swift Tests/main.swift -o /tmp/parse-test
+          swiftc -swift-version 5 Shared/Language.swift Shared/Sources.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/LiveImport.swift Shared/Ranges.swift Tests/main.swift -o /tmp/parse-test
           /tmp/parse-test
       - name: Build for iPhone
         run: bash Scripts/build.sh
@@ -34,7 +34,7 @@ jobs:
           path: out/Tide.ipa
           retention-days: 14
       - name: Check simulator, Live Photo and URLSession
-        timeout-minutes: 6
+        timeout-minutes: 10
         run: bash Scripts/screens.sh
       - uses: actions/upload-artifact@v6
         if: always() && hashFiles('out/Tide.ipa') != ''
