@@ -186,7 +186,7 @@ enum Resolver {
         }
         return Page(url:final,body:String(decoding:data,as:UTF8.self),mime:mime)
     }
-    static func resolve(_ u:URL,retries:Int=2) async throws -> Post {
+    static func resolve(_ u:URL,retries:Int=2,preview:Bool=false) async throws -> Post {
         #if MAIN_APP
         let site=Site.detect(u)
         if [.red,.bili,.douyin,.weibo].contains(site){await WebSessions.shared.synchronize(site)}
@@ -196,7 +196,7 @@ enum Resolver {
         for i in 0...allowed {
             try Task.checkCancellation()
             do {
-                var post=try await load(u)
+                var post=try await load(u,preview:preview)
                 post.images=post.images.filter{!$0.urls.isEmpty}
                 post.videos=post.videos.filter{!$0.urls.isEmpty}
                 if post.site != .web {post.videos.sort(by:VideoProfile.higher)}
@@ -211,7 +211,7 @@ enum Resolver {
         }
         throw last
     }
-    static func load(_ u:URL) async throws -> Post {
+    static func load(_ u:URL,preview:Bool=false) async throws -> Post {
         let site=Site.detect(u)
         let suffix=WebLink.suffix(u)
         if WebLink.movies.contains(suffix) {return Post(source:u,site:site,title:u.lastPathComponent,videos:[Resource(kind:.video,urls:[u],tag:suffix.uppercased())])}
@@ -254,7 +254,7 @@ enum Resolver {
                let a=URL(string:"https://m.weibo.cn/statuses/show?id="+code),
                let reply=try? await fetch(a,site:.weibo),let post=weibo(reply.json.obj("data"),url:page.url){return post}
         case .youtube:return try YouTubeSource.extract(page)
-        case .web:return try await ExpandedWeb.resolve(page)
+        case .web:return try await ExpandedWeb.resolve(page,preview:preview)
         }
         // Site-specific login walls must not become a gallery of site chrome.
         return generic(page,site:platform)

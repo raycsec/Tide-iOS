@@ -132,6 +132,7 @@ python3 -u Scripts/background_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt
 shot "$PHONE" zh-Hans dark -QueuePauseProbe DownloadsPaused
 shot "$PHONE" zh-Hans dark -LogsProbe Logs
 shot "$PHONE" zh-Hans light -LogDetailProbe LogDetail
+python3 -u Scripts/web_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
 if [ "$mode" = "transport" ]; then
   printf '%s' "$background_status" > build/background-status
   exit 0
@@ -220,3 +221,5 @@ grep -q '^PASS: background cold start,' out/Build.txt
 grep -q '^PASS: SF Symbol scroll-to-top button appeared' out/Build.txt
 grep -q '^PASS: first byte, unknown length' out/Build.txt
 grep -q '^PASS: diagnostic log' out/Build.txt
+grep -q '^PASS: web transfer suite complete' out/Build.txt
+grep -q '^PASS: two identity keys' out/Build.txt

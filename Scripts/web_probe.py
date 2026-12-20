@@ -1,0 +1,181 @@
+"""Test the real simulator pipeline using local generated media and disposable test keys."""
+import collections
+import http.server
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from background_probe import simctl
+
+DOM = """<!doctype html><html><head><meta name="viewport" content="width=device-width">
+<title>Gallery</title><link rel="stylesheet" href="page.css"></head>
+<body style="min-height:2600px">
+<img src="first.png"><a href="full.jpg"><img src="small.png"></a>
+<img src="dead.png"><button data-mfp-src="card.html"></button>
+<a href="related.html">More</a>
+<a href="day.mp4">Day</a><a href="night.mp4">Night</a>
+<a href="master.m3u8">First</a><a href="vod.mpd">Second</a>
+<a href="protected.m3u8">Not available</a>
+<div id="component"></div><script>
+function paint(node, name) {
+ const img=document.createElement("img"); img.src=[name,"png"].join("."); node.appendChild(img);
+}
+paint(document.getElementById("component").attachShadow({mode:"open"}), "shadow");
+addEventListener("scroll",()=>paint(document.body,"scroll"),{once:true});
+</script></body></html>"""
+MASTER = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=220000,RESOLUTION=640x360,FRAME-RATE=25
+lo.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,FRAME-RATE=50
+hi.m3u8
+"""
+VOD = """#EXTM3U
+#EXT-X-TARGETDURATION:3
+#EXT-X-MEDIA-SEQUENCE:257
+#EXT-X-KEY:METHOD=AES-128,URI="first.key"
+#EXTINF:1,
+first.bin
+#EXT-X-KEY:METHOD=AES-128,URI="second.key",IV=0xabcd
+#EXTINF:1,
+second.bin
+#EXT-X-ENDLIST
+"""
+
+
+def test(device, bundle):
+    token = str(uuid.uuid4()).upper()
+    docs = Path(simctl("get_app_container", device, bundle, "data")) / "Documents"
+    if not docs.is_dir() or not docs.is_absolute():
+        raise RuntimeError("No simulator data container")
+    root = docs / ("WebTest-" + token)
+    root.mkdir(mode=0o700)
+    keys = [os.urandom(16), os.urandom(16)]
+    counts = collections.Counter()
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_HEAD(self):
+            self.respond(True)
+
+        def do_GET(self):
+            self.respond(False)
+
+        def respond(self, head):
+            if not self.path.startswith("/" + token + "/"):
+                self.send_error(404)
+                return
+            name = self.path.split("/")[-1].split("?")[0]
+            with lock:
+                if not head:
+                    counts[name] += 1
+                occurrence = counts[name]
+            movie = (root / "sample.mp4").read_bytes()
+            mid = len(movie) // 2
+            mpd = f"""<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">
+                <Representation id="test" width="640" height="480" bandwidth="650000">
+                <SegmentList><Initialization sourceURL="source" range="0-{mid-1}"/>
+                <SegmentURL media="source" mediaRange="{mid}-{len(movie)-1}"/></SegmentList>
+                </Representation></AdaptationSet></Period></MPD>"""
+            fixtures = {
+                "index.html": ("text/html", DOM),
+                "card.html": ("text/html", '<img src="extra.png">'),
+                "related.html": ("text/html", '<img src="related.png">'),
+                "page.css": ("text/css", "body{background-image:url(wall.png)}"),
+                "master.m3u8": ("application/vnd.apple.mpegurl", MASTER),
+                "hi.m3u8": ("application/vnd.apple.mpegurl", VOD),
+                "lo.m3u8": ("application/vnd.apple.mpegurl", VOD),
+                "protected.m3u8": ("application/vnd.apple.mpegurl", '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fixture"\n#EXTINF:2,\nblocked.ts\n#EXT-X-ENDLIST\n'),
+                "vod.mpd": ("application/dash+xml", mpd),
+            }
+            headers, status = {}, 200
+            if name in fixtures:
+                mime, text = fixtures[name]
+                data = text.encode()
+            elif name == "dead.png":
+                self.send_error(404)
+                return
+            elif name.endswith((".png", ".jpg")):
+                mime, data = "image/png", (root / "image.png").read_bytes()
+            elif name.endswith(".mp4"):
+                mime, data = "video/mp4", movie
+            elif name == "source":
+                mime = "video/mp4"
+                ranges = {f"bytes=0-{mid-1}": (0, mid), f"bytes={mid}-{len(movie)-1}": (mid, len(movie))}
+                interval = ranges.get(self.headers.get("Range"))
+                if not interval:
+                    self.send_error(416)
+                    return
+                left, right = interval
+                data, status = movie[left:right], 206
+                headers["Content-Range"] = f"bytes {left}-{right-1}/{len(movie)}"
+            elif name in ("first.key", "second.key"):
+                mime, data = "application/octet-stream", keys[int(name == "second.key")]
+            elif name in ("first.bin", "second.bin"):
+                if name == "second.bin" and occurrence == 1:
+                    self.send_error(503)
+                    return
+                index = int(name == "second.bin")
+                payload = movie[mid:] if index else movie[:mid]
+                vector = (0xabcd if index else 257).to_bytes(16, "big")
+                data = subprocess.run(["openssl", "enc", "-aes-128-cbc", "-K", keys[index].hex(),
+                                       "-iv", vector.hex()], input=payload, capture_output=True).stdout
+                mime = "application/octet-stream"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if not head:
+                self.wfile.write(data)
+
+    try:
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            print("Starting local web and stream fixture", flush=True)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                simctl("launch", "--terminate-running-process", device, bundle, "-TideUITest",
+                       "-WebTransferProbe", str(server.server_port), token, "-AppleLanguages", "(zh-Hans)")
+                report = root / "report"
+                end = time.monotonic() + 275
+                text = ""
+                while time.monotonic() < end:
+                    if report.is_file():
+                        text = report.read_text(encoding="utf8")
+                        if "FAIL:" in text or "PASS: web transfer suite complete" in text:
+                            break
+                    time.sleep(0.3)
+                print(text, flush=True)
+                if "PASS: web transfer suite complete" not in text:
+                    raise RuntimeError("Web fixture failed or timed out")
+                if any(counts[k] != v for k, v in {"source": 2, "first.bin": 1, "second.bin": 2,
+                       "first.key": 1, "second.key": 1, "blocked.ts": 0}.items()):
+                    raise RuntimeError("Unexpected retries, key fetch or segment count")
+                print("PASS: two identity keys, one isolated retry, exact DASH ranges, no protected requests", flush=True)
+                time.sleep(8)
+                simctl("io", device, "screenshot", "out/WebGallery.png")
+            finally:
+                server.shutdown()
+    finally:
+        if root.is_dir() and not root.is_symlink():
+            shutil.rmtree(root)
+
+
+if __name__ == "__main__":
+    try:
+        test(*sys.argv[1:])
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"FAIL: web integration: {exc}", flush=True)
+        sys.exit(1)

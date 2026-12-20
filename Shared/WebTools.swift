@@ -102,8 +102,12 @@ struct WebTools:View {
                     status=fmt("已移除 %ld 个失效地址",checked.removed)
                     if checked.unknown>0 {status+=" · "+fmt("%ld 个待确认",checked.unknown)}
                 case .silent:
-                    let items=try await RenderedPage.silent(post.source)
-                    result=try await RenderedMedia.merge(items,into:post)
+                    async let rendered=RenderedPage.silent(post.source)
+                    let supplemented=try await ExpandedWeb.supplement(post)
+                    guard !Task.isCancelled,generation==ticket else{return}
+                    if !info.pending.isEmpty {apply(supplemented)}
+                    let items=try await rendered
+                    result=try await RenderedMedia.merge(items,into:supplemented)
                 case .related:result=try await ExpandedWeb.related(post)
                 case .rendered(let items):result=try await RenderedMedia.merge(items,into:post)
                 }

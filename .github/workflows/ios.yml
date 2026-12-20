@@ -11,7 +11,7 @@ concurrency:
 jobs:
   ios:
     runs-on: xcode-27
-    timeout-minutes: 50
+    timeout-minutes: 62
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     steps:
@@ -36,7 +36,7 @@ jobs:
           path: out/Tide.ipa
           retention-days: 14
       - name: Check background transfers and Live Photos
-        timeout-minutes: 24
+        timeout-minutes: 31
         run: bash Scripts/screens.sh transport
       - uses: actions/upload-artifact@v6
         if: always() && hashFiles('out/Build.txt') != ''
@@ -47,6 +47,7 @@ jobs:
             out/DownloadsPaused.png
             out/Logs.png
             out/LogDetail.png
+            out/WebGallery.png
           retention-days: 14
       - name: Check iPhone and Duo screens
         timeout-minutes: 28

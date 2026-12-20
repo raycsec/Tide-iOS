@@ -1,0 +1,99 @@
+#if DEBUG && targetEnvironment(simulator)
+import Foundation
+import AVFoundation
+
+/// Integrates WebKit, parsing, URLSession and assembly with a generated silent
+/// video on a loopback-only fixture server. No third-party URLs or account state.
+@MainActor enum WebProbe {
+    static func run()async->Post? {
+        let args=ProcessInfo.processInfo.arguments
+        guard let index=args.firstIndex(of:"-WebTransferProbe"),args.count>index+2,
+              let port=UInt16(args[index+1]),port>1023,
+              let token=UUID(uuidString:args[index+2])?.uuidString,
+              let host=URL(string:"http://127.0.0.1:\(port)/\(token)/") else{return nil}
+        let root=URL.documentsDirectory.appendingPathComponent("WebTest-"+token,isDirectory:true)
+        let queue=Transfers.shared
+        let fm=FileManager.default
+        var messages=[String]()
+        var ids=[UUID]()
+        func report(_ line:String) {
+            messages.append(line)
+            try? (messages.joined(separator:"\n")+"\n").write(to:root.appendingPathComponent("report"),atomically:true,encoding:.utf8)
+        }
+        defer {
+            for id in ids {
+                if let item=queue.rows.first(where:{$0.id==id}) {
+                    if item.canPause {queue.cancel(item)}
+                    queue.remove(item)
+                }
+            }
+        }
+        do {
+            guard let source=queue.rows.first(where:{$0.phase == .finished && $0.asset.kind == .live && $0.title=="Sunset · 01"
+                    && $0.source?.absoluteString=="https://example.org/photo" && HistoryListing.readable($0)}) else{throw Problem("No synthetic video")}
+            let original=try Data(contentsOf:source.secondary)
+            guard original.count>2048 else{throw Problem("Short synthetic video")}
+            if let preview=SimulatorProbe.example().cover {
+                try Data(contentsOf:preview).write(to:root.appendingPathComponent("image.png"),options:.atomic)
+            }
+            try original.write(to:root.appendingPathComponent("sample.mp4"),options:.atomic)
+            let url=host.appendingPathComponent("index.html")
+            let quick=try await Resolver.resolve(url,retries:0,preview:true)
+            guard quick.images.count==4,quick.webScan?.pending.isEmpty==false else{throw Problem("Missing incremental preview")}
+            let first=try await ExpandedWeb.supplement(quick)
+            guard first.images.first?.id==quick.images.first?.id else{throw Problem("Initial selection was lost")}
+            guard first.clipGroups.count==4,first.videos.count==5,first.images.count==6,
+                  first.webScan?.protectedStreams==1,first.webScan?.related.count==1 else{
+                throw Problem("Static counts \(first.clipGroups.count) \(first.videos.count) \(first.images.count) \(first.webScan?.protectedStreams ?? -1)")
+            }
+            let related=try await ExpandedWeb.related(first)
+            guard related.images.count==7 else{throw Problem("Related images \(related.images.count)")}
+            let checked=try await ExpandedWeb.verify(related){_,_ in}
+            guard checked.removed==1,checked.post.images.count==6 else{throw Problem("HEAD verify \(checked.removed) \(checked.post.images.count)")}
+            report("PASS: web embeds, CSS, linked images, two independent direct clips, linked page and dead link filtering")
+            let rendered=try await RenderedPage.silent(url)
+            let post=try await RenderedMedia.merge(rendered,into:checked.post)
+            guard post.images.contains(where:{$0.urls.first?.lastPathComponent=="scroll.png"}),
+                  post.images.contains(where:{$0.urls.first?.lastPathComponent=="shadow.png"}) else{
+                throw Problem("Missing silent WebKit lazy or shadow image from \(rendered.count) rows")
+            }
+            report("PASS: silent offscreen WKWebView scroll and shadow DOM without presenting a browser")
+            let choices=ShortcutMedia.select(post,kind:"video",videoLimit:0)
+            guard let hls=choices.first(where:{$0.stream?.kind == .hls}),
+                  let dash=choices.first(where:{$0.stream?.kind == .dash}),hls.w==1280,
+                  hls.urls.first?.lastPathComponent=="hi.m3u8",choices.count==4 else{throw Problem("Incorrect rendition choice \(choices.count)")}
+            guard post.historyKeys.count==post.images.count+4 else{throw Problem("Independent video identity mismatch")}
+            for sample in [hls,dash] {
+                guard let id=queue.enqueue([sample],post:post,album:false,retries:2).first else{throw Problem("Enqueue failed")}
+                ids.append(id)
+                let end=ContinuousClock.now.advanced(by:.seconds(105))
+                while ContinuousClock.now<end {
+                    guard let item=queue.rows.first(where:{$0.id==id}) else{throw Problem("Queue item missing")}
+                    if item.phase == .failed {throw Problem("Stream failed \(item.message.prefix(85))")}
+                    if item.phase == .finished {
+                        guard item.progress==1,try Data(contentsOf:item.resultURL)==original,
+                              !fm.fileExists(atPath:item.streamFolder.path),
+                              try await AVURLAsset(url:item.resultURL).loadTracks(withMediaType:.video).first != nil else{
+                            throw Problem("Saved video or cleanup mismatch")
+                        }
+                        report("PASS: \(item.streamName) original movie bytes, video track, queue completion and scratch cleanup")
+                        break
+                    }
+                    try await Task.sleep(for:.milliseconds(180))
+                }
+                guard queue.rows.contains(where:{$0.id==id && $0.phase == .finished}) else{throw Problem("Stream timeout")}
+            }
+            report("PASS: web transfer suite complete")
+            var result=post
+            result.title="城市影像 · 夏日特辑"
+            let thumbnail=SimulatorProbe.example().images.first?.urls.first
+            for i in result.videos.indices {result.videos[i].preview=thumbnail}
+            return result
+        }catch{
+            let detail=(error as? Problem)?.message ?? (error as? StreamIssue)?.rawValue ?? String((error as NSError).code)
+            report("FAIL: web transfer fixture "+detail)
+            return nil
+        }
+    }
+}
+#endif

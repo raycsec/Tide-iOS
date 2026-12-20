@@ -25,6 +25,12 @@ struct WebSummary:Codable,Sendable {
     var related=[URL]()
     var expanded=false
     var dynamic=false
+    // In-memory continuation only. A partially scanned preview must still
+    // decode as an ordinary history entry after an upgrade or a restart.
+    var pending:[WebDependency]=[]
+    private enum CodingKeys:String,CodingKey {
+        case documents,omitted,protectedStreams,unresolvedStreams,clipped,related,expanded,dynamic
+    }
 }
 
 struct ClipGroup:Identifiable {
@@ -58,7 +64,19 @@ enum WebLink {
     static let movies:Set<String>=["mp4","m4v","mov","webm","mkv","ts","avi","mpeg","mpg","m2ts","ogv","3gp"]
     static let manifests:Set<String>=["m3u8","mpd"]
     static func suffix(_ url:URL)->String {url.pathExtension.lowercased()}
+    #if DEBUG && targetEnvironment(simulator)
+    private static func fixture(_ u:URL)->Bool {
+        let args=ProcessInfo.processInfo.arguments
+        guard let i=args.firstIndex(of:"-WebTransferProbe"),args.contains("-TideUITest"),
+              args.count>i+2,let port=UInt16(args[i+1]),port>1023,let token=UUID(uuidString:args[i+2]) else{return false}
+        return u.scheme=="http" && u.user==nil && u.password==nil && u.host=="127.0.0.1" &&
+               u.port==Int(port) && u.path.hasPrefix("/"+token.uuidString+"/")
+    }
+    #endif
     static func isPublic(_ u:URL)->Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if fixture(u){return true}
+        #endif
         guard u.scheme?.lowercased()=="https",u.user==nil,u.password==nil,
               let h=u.host?.lowercased(),h.contains("."),!h.hasSuffix("."),
               !h.contains(":"),!h.contains("%"),h.utf8.count<=253,
@@ -78,6 +96,9 @@ enum WebLink {
             .replacingOccurrences(of:"&#47;",with:"/").replacingOccurrences(of:"&#38;",with:"&")
         guard !path.contains("\\"),let link=URL(string:path,relativeTo:base)?.absoluteURL,
               var parts=URLComponents(url:link,resolvingAgainstBaseURL:false) else{return nil}
+        #if DEBUG && targetEnvironment(simulator)
+        if fixture(link) {return link}
+        #endif
         if parts.scheme?.lowercased()=="http" {parts.scheme="https"}
         parts.host=parts.host?.lowercased()
         if parts.port==443 {parts.port=nil}
@@ -127,8 +148,14 @@ struct WebCatalog {
         self.scope=scope
         visited.insert(existing.source)
         for (i,r) in existing.images.enumerated() {for u in r.urls {photos[u]=i}}
-        for (i,r) in existing.videos.enumerated() {for u in r.urls {clips[u]=i}}
+        for (i,r) in existing.videos.enumerated() {
+            for u in r.urls {clips[u]=i}
+            if let manifest=r.stream?.master {clips[manifest]=i}
+        }
         pageLinks.formUnion(info.related)
+        let pending=info.pending
+        info.pending.removeAll()
+        for doc in pending {dependency(doc.url,mode:doc.mode,depth:doc.depth)}
     }
     init(url:URL) {
         self.init(Post(source:url,site:.web,title:""))
@@ -195,7 +222,7 @@ struct WebCatalog {
         guard WebLink.mediaKind(u) != .image else{return}
         if let index=clips[u] {
             if let poster {post.videos[index].preview=poster}
-            if let group {post.videos[index].videoGroup=group}
+            if let group,post.videos[index].stream==nil {post.videos[index].videoGroup=group}
             if post.videos[index].w==0 && meta.num("width")>0 {
                 post.videos[index].w=meta.num("width");post.videos[index].h=meta.num("height")
             }

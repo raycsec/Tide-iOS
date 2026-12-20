@@ -130,6 +130,7 @@ struct Root:View {
             let args=ProcessInfo.processInfo.arguments
             guard args.contains("-TideUITest") else{return}
             if args.contains("-BackgroundProbe"){await BackgroundProbe.run();return}
+            if args.contains("-WebTransferProbe"){selected=await WebProbe.run();return}
             var sample=SimulatorProbe.example()
             card=sample;link=sample.source
             if args.contains("-PadHistoryProbe"){
@@ -274,7 +275,7 @@ struct Root:View {
             DiagnosticLog.record(.resolve)
             defer{if !Task.isCancelled {busy=false}}
             do {
-                let post=try await Resolver.resolve(url,retries:retries)
+                let post=try await Resolver.resolve(url,retries:retries,preview:true)
                 if !Task.isCancelled {selected=post}
             } catch {
                 if !Task.isCancelled {

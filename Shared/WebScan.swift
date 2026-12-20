@@ -8,7 +8,7 @@ enum ExpandedWeb {
         return p
     }
 
-    static func resolve(_ page:Resolver.Page)async throws->Post {
+    static func resolve(_ page:Resolver.Page,preview:Bool=false)async throws->Post {
         if let ref=WebLink.stream(page.url,type:page.mime) ??
             (page.body.hasPrefix("#EXTM3U") ? StreamRef(kind:.hls):nil) {
             let asset=Resource(kind:.video,urls:[page.url],tag:ref.label,videoGroup:page.url.absoluteString,stream:ref)
@@ -21,7 +21,19 @@ enum ExpandedWeb {
         }
         var catalog=WebCatalog(url:page.url)
         catalog.scan(page)
+        if preview && !catalog.dependencies.isEmpty {
+            // Do not block the first screen on external CSS, frame and script requests.
+            // The originating HTML and its metadata are never downloaded twice.
+            var initial=catalog.result()
+            initial.webScan?.pending=catalog.dependencies
+            initial=try await expand(initial)
+            return initial
+        }
         return try await finish(catalog)
+    }
+    static func supplement(_ post:Post)async throws->Post {
+        guard post.webScan?.pending.isEmpty==false else{return post}
+        return try await finish(WebCatalog(post),skipKnown:post)
     }
     static func related(_ post:Post)async throws->Post {
         var catalog=WebCatalog(post,scope:.related)
