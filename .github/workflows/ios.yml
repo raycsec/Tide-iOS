@@ -1,0 +1,33 @@
+name: iPhone
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: iphone-main
+  cancel-in-progress: true
+jobs:
+  ios:
+    runs-on: xcode-27
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check iOS 27 SDK
+        run: |
+          set -eo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version | grep '^27\.'
+          xcrun simctl list devices available | head -30 || true
+      - name: Test and build
+        if: hashFiles('project.yml') != ''
+        run: bash Scripts/build.sh
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('out/Tide.ipa') != ''
+        with:
+          name: Tide-unsigned
+          path: out/
+          retention-days: 14
