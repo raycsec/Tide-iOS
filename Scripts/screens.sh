@@ -1,12 +1,27 @@
 #!/bin/bash
 set -euo pipefail
+mode=${1:-phone}
+mkdir -p build out
+if [ "$mode" = "pad" ]; then
+  export HOMEBREW_NO_AUTO_UPDATE=1
+  mkdir -p Generated
+  swift Scripts/icon.swift
+  command -v xcodegen || brew install xcodegen
+  xcodegen generate
+fi
 xcrun simctl list devices available --json > build/devices.json
 pick() {
   python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; print(next(d["udid"] for rt,rows in all.items() for d in rows if sys.argv[2] in rt and d["name"]==sys.argv[1]))' "$1" "$runtime"
 }
 runtime=iOS-27-3
 flags=()
-if ! (pick "iPhone 18 Pro" && pick "iPhone Duo") >/dev/null 2>&1; then
+pickPad() {
+  python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; matches=[d for rt,rows in all.items() if sys.argv[1] in rt for d in rows if d["name"].startswith("iPad")]; print(min(matches,key=lambda d:("13-inch" not in d["name"],"Pro" not in d["name"]))["udid"])' "$runtime"
+}
+available() {
+  if [ "$mode" = "pad" ]; then pickPad; else pick "iPhone 18 Pro" && pick "iPhone Duo"; fi
+}
+if ! available >/dev/null 2>&1; then
   runtime=iOS-27-2
   flags=(IPHONEOS_DEPLOYMENT_TARGET=27.2 TIDE_TEST_CONDITIONS=TIDE_OLDER_SIM)
   # Destination selection reads the project before any build variable
@@ -15,8 +30,14 @@ if ! (pick "iPhone 18 Pro" && pick "iPhone Duo") >/dev/null 2>&1; then
   xcodegen generate --spec UITest.yml
 fi
 echo "UI runtime $runtime (simulator only)" | tee -a out/Build.txt
-PHONE=$(pick "iPhone 18 Pro")
-DUO=$(pick "iPhone Duo")
+DUO=""
+if [ "$mode" = "pad" ]; then
+  deviceID=$(pickPad)
+else
+  PHONE=$(pick "iPhone 18 Pro")
+  DUO=$(pick "iPhone Duo")
+  deviceID=$PHONE
+fi
 bundle=app.raysec.tide
 boot() {
   xcrun simctl boot "$1" || true
@@ -36,7 +57,7 @@ shot() {
     for t in $(seq 1 16); do if [ -f "$data/Documents/youtube.txt" ]; then break; fi; sleep 1; done
     if [ -f "$data/Documents/youtube.txt" ]; then cat "$data/Documents/youtube.txt" | tee -a out/Build.txt; fi
     sleep 3
-  elif [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ]; then
+  elif [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ]; then
     sleep 3
   fi
   if [ "$device" = "$DUO" ]; then
@@ -46,13 +67,23 @@ shot() {
     xcrun simctl io "$device" screenshot "out/$name.png"
   fi
 }
-boot "$PHONE"
-xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -quiet build
-install "$PHONE"
+xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$deviceID" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -quiet build
+boot "$deviceID"
+install "$deviceID"
+if [ "$mode" = "pad" ]; then
+  shot "$deviceID" zh-Hans dark -HomeProbe PadHome
+  shot "$deviceID" zh-Hans dark -MixedProbe PadPreview
+  shot "$deviceID" zh-Hans light -PadHistoryProbe PadHistory
+  shot "$deviceID" zh-Hans light -ConfigProbe PadSettings
+  shot "$deviceID" en light -PreviewProbe PadSingle
+  xcrun simctl shutdown "$deviceID" || true
+  exit 0
+fi
 shot "$PHONE" zh-Hans light -URLProbe Tide
 data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
+shot "$PHONE" zh-Hans dark -MixedProbe Mixed
 shot "$PHONE" zh-Hans dark -ConfigProbe Settings
 # Keep the same selection while the OS switches display and contrast modes.
 if xcrun simctl ui "$PHONE" increase_contrast enabled; then

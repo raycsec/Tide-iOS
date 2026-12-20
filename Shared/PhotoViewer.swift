@@ -161,6 +161,11 @@ private struct ZoomImage:UIViewRepresentable {
         var fill=false
         var previous=CGSize.zero
         var action:(()->Void)?
+        // A nil magnification follows the current fit/fill mode. Keep the user's
+        // focal point in image coordinates, even if a wide window clips the pan range.
+        private var magnification:CGFloat?
+        private var focus=CGPoint(x:0.5,y:0.5)
+        private var resizing=false
         override init(frame:CGRect){
             super.init(frame:frame)
             delegate=self
@@ -185,22 +190,55 @@ private struct ZoomImage:UIViewRepresentable {
         }
         override func layoutSubviews(){
             super.layoutSubviews()
-            guard previous != bounds.size,bounds.width>0,bounds.height>0,
+            guard !resizing,previous != bounds.size,bounds.width>0,bounds.height>0,
                   let size=picture.image?.size,size.width>0,size.height>0 else{return}
+            resizing=true
+            defer {resizing=false}
+            let reset=previous == .zero
             previous=bounds.size
             let x=bounds.width/size.width,y=bounds.height/size.height
-            minimumZoomScale=0.0001;maximumZoomScale=max(5,max(x,y)*5)
-            zoomScale=1;picture.frame=CGRect(origin:.zero,size:size);contentSize=size
+            if reset {
+                magnification=nil
+                focus=CGPoint(x:0.5,y:0.5)
+                minimumZoomScale=0.0001
+                zoomScale=1
+                picture.frame=CGRect(origin:.zero,size:size)
+                contentSize=size
+            }
+            minimumZoomScale=min(minimumZoomScale,min(x,y))
+            maximumZoomScale=max(5,max(x,y)*5)
             minimumZoomScale=min(x,y)
-            zoomScale=fill ? max(x,y):minimumZoomScale
+            let target=magnification.map{$0*minimumZoomScale} ?? (fill ? max(x,y):minimumZoomScale)
+            zoomScale=min(maximumZoomScale,max(minimumZoomScale,target))
             centerContent()
-            contentOffset=CGPoint(x:(contentSize.width-bounds.width)/2,y:(contentSize.height-bounds.height)/2)
+            func offset(_ fraction:CGFloat,_ length:CGFloat,_ viewport:CGFloat)->CGFloat {
+                if length<=viewport {return (length-viewport)/2}
+                return min(length-viewport,max(0,fraction*length-viewport/2))
+            }
+            contentOffset=CGPoint(x:offset(focus.x,contentSize.width,bounds.width),
+                                  y:offset(focus.y,contentSize.height,bounds.height))
+        }
+        private func rememberFocus(){
+            guard !resizing,previous==bounds.size,contentSize.width>0,contentSize.height>0 else{return}
+            focus=CGPoint(x:min(1,max(0,bounds.midX/contentSize.width)),
+                          y:min(1,max(0,bounds.midY/contentSize.height)))
         }
         func centerContent(){
             let x=max(0,(bounds.width-contentSize.width)/2),y=max(0,(bounds.height-contentSize.height)/2)
             contentInset=UIEdgeInsets(top:y,left:x,bottom:y,right:x)
         }
         func viewForZooming(in scrollView:UIScrollView)->UIView?{picture}
-        func scrollViewDidZoom(_ scrollView:UIScrollView){centerContent()}
+        func scrollViewDidScroll(_ scrollView:UIScrollView){
+            if isDragging || isDecelerating || isZooming {rememberFocus()}
+        }
+        func scrollViewDidZoom(_ scrollView:UIScrollView){
+            guard !resizing,previous==bounds.size,minimumZoomScale>0 else{return}
+            centerContent()
+            magnification=max(1,zoomScale/minimumZoomScale)
+            rememberFocus()
+        }
+        func scrollViewDidEndZooming(_ scrollView:UIScrollView,with view:UIView?,atScale scale:CGFloat){
+            rememberFocus()
+        }
     }
 }

@@ -12,6 +12,7 @@ struct Detail:View {
     var historyError=""
     var onSubmit:([UUID])->Void
     @Environment(\.dismiss) var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("album",store:Space.defaults) var album=true
     @AppStorage("retries",store:Space.defaults) var retries=2
     #if MAIN_APP
@@ -69,8 +70,36 @@ struct Detail:View {
         }
         return list
     }
-    var body:some View {
-        ScrollView {
+    private var hasCaption:Bool {!post.caption.isEmpty && !(post.warning != nil && post.text.isEmpty)}
+    @ViewBuilder private func media(width:CGFloat) -> some View {
+        let photos = !post.images.isEmpty
+        let wide = width>=650 && !typeSize.isAccessibilitySize
+        if wide,photos,let video=current {
+            HStack(alignment:.top,spacing:24) {
+                VStack(alignment:.leading,spacing:20) {
+                    videoSection(video)
+                    if hasCaption {caption}
+                }.frame(width:(width-24)*0.46)
+                imagesSection.frame(maxWidth:.infinity)
+            }
+        } else if wide,hasCaption,photos || current != nil {
+            HStack(alignment:.top,spacing:24) {
+                Group {
+                    if photos {imagesSection}
+                    else if let video=current {videoSection(video)}
+                }.frame(width:(width-24)*0.56)
+                caption.frame(maxWidth:.infinity)
+            }
+        } else {
+            if let video=current {videoSection(video)}
+            if photos {imagesSection}
+            if hasCaption {caption}
+        }
+    }
+    private func content(in viewport:GeometryProxy)->some View {
+        let side:CGFloat = viewport.size.width>=700 ? 24:16
+        let width=max(0,min(1120,viewport.size.width-2*side))
+        return ScrollView {
             VStack(alignment:.leading,spacing:20){
                 VStack(alignment:.leading,spacing:10){
                     HStack{AuthorAvatar(post:post);Text(post.author.isEmpty ? post.site.label:post.author).font(.subheadline.bold());Spacer();Text(post.summary).font(.caption).foregroundStyle(.secondary)}
@@ -99,11 +128,18 @@ struct Detail:View {
                         #endif
                     }
                 }
-                if let v=current {videoSection(v)}
-                if !post.images.isEmpty {imagesSection}
-                if !post.caption.isEmpty && !(post.warning != nil && post.text.isEmpty) {caption}
-            }.frame(maxWidth:980).padding(18).frame(maxWidth:.infinity)
-        }.background(TideBackground())
+                media(width:width)
+            }.frame(width:width,alignment:.leading).padding(.vertical,16).frame(maxWidth:.infinity)
+        }
+        .safeAreaBar(edge:.bottom,spacing:0) {
+            if post.warning==nil || !post.images.isEmpty || !post.videos.isEmpty {
+                dock.padding(.bottom,viewport.safeAreaInsets.bottom>0 ? 0:8)
+            }
+        }
+    }
+    var body:some View {
+        GeometryReader {viewport in content(in:viewport)}
+        .background(TideBackground())
         .navigationTitle(tr(history == nil ? "预览":"作品详情")).navigationBarTitleDisplayMode(.inline)
         .toolbar{
             if history==nil {ToolbarItem(placement:.topBarLeading){ShareLink(item:post.source)}}
@@ -113,7 +149,6 @@ struct Detail:View {
                 ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark"){if let close=shareClose {close()} else {dismiss()}}}
             }
         }
-        .safeAreaInset(edge:.bottom){if post.warning==nil || !post.images.isEmpty || !post.videos.isEmpty {dock}}
         .onDisappear {preparing?.cancel();preparing=nil;saving=false}
         .onAppear{
             #if DEBUG && targetEnvironment(simulator)
@@ -157,7 +192,7 @@ struct Detail:View {
         #if MAIN_APP
         .sheet(isPresented:$openStudio){YouTubeBrowser(page:.studio)}
         #endif
-        .sheet(item:$playing){resource in MoviePreview(resource:resource,site:post.site)}
+        .sheet(item:$playing){resource in MoviePreview(resource:resource,site:post.site).presentationSizing(.page)}
     }
     var imagesSection:some View {
         VStack(alignment:.leading,spacing:12){
@@ -232,13 +267,14 @@ struct Detail:View {
                 HStack(spacing:12) {
                     Image(systemName:"slider.horizontal.3")
                     VStack(alignment:.leading,spacing:5){
-                        Text(v.quality).font(.subheadline.bold()).foregroundStyle(.primary)
+                        Text(v.quality.replacingOccurrences(of:" Mbps",with:"\u{00A0}Mbps"))
+                            .font(.subheadline.bold()).foregroundStyle(.primary).minimumScaleFactor(0.9)
                         HStack{
                             if v.sounds.indices.contains(audioIndex){Text(v.sounds[audioIndex].title)}
                             FileSizeText(sources:withAudio(v).fileComponents,site:post.site)
                         }.font(.caption).foregroundStyle(.secondary)
                     }
-                    Spacer()
+                    Spacer(minLength:0)
                     Image(systemName:"chevron.right").font(.caption)
                 }.multilineTextAlignment(.leading).padding(15).background(Color.surface,in:.rect(cornerRadius:17))
             }.buttonStyle(.plain)
@@ -259,19 +295,25 @@ struct Detail:View {
     func copy(_ s:String){UIPasteboard.general.string=s;notice=tr("文案已复制")}
     var selectionCount:Int {picked.count+(movie ? 1:0)}
     var dock:some View {
-        VStack(spacing:8){
-            if !notice.isEmpty {Text(notice).font(.footnote).foregroundStyle(.secondary).lineLimit(3)}
-            HStack {
-                Button("全部下载"){
+        let layout=typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing:8)):AnyLayout(HStackLayout(spacing:12))
+        return VStack(spacing:4){
+            if !notice.isEmpty {
+                Text(notice).font(.footnote).lineLimit(3).padding(.horizontal,12).padding(.vertical,5)
+                    .background(.regularMaterial,in:Capsule())
+            }
+            layout {
+                Button {
                     picked=Set(post.images.map(\.id));movie=current != nil;submit()
-                }.frame(maxWidth:.infinity).buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
+                } label:{
+                    Text("全部下载").frame(maxWidth:.infinity)
+                }.buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
                 Button {submit()} label:{
                     HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && withText ? "doc.on.doc":"arrow.down.to.line")}
                         Text(selectionCount==0 ? (withText ? tr("复制文案"):tr("请选择内容")):fmt("下载 %ld 项",selectionCount)).bold()}
                         .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
                 }.buttonStyle(.glassProminent).tint(.action).disabled(selectionCount==0 && !withText)
             }.controlSize(.large).disabled(saving)
-        }.padding(.vertical,12).padding(.horizontal,18).frame(maxWidth:760).frame(maxWidth:.infinity).background(.ultraThinMaterial)
+        }.padding(.top,4).padding(.horizontal,16).frame(maxWidth:620)
         .confirmationDialog(
             Text(pending?.needsLocalConsent == true ? tr("没有相册写入权限") : fmt("相册中已有 %ld 项",pending?.batch.duplicateCount ?? 0)),
             isPresented:Binding(get:{pending != nil},set:{if !$0 {pending=nil}}),

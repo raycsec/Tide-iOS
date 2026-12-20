@@ -23,7 +23,9 @@ for entitlements in ('Tide', 'Share'):
 for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'PlugIns/TideActivity.appex','.activity')]:
  p=plistlib.loads((target/'Info.plist').read_bytes())
  assert p['CFBundleIdentifier']==identity+suffix
+ assert set(p['UIDeviceFamily'])=={1,2},(suffix,p.get('UIDeviceFamily'))
  if not suffix:
+  assert len(p['UISupportedInterfaceOrientations~ipad'])==4 and not p.get('UIRequiresFullScreen',False)
   assert p['BGTaskSchedulerPermittedIdentifiers']==[identity+'.finalize']
   assert p['CFBundleURLTypes'][0]['CFBundleURLName']==identity
  assert p['MinimumOSVersion']=='27.3' and p['DTSDKName'].startswith('iphoneos27.3') and (target/p['CFBundleExecutable']).stat().st_size>10000

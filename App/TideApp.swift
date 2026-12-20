@@ -28,12 +28,33 @@ struct TideApp:App {
     static let shared=Incoming()
     @Published var url:URL?
 }
+
+// Keep the system's page height, but let a wide window display both media
+// and caption. The presenting window can be smaller than the device screen.
+private struct MediaPageSizing:PresentationSizing {
+    let windowWidth:CGFloat
+    func proposedSize(for root:PresentationSizingRoot,context:PresentationSizingContext)->ProposedViewSize {
+        var size=PagePresentationSizing.page.proposedSize(for:root,context:context)
+        if windowWidth>=700 {size.width=min(1000,windowWidth-40)}
+        return size
+    }
+}
+private extension View {
+    @MainActor @ViewBuilder func mediaPage(in width:CGFloat)->some View {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            presentationSizing(MediaPageSizing(windowWidth:width))
+        } else {self}
+    }
+}
 struct Root:View {
     private let center=Transfers.shared
     @State private var badgeCount=0
     @State private var completedIDs=[UUID]()
     @ObservedObject private var incoming=Incoming.shared
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var textSize
+    @ScaledMetric(relativeTo:.body) private var columnMinimum:CGFloat=348
+    @State private var windowWidth:CGFloat=0
     @AppStorage("autoClip",store:Space.defaults) private var autoClip=true
     @AppStorage("activity",store:Space.defaults) private var showActivity=true
     @AppStorage("retries",store:Space.defaults) private var retries=2
@@ -56,7 +77,7 @@ struct Root:View {
     var body:some View {
         TabView(selection:$tab) {
             Tab("提取",systemImage:"link",value:0){home}
-            Tab("下载",systemImage:"arrow.down.circle",value:1){QueueView(center:center)}
+            Tab("下载",systemImage:"arrow.down.circle",value:1){QueueView(center:center,windowWidth:windowWidth)}
                 .badge(badgeCount)
             Tab("历史",systemImage:"clock",value:2){
                 Timeline(records:$history,finished:completedIDs,center:center){
@@ -65,13 +86,15 @@ struct Root:View {
             }
             Tab("设置",systemImage:"gearshape",value:3){Settings()}
         }
+        .tabViewStyle(.sidebarAdaptable)
+        .onGeometryChange(for:CGFloat.self){$0.size.width} action:{width in windowWidth=width}
         .disabled(!permissionsReady)
         .onReceive(center.$rows.map{$0.filter(\.active).count}.removeDuplicates()){badgeCount=$0}
         .onReceive(center.$rows.map{$0.filter{$0.phase == .finished}.map(\.id)}.removeDuplicates()){completedIDs=$0}
         .sheet(item:$selected,onDismiss:{history=HistoryItem.load()}){post in
             NavigationStack {
                 Detail(post:post,center:center){ _ in selected=nil;tab=1 }
-            }
+            }.mediaPage(in:windowWidth)
         }
         .onOpenURL {url in
             if permissionsReady {route(url)} else {deferredLink=url}
@@ -97,9 +120,17 @@ struct Root:View {
             guard args.contains("-TideUITest") else{return}
             var sample=SimulatorProbe.example()
             card=sample;link=sample.source
+            if args.contains("-PadHistoryProbe"){
+                let work=SimulatorProbe.mixedExample()
+                HistoryItem.record(work)
+                history=HistoryItem.load()
+                tab=2
+                return
+            }
             if args.contains("-GalleryProbe"){selected=sample}
             else if args.contains("-PhotoProbe"){selected=SimulatorProbe.photoExample()}
             else if args.contains("-DuplicateProbe"){selected=SimulatorProbe.duplicateExample()}
+            else if args.contains("-MixedProbe"){selected=SimulatorProbe.mixedExample()}
             else if args.contains("-PreviewProbe"){selected=sample}
             else if args.contains("-FormatsProbe"){
                 let cover=sample.cover
@@ -126,30 +157,34 @@ struct Root:View {
         NavigationStack {
             GeometryReader{geo in
                 ScrollView {
-                    let wide=geo.size.width >= 720 && link != nil
+                    let width=geo.size.width
+                    let inset:CGFloat=width<360 ? 12:width<600 ? 17:24
+                    let contentWidth=min(1056,max(0,width-2*inset))
+                    let wide=link != nil && !textSize.isAccessibilitySize && contentWidth>=max(326,columnMinimum)*2+18
+                    let cardWidth=wide ? (contentWidth-18)/2:min(contentWidth,640)
                     let layout=wide ? AnyLayout(HStackLayout(alignment:.top,spacing:18)) : AnyLayout(VStackLayout(alignment:.leading,spacing:18))
                     layout {
                         if let u=link {
-                            clipboardCard(u).frame(maxWidth:.infinity)
+                            clipboardCard(u,compact:cardWidth<330).frame(width:cardWidth)
                         }
-                        inputCard.frame(maxWidth:.infinity)
+                        inputCard(width:cardWidth).frame(width:cardWidth)
                     }
-                    .frame(maxWidth:wide ? 1024:600)
-                    .padding(.horizontal,geo.size.width>500 ? 26:17).padding(.vertical,16)
+                    .padding(.horizontal,inset).padding(.vertical,width<600 ? 16:24)
                     .frame(maxWidth:.infinity)
                 }.scrollDismissesKeyboard(.interactively)
             }.background(TideBackground()).navigationTitle("拾流")
         }
     }
-    func clipboardCard(_ u:URL)->some View {
-        VStack(alignment:.leading,spacing:12){
-            HStack {
+    func clipboardCard(_ u:URL,compact:Bool)->some View {
+        let header=textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment:.leading,spacing:8)):AnyLayout(HStackLayout(spacing:8))
+        return VStack(alignment:.leading,spacing:12){
+            header {
                 Label("来自剪贴板",systemImage:"doc.on.clipboard").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                Spacer()
+                if !textSize.isAccessibilitySize {Spacer(minLength:0)}
                 CopyLinkButton(url:u)
             }
             HStack(spacing:14) {
-                Color.clear.frame(width:86,height:96)
+                Color.clear.frame(width:compact ? 64:86,height:compact ? 76:96)
                     .overlay{Thumb(url:card?.cover,site:Site.detect(u))}.clipShape(.rect(cornerRadius:15))
                 VStack(alignment:.leading,spacing:6){
                     Text(Site.detect(u).label).font(.caption.bold()).foregroundStyle(Color.tide)
@@ -164,8 +199,10 @@ struct Root:View {
             .buttonStyle(.glassProminent).controlSize(.large).tint(.action).disabled(busy)
         }.panel()
     }
-    var inputCard:some View {
-        VStack(alignment:.leading,spacing:14){
+    func inputCard(width:CGFloat)->some View {
+        let stackButtons=textSize.isAccessibilitySize || width<318 || (textSize >= .xxLarge && width<420)
+        let buttons=stackButtons ? AnyLayout(VStackLayout(spacing:10)):AnyLayout(HStackLayout(spacing:12))
+        return VStack(alignment:.leading,spacing:14){
             HStack {
                 Label("分享链接",systemImage:"link").font(.headline)
                 Spacer()
@@ -188,7 +225,7 @@ struct Root:View {
                 }
             }
             if !hint.isEmpty {Text(hint).foregroundStyle(.secondary).font(.footnote)}
-            HStack(spacing:12){
+            buttons {
                 Button {
                     let pb=UIPasteboard.general
                     let content=pb.string ?? pb.url?.absoluteString ?? ""
@@ -275,6 +312,9 @@ private struct SystemShare:UIViewControllerRepresentable {
 }
 struct QueueView:View {
     @ObservedObject var center:Transfers
+    let windowWidth:CGFloat
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var listWidth:CGFloat=0
     @State private var remove:Transfer?
     @State private var completed=[Transfer]()
     @State private var current:Transfer?
@@ -294,12 +334,18 @@ struct QueueView:View {
                 if !completed.isEmpty {
                     Section {ForEach(completed){row($0)}}
                 }
-            }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("下载")
+            }.listStyle(.insetGrouped).scrollContentBackground(.hidden)
+            .onGeometryChange(for:CGFloat.self){$0.size.width} action:{width in listWidth=width}
+            .frame(maxWidth:960).frame(maxWidth:.infinity)
+            .background(TideBackground()).navigationTitle("下载")
             .overlay{if center.rows.isEmpty {ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))}}
             .onChange(of:recordStamp,initial:true){_,_ in
                 completed=Transfer.deduplicated(center.rows.filter{!$0.active})
             }
-            .sheet(item:$current){ t in NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})} }
+            .sheet(item:$current){ t in
+                NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})}
+                    .mediaPage(in:windowWidth)
+            }
             .sheet(item:$sharing){selection in SystemShare(files:selection.files)}
             .alert("未能存入相册",isPresented:Binding(get:{!issue.isEmpty},set:{if !$0 {issue=""}})){
                 Button("完成",role:.cancel){}
@@ -318,31 +364,38 @@ struct QueueView:View {
         }
     }
     func row(_ item:Transfer)->some View {
-        HStack(spacing:12) {
-            TransferPreview(item:item).frame(width:72,height:82).clipShape(.rect(cornerRadius:14))
-                .onTapGesture {if item.phase == .finished {current=item}}
-            VStack(alignment:.leading,spacing:5){
-                Text(item.title).font(.headline).lineLimit(1)
-                Text(item.asset.quality).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                if item.active {
-                    ProgressView(value:item.progress)
-                    Text("\(Int(item.progress*100))%  "+item.message).monospacedDigit().font(.caption)
-                } else {Text(item.message).font(.caption).foregroundStyle(item.phase == .failed ? Color.orange:Color.secondary)}
-            }
-            Spacer(minLength:0)
-            if actionID==item.id {ProgressView().controlSize(.small)}
-            Menu {
-                if let u=item.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
-                if item.phase == .running {Button("取消下载",role:.destructive){center.cancel(item)}}
-                if !item.active {
-                    if item.phase != .finished {Button("重试",systemImage:"arrow.clockwise"){perform(item)}.disabled(actionID != nil)}
-                    if item.phase == .finished {
-                        Button(item.saved ? tr("再次存入相册"):tr("存入相册"),systemImage:"photo"){perform(item)}.disabled(actionID != nil)
+        let compact=listWidth>0 && listWidth<375
+        let roomy=listWidth>=680 && !textSize.isAccessibilitySize
+        let thumb:CGFloat=compact ? 52:roomy ? 84:72
+        let layout=textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment:.leading,spacing:10)):AnyLayout(HStackLayout(spacing:compact ? 8:12))
+        return layout {
+            HStack(spacing:compact ? 8:12){
+                TransferPreview(item:item).frame(width:thumb,height:thumb+10).clipShape(.rect(cornerRadius:14))
+                VStack(alignment:.leading,spacing:5){
+                    Text(item.title).font(.headline).lineLimit(textSize.isAccessibilitySize ? nil:roomy ? 2:1)
+                    Text(item.asset.quality).font(.caption).foregroundStyle(.secondary).lineLimit(textSize.isAccessibilitySize ? nil:2)
+                    if item.active {
+                        ProgressView(value:item.progress)
+                        Text("\(Int(item.progress*100))%  "+item.message).monospacedDigit().font(.caption)
+                    } else {Text(item.message).font(.caption).foregroundStyle(item.phase == .failed ? Color.orange:Color.secondary)}
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            }.contentShape(.rect)
+            .onTapGesture {if item.phase == .finished {current=item}}
+            HStack(spacing:6) {
+                if textSize.isAccessibilitySize {Spacer(minLength:0)}
+                if actionID==item.id {
+                    ProgressView().controlSize(.small)
+                } else if roomy {
+                    let files=shareableURLs(item)
+                    if !files.isEmpty {
+                        ShareLink(items:files) {
+                            Label("分享",systemImage:"square.and.arrow.up").labelStyle(.iconOnly)
+                                .frame(width:44,height:44)
+                        }.buttonStyle(.borderless)
                     }
-                    ForEach(item.exportFiles,id:\.self){u in ShareLink(item:u){Label(tr("导出 ")+u.lastPathComponent,systemImage:"square.and.arrow.up")}}
-                    Button("删除本地记录",systemImage:"trash",role:.destructive){remove=item}
                 }
-            } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:34,height:42)}.disabled(item.phase == .processing || actionID==item.id)
+                itemMenu(item)
+            }
         }.padding(.vertical,6)
         .swipeActions(edge:.leading,allowsFullSwipe:true){
             Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.tide)
@@ -355,6 +408,21 @@ struct QueueView:View {
                 Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.tide)
             }
         }
+    }
+    private func itemMenu(_ item:Transfer)->some View {
+        Menu {
+                if let u=item.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
+                if item.phase == .running {Button("取消下载",role:.destructive){center.cancel(item)}}
+                if !item.active {
+                    if item.phase != .finished {Button("重试",systemImage:"arrow.clockwise"){perform(item)}.disabled(actionID != nil)}
+                    if item.phase == .finished {
+                        Button(item.saved ? tr("再次存入相册"):tr("存入相册"),systemImage:"photo"){perform(item)}.disabled(actionID != nil)
+                    }
+                    ForEach(item.exportFiles,id:\.self){u in ShareLink(item:u){Label(tr("导出 ")+u.lastPathComponent,systemImage:"square.and.arrow.up")}}
+                    Button("删除本地记录",systemImage:"trash",role:.destructive){remove=item}
+                }
+        } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44)}
+            .disabled(item.phase == .processing || actionID==item.id)
     }
     private func perform(_ item:Transfer,confirmed:Bool=false){
         guard actionID==nil else{return}
@@ -374,6 +442,10 @@ struct QueueView:View {
         }
     }
     private func share(_ t:Transfer){
+        let files=shareableURLs(t)
+        if !files.isEmpty {sharing=ShareFiles(files:files)}
+    }
+    private func shareableURLs(_ t:Transfer)->[URL]{
         var files=[URL]()
         if !t.active {
             if FileManager.default.fileExists(atPath:t.resultURL.path) {
@@ -384,6 +456,6 @@ struct QueueView:View {
             }else{files=t.exportFiles}
         }
         if files.isEmpty,let link=t.source ?? t.asset.urls.first {files=[link]}
-        if !files.isEmpty {sharing=ShareFiles(files:files)}
+        return files
     }
 }

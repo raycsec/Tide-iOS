@@ -29,17 +29,31 @@ struct ShareRoot:View {
                     else {localIDs=ids;post=nil}
                 }
             } else {
-                VStack(spacing:22){
+                Group {
                     if !localIDs.isEmpty {
-                        Text("当前签名未配置 App 群组，请保持窗口打开。").font(.footnote)
-                        ForEach(center.rows.filter{localIDs.contains($0.id)}){item in
-                            Text(item.message.isEmpty ? item.phase.rawValue:item.message)
-                            ProgressView(value:item.progress)
-                            if !item.active {ForEach(item.exportFiles,id:\.self){u in ShareLink(item:u){Text("导出 "+u.lastPathComponent)}}}
+                        let ids=Set(localIDs)
+                        ScrollView {
+                            LazyVStack(alignment:.leading,spacing:20){
+                                Text("当前签名未配置 App 群组，请保持窗口打开。").font(.footnote)
+                                ForEach(center.rows.filter{ids.contains($0.id)}){item in
+                                    VStack(alignment:.leading,spacing:8){
+                                        Text(item.message.isEmpty ? tr(item.phase.rawValue):item.message)
+                                        ProgressView(value:item.progress)
+                                        if !item.active {
+                                            ForEach(item.exportFiles,id:\.self){u in
+                                                ShareLink(item:u){
+                                                    Text("导出 "+u.lastPathComponent).frame(minHeight:44).contentShape(.rect)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }.frame(maxWidth:680,alignment:.leading).padding()
+                                .frame(maxWidth:.infinity)
                         }
                     } else if loading {ProgressView("正在读取分享内容…")}
-                    else {Text(status);Button("重试"){Task{await load()}}.buttonStyle(.glassProminent)}
-                }.padding().navigationTitle("拾流").navigationBarTitleDisplayMode(.inline)
+                    else {VStack(spacing:22){Text(status);Button("重试"){Task{await load()}}.buttonStyle(.glassProminent)}.padding()}
+                }.navigationTitle("拾流").navigationBarTitleDisplayMode(.inline)
                     .toolbar{ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark",action:done)}}
             }
         }.tint(.tide).task{await load()}

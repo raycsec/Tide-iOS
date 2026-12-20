@@ -9,53 +9,89 @@ struct Timeline:View {
     let onSubmit:()->Void
     @State private var groups:[HistoryEntry]=[]
     @State private var search=""
+    @State private var selection:HistoryEntry.ID?
+    @State private var columns:NavigationSplitViewVisibility = .all
     var visible:[HistoryEntry] {
         if search.isEmpty {return groups}
         return groups.filter{$0.record.title.localizedCaseInsensitiveContains(search) || $0.record.site.label.localizedCaseInsensitiveContains(search)}
     }
-    func refresh(){groups=HistoryEntry.joined(records:records,transfers:center.rows)}
+    private func refresh(){
+        groups=HistoryEntry.joined(records:records,transfers:center.rows)
+        validateSelection()
+    }
+    private func validateSelection(){
+        if let selection,!visible.contains(where:{$0.id==selection}) {self.selection=nil}
+    }
+    private func reload(){
+        records=HistoryItem.load()
+        refresh()
+    }
+    private func remove(_ entry:HistoryEntry){
+        if selection==entry.id {selection=nil}
+        HistoryItem.remove(entry.record)
+        reload()
+    }
     var body:some View {
-        NavigationStack {
-            List {
-                ForEach(visible){entry in
-                    Section {
-                    NavigationLink {
-                        HistoryDetail(entry:entry,center:center,onSubmit:onSubmit)
-                    } label:{ HistoryRow(entry:entry) }
-                    .swipeActions(edge:.trailing,allowsFullSwipe:true) {
-                        Button("删除记录",systemImage:"trash",role:.destructive){
-                            HistoryItem.remove(entry.record)
-                            records=HistoryItem.load();refresh()
-                        }
-                    }
-                    .contextMenu{
-                        if !entry.record.url.isFileURL {
-                            Button("复制链接",systemImage:"link"){UIPasteboard.general.string=entry.record.url.absoluteString}
-                        }
-                        Button("删除记录",systemImage:"trash",role:.destructive){
-                            HistoryItem.remove(entry.record);records=HistoryItem.load();refresh()
-                        }
-                    }
-                    }
-                }
-            }.listStyle(.insetGrouped).listSectionSpacing(12).navigationTitle("历史")
-            .searchable(text:$search,prompt:"搜索标题或平台")
-            .overlay{
-                if groups.isEmpty {ContentUnavailableView("暂无记录",systemImage:"clock")}
-                else if visible.isEmpty {ContentUnavailableView.search(text:search)}
+        // One stable selection survives reordering and window resizing. SwiftUI
+        // collapses the same sidebar and detail into a stack in compact windows.
+        NavigationSplitView(columnVisibility:$columns) {
+            sidebar.navigationSplitViewColumnWidth(min:300,ideal:350,max:420)
+        } detail: {
+            if let selection,let entry=groups.first(where:{$0.id==selection}) {
+                HistoryDetail(entry:entry,center:center,onSubmit:{
+                    self.selection=nil
+                    onSubmit()
+                },dismissOnSubmit:false)
+                .id(selection)
+            }else{
+                ContentUnavailableView("请选择内容",systemImage:"rectangle.split.2x1")
+                    .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
             }
-            .refreshable{records=HistoryItem.load();refresh()}
-            .onAppear{records=HistoryItem.load();refresh()}
-            .onChange(of:finished){_,_ in refresh()}
-            .onChange(of:records.map(\.date)){_,_ in refresh()}
-            #if DEBUG && targetEnvironment(simulator)
-            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-DetailProbe"))){
-                if let entry=groups.first(where:{$0.files.count>1}) {
-                    NavigationStack {HistoryDetail(entry:entry,center:center,onSubmit:{})}
-                }
-            }
-            #endif
         }
+        .navigationSplitViewStyle(.balanced)
+        .onAppear{reload()}
+        .onChange(of:finished){_,_ in refresh()}
+        .onChange(of:records.map(\.date)){_,_ in refresh()}
+        .onChange(of:search){_,_ in validateSelection()}
+        .onChange(of:selection){_,id in if id==nil {columns = .all}}
+        #if DEBUG && targetEnvironment(simulator)
+        .task(id:groups.first?.id) {
+            if ProcessInfo.processInfo.arguments.contains("-PadHistoryProbe") {
+                selection=groups.first?.id
+            }
+        }
+        .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-DetailProbe"))){
+            if let entry=groups.first(where:{$0.files.count>1}) {
+                NavigationStack {HistoryDetail(entry:entry,center:center,onSubmit:{})}
+            }
+        }
+        #endif
+    }
+    private var sidebar:some View {
+        let entries=visible
+        return List(selection:$selection) {
+            ForEach(entries){entry in
+                Section {
+                    NavigationLink(value:entry.id) {HistoryRow(entry:entry)}
+                        .swipeActions(edge:.trailing,allowsFullSwipe:true) {
+                            Button("删除记录",systemImage:"trash",role:.destructive){remove(entry)}
+                        }
+                        .contextMenu{
+                            if !entry.record.url.isFileURL {
+                                Button("复制链接",systemImage:"link"){UIPasteboard.general.string=entry.record.url.absoluteString}
+                            }
+                            Button("删除记录",systemImage:"trash",role:.destructive){remove(entry)}
+                        }
+                }
+            }
+        }
+        .listStyle(.insetGrouped).listSectionSpacing(12).navigationTitle("历史")
+        .searchable(text:$search,prompt:"搜索标题或平台")
+        .overlay{
+            if groups.isEmpty {ContentUnavailableView("暂无记录",systemImage:"clock")}
+            else if entries.isEmpty {ContentUnavailableView.search(text:search)}
+        }
+        .refreshable{reload()}
     }
 }
 private struct DownloadBadge:View {
@@ -114,11 +150,19 @@ private struct HistoryRow:View {
                 }
             }
             VStack(alignment:.leading,spacing:5) {
-                HStack{
-                    Text(entry.record.site.label).foregroundStyle(.secondary)
-                    Spacer(minLength:3)
-                    Text(entry.date,style:.date).foregroundStyle(.secondary)
-                }.font(.caption)
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:4) {
+                        Text(entry.record.site.label).fixedSize()
+                        Spacer(minLength:2)
+                        Text(entry.date,style:.date).fixedSize()
+                    }
+                    HStack(spacing:4) {
+                        Text(entry.record.site.label).fixedSize()
+                        Spacer(minLength:2)
+                        Text(entry.date,format:.dateTime.month(.twoDigits).day(.twoDigits)).fixedSize()
+                    }
+                    Text(entry.record.site.label).lineLimit(1)
+                }.font(.caption).foregroundStyle(.secondary)
                 Text(entry.record.title).font(.headline).lineLimit(2)
                 if !entry.files.isEmpty {
                     DownloadBadge(progress:entry.coverage(keys:entry.record.mediaKeys ?? oldKeys))
@@ -131,6 +175,7 @@ struct HistoryDetail:View {
     let entry:HistoryEntry
     let center:Transfers
     let onSubmit:()->Void
+    var dismissOnSubmit=true
     @State private var stored:Post?
     @State private var pending=false
     @State private var error=""
@@ -167,7 +212,8 @@ struct HistoryDetail:View {
     @ViewBuilder private var content:some View {
             if let post=stored {
                 Detail(post:post,center:center,history:current,historyPending:pending,historyError:error){_ in
-                    dismiss();onSubmit()
+                    if dismissOnSubmit {dismiss()}
+                    onSubmit()
                 }
                 .id(post.id)
             }else{fallback}
@@ -194,6 +240,10 @@ struct HistoryDetail:View {
         guard canLoad else{return}
         do {
             #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("-PadHistoryProbe") && record.url.host=="example.org" {
+                stored=SimulatorProbe.mixedExample()
+                return
+            }
             if ProcessInfo.processInfo.arguments.contains("-DetailProbe") && record.url.host=="example.org" {
                 try await Task.sleep(for:.milliseconds(220))
                 stored=SimulatorProbe.historyExample()

@@ -189,6 +189,17 @@ import WebKit
         sample.images.append(third)
         return sample
     }
+    static func mixedExample()->Post {
+        var sample=example()
+        let still=sample.images[0].urls[0]
+        sample.author="Tide"
+        sample.images=(1...7).map{Resource(kind:.image,urls:[still],w:1080,h:1440,key:"still-\($0)")}
+        let movie=URL(string:"https://media.example.org/preview.mp4")!
+        SizeHeader.record(movie,metadata:["contentLength":1080000])
+        sample.videos=[Resource(kind:.video,urls:[movie],preview:still,w:720,h:1310,rate:800000,fps:29.97,codec:"H.264")]
+        sample.text="傍晚的海面映着最后一束光，远处的山慢慢隐入晚霞。"
+        return sample
+    }
     static func historyExample()->Post {
         var sample=example()
         sample.source=URL(string:"https://example.org/photo")!
