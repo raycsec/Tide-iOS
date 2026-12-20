@@ -80,6 +80,7 @@ struct Root:View {
         .onChange(of:phase,initial:true){_,now in
             if now == .active {center.reload();readPasteboard()}
         }
+        .onChange(of:tab){_,current in if current==0 {readPasteboard()}}
         .onChange(of:autoClip){_,on in
             lastChange = -1
             if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil}
@@ -140,16 +141,6 @@ struct Root:View {
                             }.buttonStyle(.glassProminent).controlSize(.large)
                         }
                     }.panel()
-                    VStack(alignment:.leading,spacing:12){
-                        Text("支持来源").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                        HStack(spacing:0){
-                            ForEach(Site.allCases,id:\.self){s in
-                                VStack(spacing:7){SiteBadge(site:s);Text(s == .bili ? "B 站":s.rawValue).font(.caption2)}
-                                    .frame(maxWidth:.infinity)
-                            }
-                        }
-                        Text("也可以在其他应用中轻点「分享」，选择「用拾流下载」。").font(.footnote).foregroundStyle(.secondary).padding(.top,4)
-                    }.padding(.horizontal,8)
                 }.padding(18).padding(.bottom,30)
             }.scrollDismissesKeyboard(.interactively)
             .background(TideBackground()).navigationTitle("拾流")
@@ -196,22 +187,16 @@ struct Root:View {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-TideUITest"){return}
         #endif
-        guard autoClip,tab==0,selected==nil,!settings,!busy else{return}
+        guard autoClip,tab==0,selected==nil,!settings,!busy,pending==nil else{return}
         let pb=UIPasteboard.general
         guard lastChange != pb.changeCount else{return}
         lastChange=pb.changeCount
         clipTask?.cancel();link=nil;card=nil
         guard pb.hasStrings || pb.hasURLs else{return}
         clipTask=Task {
-            let found:Bool=await withCheckedContinuation { continuation in
-                pb.detectPatterns(for:[UIPasteboard.DetectionPattern.probableWebURL]) { result in
-                    continuation.resume(returning:(try? result.get().isEmpty)==false)
-                }
-            }
-            guard !Task.isCancelled,found || pb.hasURLs,
-                  let u=Resolver.link(pb.string ?? pb.url?.absoluteString ?? "") else{return}
+            guard !Task.isCancelled,let u=Resolver.link(pb.string ?? pb.url?.absoluteString ?? "") else{return}
             let direct=["mp4","mov","m4v","jpg","jpeg","webp","png","heic"].contains(u.pathExtension.lowercased())
-            guard Site.detect(u) != .web || direct else{return}
+            guard Site.detect(u) != .web || direct || u.host?.lowercased()=="t.cn" else{return}
             link=u
             let post=try? await Resolver.resolve(u,retries:0)
             if !Task.isCancelled {card=post}
