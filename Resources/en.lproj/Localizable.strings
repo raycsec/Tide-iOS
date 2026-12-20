@@ -305,7 +305,6 @@
 "源码与许可" = "Source & License";
 "源码地址" = "Source Code";
 "开源协议" = "License";
-"私有仓库，仅限已授权账号访问。" = "Private repository. Access required.";
 "长按清除登录状态。YouTube 单独管理。" = "Touch and hold to sign out. Manage YouTube separately.";
 "格式不可用时选最高分辨率原图。" = "Falls back to the highest resolution.";
 "AUTO 先选分辨率，再选帧率。" = "AUTO favors resolution, then frame rate.";

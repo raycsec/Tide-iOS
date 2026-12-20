@@ -47,7 +47,7 @@ struct AboutView:View {
                             .frame(maxWidth:680,alignment:.leading).padding(20)
                     }.navigationTitle("MIT License").navigationBarTitleDisplayMode(.inline)
                 } label:{LabeledContent("开源协议",value:"MIT")}
-            } header:{Text("源码与许可")} footer:{Text("私有仓库，仅限已授权账号访问。")}
+            } header:{Text("源码与许可")}
         }.navigationTitle("关于拾流").navigationBarTitleDisplayMode(.inline)
     }
     private static let license:String={
