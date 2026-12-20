@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from background_probe import simctl
+from background_probe import LoopbackHTTPServer, simctl
 
 DOM = """<!doctype html><html><head><meta name="viewport" content="width=device-width">
 <title>Gallery</title><link rel="stylesheet" href="page.css"></head>
@@ -142,7 +142,7 @@ def test(device, bundle):
                 self.wfile.write(data)
 
     try:
-        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with LoopbackHTTPServer(Handler) as server:
             print("Starting local web and stream fixture", flush=True)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:

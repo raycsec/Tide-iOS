@@ -57,18 +57,36 @@ import WebKit
         }
         return post
     }
-    static func checkPhotos() async->Bool {
+    static func checkPhotos() async->String {
         let item=photoExample().images[0]
-        let variants=await PhotoInspector.inspect(item,site:.web)
-        guard variants.count==3,variants.allSatisfy({($0.bytes ?? 0)>0}) else{return false}
+        guard item.urls.count==3,item.urls.allSatisfy({$0.isFileURL}) else{return "FAIL: invalid local ImageIO fixtures"}
+        // The UI has a two-second budget per inspection. On a cold simulator
+        // the first call may return an incomplete set. Reopen the same local
+        // sources, report each count and still require all original metadata.
+        var variants=await PhotoInspector.inspect(item,site:.web)
+        var counts=[variants.count]
+        for _ in 0..<2 where variants.count<3 {
+            variants=await PhotoInspector.inspect(item,site:.web)
+            counts.append(variants.count)
+        }
+        let detail="ImageIO local variant counts \(counts)"
+        guard variants.map(\.url)==item.urls,variants.allSatisfy({($0.bytes ?? 0)>0}) else{return detail+"\nFAIL: missing ImageIO metadata"}
         let auto=PhotoVersion.resolve(item,versions:variants,preference:"AUTO",manual:nil)
         let preferred=PhotoVersion.resolve(item,versions:variants,preference:"PNG",manual:nil)
         let unavailable=PhotoVersion.resolve(item,versions:variants,preference:"AVIF",manual:nil)
         let manual=PhotoVersion.resolve(item,versions:variants,preference:"PNG",manual:item.urls[2])
         let batch=await PhotoInspector.prepared([item],site:.web,preference:"PNG")
-        return auto.w==1080 && auto.codec=="JPEG" && preferred.w==720 && preferred.codec=="PNG"
-            && auto.urls==unavailable.urls && manual.w==480 && manual.urls==[item.urls[2]]
-            && manual.historyKey(site:.web)==item.historyKey(site:.web) && batch.first?.urls==preferred.urls
+        let checks=[
+            ("AUTO",auto.w==1080 && auto.codec=="JPEG"),
+            ("preferred",preferred.w==720 && preferred.codec=="PNG"),
+            ("fallback",auto.urls==unavailable.urls),
+            ("manual",manual.w==480 && manual.urls==[item.urls[2]]),
+            ("history",manual.historyKey(site:.web)==item.historyKey(site:.web)),
+            ("batch",batch.first?.urls==preferred.urls)
+        ]
+        let failed=checks.filter{!$0.1}.map{$0.0}
+        guard failed.isEmpty else{return detail+"\nFAIL: ImageIO "+failed.joined(separator:", ")}
+        return detail+"\nPASS: ImageIO native versions, AUTO, preferred format, fallback, batch and manual selection"
     }
     static func run() async {
         let remote=URL(string:"https://raw.githubusercontent.com/github/explore/main/topics/swift/swift.png")!
@@ -94,7 +112,7 @@ import WebKit
         catch {lines.append("Paused transfer test failed: "+String(describing:error))}
         do {lines.append(try favoriteFixture())}
         catch {lines.append("Favorite retention test failed: "+String(describing:error))}
-        if await checkPhotos() {lines.append("PASS: ImageIO native versions, AUTO, preferred format, fallback, batch and manual selection")}
+        lines.append(await checkPhotos())
         do {lines.append(try await signInFixtures())}
         catch {lines.append("Mainland sign-in test failed: "+String(describing:error))}
         do {

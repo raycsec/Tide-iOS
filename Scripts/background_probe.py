@@ -3,6 +3,7 @@
 import hashlib
 import http.server
 import shutil
+import socketserver
 import subprocess
 import sys
 import threading
@@ -20,6 +21,19 @@ def simctl(*args):
     if result.returncode:
         raise RuntimeError(f"simctl {args[0]} failed ({result.returncode})")
     return result.stdout.strip()
+
+
+class LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    """Serve numeric simulator fixtures without blocking on reverse DNS."""
+
+    def __init__(self, handler):
+        super().__init__(("127.0.0.1", 0), handler)
+
+    def server_bind(self):
+        # HTTPServer normally resolves getfqdn() after binding. A resolver
+        # timeout there can consume much of the app's next-command window.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class Series:
@@ -146,9 +160,12 @@ def run(series, case):
         for marker in ("accepted", "enqueued", "started"):
             if marker not in stamps and (folder / marker).is_file():
                 stamp(marker)
-        if time.monotonic() - origin >= 15 and "warmup" not in stamps:
-            stamp("warmup")
-            diagnostics("waiting for enqueue or GET")
+        elapsed = time.monotonic() - origin - stamps["command"]
+        for threshold in (15, 60):
+            label = f"warmup{threshold}"
+            if elapsed >= threshold and label not in stamps:
+                stamp(label)
+                diagnostics(f"{threshold}s waiting for foreground enqueue or GET")
 
     class Response(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -215,7 +232,8 @@ def run(series, case):
             except (OSError, ValueError) as exc:
                 errors.append(f"Loopback {name} failed: {type(exc).__name__}")
 
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Response) as server:
+    with LoopbackHTTPServer(Response) as server:
+        stamp("bound")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -227,8 +245,11 @@ def run(series, case):
                 wait(lambda: (folder / "started").exists(), 60, "enqueue of the cold transfer")
                 stamp("started")
             else:
+                # Match TransferRecovery.requestTimeout for the warm GETs only.
+                # No response may finish before Safari opens. Cold-start and
+                # background-response deadlines are independent of this setup.
                 wait(lambda: all(event.is_set() for event in prefix.values()) and (folder / "started").exists(),
-                     60, "foreground requests for " + ", ".join(prefix), until=preparing)
+                     120, "foreground requests for " + ", ".join(prefix), until=preparing)
             if (folder / "background").exists():
                 raise RuntimeError("The app left the foreground before all requests started")
             stamp("ready")
