@@ -61,19 +61,6 @@ struct Resource: Codable, Identifiable, Hashable {
         return String(format:fps.rounded()==fps ? "%.0f fps":"%.2f fps",fps)
     }
     var thumb:URL? {preview ?? (kind == .image ? urls.first : nil)}
-    func formatted(edge:Int,q:Int)->Resource {
-        guard kind == .image, !key.isEmpty,edge != 0 else{return self}
-        var r=self
-        let limit=edge<0 ? 0 : min(edge,max(w,h)>0 ? max(w,h) : edge)
-        let resize=limit==0 ? "2/w/0" : "2/w/\(limit)/h/\(limit)"
-        r.urls=["jpg","jpeg"].compactMap{URL(string:"https://ci.xiaohongshu.com/\(key)?imageView2/\(resize)/format/\($0)/q/\(q)")}
-        if limit>0 && max(w,h)>0 {
-            let f=Double(limit)/Double(max(w,h))
-            r.w=Int((Double(w)*f).rounded()); r.h=Int((Double(h)*f).rounded())
-        }
-        r.tag="JPEG Q\(q)"
-        return r
-    }
 }
 struct Post:Identifiable {
     var id=UUID()
@@ -288,9 +275,9 @@ enum Resolver {
             if !item.motion.isEmpty {item.tag=item.motionMillis>0 ? String(format:tr("实况 %.1f 秒"),Double(item.motionMillis)/1000):"实况"}
             if !key.one(#"^([a-zA-Z0-9_./~-]+)$"#).isEmpty && !key.contains("..") {
                 item.key=key
-                let ci="https://ci.xiaohongshu.com/"+key+"?imageView2/"
-                item.preview=(ci+"2/w/600/h/600/format/jpg").address
-                item.urls=[("https://sns-img-bd.xhscdn.com/"+key).address,(ci+"2/w/0/format/jpg").address,original].compactMap{$0}
+                let source=("https://sns-img-bd.xhscdn.com/"+key).address
+                item.preview=source ?? original
+                item.urls=[source ?? original].compactMap{$0}
             }
             if !item.urls.isEmpty {p.images.append(item)}
         }

@@ -6,6 +6,7 @@ import UIKit
 import Photos
 import Combine
 import ImageIO
+import UniformTypeIdentifiers
 import AVFoundation
 
 enum Space {
@@ -56,7 +57,7 @@ struct Transfer:Identifiable,Codable {
     func file(_ s:String)->URL {folder.appendingPathComponent(s)}
     var primary:URL {file(asset.kind == .video ? "video.mp4":"image."+fileExt)}
     var secondary:URL {file(asset.kind == .live ? "motion.mp4":"audio.m4a")}
-    var resultURL:URL {asset.kind == .live ? file("paired.jpg"):asset.audio.isEmpty ? primary:file("merged.mov")}
+    var resultURL:URL {asset.kind == .live ? file("paired."+fileExt):asset.audio.isEmpty ? primary:file("merged.mov")}
     var urls:[URL] {isSecond ? (asset.kind == .live ? asset.motion:asset.audio) : asset.urls}
     var dual:Bool {asset.kind == .live || !asset.audio.isEmpty}
     var active:Bool {phase == .running || phase == .processing || phase == .waiting}
@@ -242,7 +243,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         if !item.isSecond && item.asset.kind != .video {
             guard let img=CGImageSourceCreateWithURL(location as CFURL,nil),CGImageSourceGetCount(img)>0,
                   let type=CGImageSourceGetType(img) as String? else {error(item,"图片解码失败。");return}
-            item.fileExt=["public.png":"png","public.heic":"heic","public.avif":"avif","org.webmproject.webp":"webp","com.compuserve.gif":"gif"][type] ?? "jpg"
+            let ext=UTType(type)?.preferredFilenameExtension ?? ""
+            item.fileExt=(ext=="jpeg" ? "jpg":ext.isEmpty ? "img":ext)
             if let info=CGImageSourceCopyPropertiesAtIndex(img,0,nil) as? [CFString:Any] {
                 item.asset.w=info[kCGImagePropertyPixelWidth] as? Int ?? item.asset.w
                 item.asset.h=info[kCGImagePropertyPixelHeight] as? Int ?? item.asset.h
@@ -309,7 +311,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 if t.album && !t.saved {try await Library.add(t);t.saved=true}
                 t.phase = .finished;t.progress=1
                 t.message=t.saved ? (t.asset.kind == .live ? tr("实况已存入相册"):tr("已存入相册")):tr("已保存在下载中")
-                if t.usedBackup {t.message += t.asset.kind == .image && t.fileExt=="jpg" ? tr(" · 回退 JPG"):tr(" · 使用备用源")}
+                if t.usedBackup {t.message += tr(" · 使用备用源")}
                 put(t)
             }catch{
                 fail(t,error.localizedDescription+(t.exportFiles.isEmpty ? "" : tr(" 原件已保留。")))

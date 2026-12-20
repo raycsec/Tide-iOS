@@ -49,6 +49,11 @@ import CoreImage
             try jpg.write(to:item.primary)
             try await movie(item.secondary)
             try await Library.pair(item.primary,motion:item.secondary,output:item.resultURL,video:item.file("paired.mov"))
+            let paired=try Data(contentsOf:item.resultURL)
+            let marker=Data([255,218])
+            guard let a=jpg.range(of:marker),let b=paired.range(of:marker),jpg[a.lowerBound...].elementsEqual(paired[b.lowerBound...]),
+                  LiveJPEG.identifier(paired) != nil else {throw Problem("JPEG payload mismatch")}
+            lines.append("Original JPEG scan verified byte-for-byte")
             let asset=AVURLAsset(url:item.file("paired.mov"))
             let metadata=try await asset.loadTracks(withMediaType:.metadata)
             guard !metadata.isEmpty else {throw Problem("Missing still-image-time track")}

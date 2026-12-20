@@ -201,3 +201,6 @@
 "%ld 项 · 已完成 %ld" = "%ld items · %ld done";
 "使用快捷指令" = "Use Shortcuts";
 "检查下载权限" = "Check download access";
+"下载偏好" = "Download preferences";
+"保留源文件" = "Keep original";
+"该格式无法无损配对，原件已保留。" = "Lossless pairing is unavailable for this format. Originals retained.";

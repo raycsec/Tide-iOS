@@ -38,14 +38,9 @@ enum Library {
         try await exporter.export(to:out,as:.mov)
     }
     static func pair(_ photo:URL,motion:URL,output:URL,video:URL) async throws {
-        let id=UUID().uuidString
         try? FileManager.default.removeItem(at:output)
         try? FileManager.default.removeItem(at:video)
-        guard let src=CGImageSourceCreateWithURL(photo as CFURL,nil),
-              let dest=CGImageDestinationCreateWithURL(output as CFURL,UTType.jpeg.identifier as CFString,1,nil) else {throw Problem("实况封面无法解码。")}
-        let properties:[CFString:Any]=[kCGImagePropertyMakerAppleDictionary:["17":id],kCGImageDestinationLossyCompressionQuality:1.0]
-        CGImageDestinationAddImageFromSource(dest,src,0,properties as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else{throw Problem("不能写入实况封面。")}
+        let id=try LiveJPEG.prepare(photo,output:output)
         let asset=AVURLAsset(url:motion)
         let duration=try await asset.load(.duration)
         let tracks=try await asset.load(.tracks)

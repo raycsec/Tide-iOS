@@ -230,7 +230,7 @@ struct Root:View {
                             }
                         }
                     } else {
-                    if completedIDs.isEmpty {ContentUnavailableView("暂无已完成的下载",systemImage:"arrow.down.circle")}
+                        if completedIDs.isEmpty {ContentUnavailableView("暂无已完成的下载",systemImage:"arrow.down.circle")}
                         LazyVGrid(columns:grid,spacing:14){
                             ForEach(downloads){t in
                                 historyCard(HistoryItem(t),subtitle:tr("本地预览")){

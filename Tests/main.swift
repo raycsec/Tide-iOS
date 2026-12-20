@@ -10,8 +10,7 @@ window.__INITIAL_STATE__={"noteData":{"data":{"noteData":{"desc":"文本}","titl
 precondition(red.images.count==1 && red.videos.count==1)
 let live=Resolver.red(page(#"__INITIAL_STATE__={"noteData":{"data":{"noteData":{"desc":"实况","imageList":[{"fileId":"live/example","livePhoto":true,"stream":{"h264":[{"masterUrl":"https://media.example.com/live.mp4","height":1080,"width":1920}]}}]}}}}"#))!
 precondition(live.images[0].motion.first?.lastPathComponent=="live.mp4" && live.videos.isEmpty)
-let small=red.images[0].formatted(edge:1080,q:90)
-precondition(small.w==1080 && small.h==603 && small.urls[0].absoluteString.hasSuffix("/q/90"))
+precondition(red.images[0].urls.map(\.absoluteString)==["https://sns-img-bd.xhscdn.com/demo/abc"])
 let dy=Resolver.douyin(page(#"_ROUTER_DATA = {"loaderData":{"foo":{"videoInfoRes":{"item_list":[{"desc":"分享内容","aweme_id":"102","video":{"play_addr":{"url_list":["https://example.com/v.mp4"]},"width":720,"height":1280}}]}}}}"#))!
 precondition(dy.videos[0].w==720)
 let bili=Resolver.biliPost(url:url,info:["title":"测试"],play:["dash":["video":[["baseUrl":"https://media.example.com/clip.m4s","width":1920,"height":1080,"codecs":"avc1"]],"audio":[["base_url":"https://media.example.com/sound.m4s","codecs":"mp4a"]]]])
@@ -26,7 +25,7 @@ let duration=Resolver.red(page(#"__INITIAL_STATE__={"noteData":{"data":{"noteDat
 precondition(duration?.images.map(\.motionMillis)==[6000,2207] && duration?.images.last?.motion.first?.lastPathComponent=="second.mp4")
 let post=Resolver.generic(page(#"<meta content="Title" property="og:title"><meta property="og:image" content="/test.png"><video src="https://media.example.com/clip.mp4"></video>"#),site:.web)
 precondition(post.title=="Title" && post.images.count==1 && post.videos.count==1)
-print("PASS: share text, image resize, XHS, Douyin, Bilibili DASH, Weibo, HTML video and image")
+print("PASS: share text, byte-preserving source selection, XHS, Douyin, Bilibili DASH, Weibo, HTML video and image")
 func linkTask(_ host:String)->String {
     let raw:[String:Any]=["version":1,"title":"配对测试","retries":2,"items":[["index":2,"kind":"live","url":"https://ci.xiaohongshu.com/demo","motion":["https://"+host+"/demo.mp4"],"duration":6000]]]
     return try! JSONSerialization.data(withJSONObject:raw).base64EncodedString().replacingOccurrences(of:"+",with:"-").replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
@@ -81,3 +80,4 @@ precondition(SizeHeader.length(badRange)==nil)
 let errorHTML=HTTPURLResponse(url:url,statusCode:200,httpVersion:nil,headerFields:["Content-Type":"text/html","Content-Length":"312"])!
 precondition(SizeHeader.length(errorHTML)==nil)
 print("PASS: short links, declared length, incomplete headers, restricted pages")
+try verifyJPEGPair()

@@ -8,8 +8,6 @@ struct Settings:View {
     @AppStorage("liveImport",store:Space.defaults) var liveImport=false
     @AppStorage("activity",store:Space.defaults) var activity=true
     @AppStorage("album",store:Space.defaults) var album=true
-    @AppStorage("edge",store:Space.defaults) var edge=0
-    @AppStorage("quality",store:Space.defaults) var quality=95
     @AppStorage("retries",store:Space.defaults) var retries=2
     @AppStorage("lanes",store:Space.defaults) var lanes=4
     @AppStorage("copy",store:Space.defaults) var copy=false
@@ -39,9 +37,8 @@ struct Settings:View {
                     Toggle("自动接收实况下载链接",isOn:$liveImport)
                     Toggle("默认勾选文案",isOn:$copy)
                 }
-                Section("默认画质"){
-                    Picker("小红书图片",selection:$edge){ForEach([0,-1,2160,1440,1080,720],id:\.self){v in Text(v==0 ? "AUTO":v<0 ? tr("原尺寸 JPEG"):fmt("长边 %ld",v)).tag(v)}}
-                    Picker("JPEG 质量",selection:$quality){ForEach([95,90,85,75],id:\.self){Text("Q\($0)").tag($0)}}
+                Section("下载偏好"){
+                    LabeledContent("图片",value:tr("保留源文件"))
                     Picker("视频",selection:$video){ForEach([0,4320,2160,1440,1080,720,480],id:\.self){v in Text(v==0 ? tr("最高"):"\(v)p").tag(v)}}
                     Stepper("失败重试 \(retries) 次",value:$retries,in:0...3)
                     Picker("并行下载",selection:$lanes){

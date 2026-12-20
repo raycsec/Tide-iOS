@@ -17,14 +17,11 @@ struct Detail:View {
     @State var withText=false
     @State var videoIndex=0
     @State var audioIndex=0
-    @State var edge=0
-    @State var quality=95
     @State var position=0
     @State var viewer=false
     @State var playing:URL?
     @State var notice=""
     @State var saving=false
-    @State var qualities=false
     @State var ready=false
     @State var actual:[UUID:CGSize]=[:]
     func adjusted(_ source:Resource)->Resource {
@@ -33,7 +30,7 @@ struct Detail:View {
         return item
     }
     func measure(_ item:Resource) async {
-        guard !item.key.isEmpty,actual[item.id]==nil,let url=item.urls.first else{return}
+        guard actual[item.id]==nil,let url=item.urls.first,!url.isFileURL,(!item.key.isEmpty || item.w==0) else{return}
         var request=Resolver.request(url,site:post.site)
         request.setValue("bytes=0-32767",forHTTPHeaderField:"Range")
         do {
@@ -52,7 +49,7 @@ struct Detail:View {
     var current:Resource? {post.videos.indices.contains(videoIndex) ? post.videos[videoIndex]:nil}
     var selected:[Resource] {
         var list=post.images.filter{picked.contains($0.id)}.map{v -> Resource in
-            var item=adjusted(v).formatted(edge:edge,q:quality)
+            var item=adjusted(v)
             if !v.motion.isEmpty {item.kind = .live}
             return item
         }
@@ -93,17 +90,14 @@ struct Detail:View {
             #endif
             guard !ready else{return};ready=true
             HistoryItem.record(post)
-            edge=Space.defaults.integer(forKey:"edge")
-            quality=Space.defaults.object(forKey:"quality") as? Int ?? 95
             withText=Space.defaults.bool(forKey:"copy") && !post.caption.isEmpty
             let maxEdge=Space.defaults.integer(forKey:"video")
             if maxEdge>0 {videoIndex=post.videos.firstIndex(where:{min($0.w,$0.h)<=maxEdge}) ?? max(0,post.videos.count-1)}
         }
         .fullScreenCover(isPresented:$viewer) {
-            PhotoViewer(items:post.images.map{adjusted($0).formatted(edge:edge,q:quality)},site:post.site,index:$position,picked:$picked)
+            PhotoViewer(items:post.images.map{adjusted($0)},site:post.site,index:$position,picked:$picked)
         }
         .sheet(isPresented:$tracks){trackSheet}
-        .sheet(isPresented:$qualities){qualitySheet}
         .sheet(isPresented:Binding(get:{playing != nil && !viewer},set:{if !$0 && !viewer {playing=nil}})){
             if let u=playing {MoviePreview(url:u)}
         }
@@ -115,16 +109,8 @@ struct Detail:View {
                 Text("\(picked.count) / \(post.images.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
                 if post.images.count==1,let pic=post.images.first,
-                   let u=adjusted(pic).formatted(edge:edge,q:quality).urls.first {CopyLinkButton(url:u)}
+                   let u=adjusted(pic).urls.first {CopyLinkButton(url:u)}
                 Button(picked.count==post.images.count ? tr("取消全选"):tr("全选")){picked=picked.count==post.images.count ? []:Set(post.images.map(\.id))}
-            }
-            if post.images.contains(where:{!$0.key.isEmpty}) {
-                Button {qualities=true} label:{
-                    HStack {
-                        Text(edge==0 ? tr("AUTO · 优先源文件"):(edge<0 ? tr("原尺寸"):fmt("长边 %ld",edge))+" · JPEG Q\(quality)")
-                        Spacer();Image(systemName:"slider.horizontal.3")
-                    }.font(.subheadline).padding(.vertical,4)
-                }
             }
             LazyVGrid(columns:post.images.count==1 ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum:142,maximum:320),spacing:12)],spacing:12){
                 ForEach(Array(post.images.enumerated()),id:\.element.id){i,pic in
@@ -135,16 +121,16 @@ struct Detail:View {
                             HStack(spacing:3){
                                 if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):tr("实况"))}
                                 Spacer(minLength:1)
-                                Text(adjusted(pic).formatted(edge:edge,q:quality).resolution)
+                                Text(adjusted(pic).resolution)
                             }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom))
                         }
                         .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{position=i;viewer=true}
                         .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.accessibilityLabel("选择图片 \(i+1)")}
                         .task{await measure(pic)}
                     HStack(spacing:5){
-                        FileSizeText(sources:adjusted(pic).formatted(edge:edge,q:quality).fileComponents,site:post.site)
+                        FileSizeText(sources:adjusted(pic).fileComponents,site:post.site)
                         Spacer()
-                        if post.images.count>1,let link=adjusted(pic).formatted(edge:edge,q:quality).urls.first {
+                        if post.images.count>1,let link=adjusted(pic).urls.first {
                             CopyLinkButton(url:link)
                         }
                     }.font(.caption).foregroundStyle(.secondary).padding(.leading,3)
@@ -267,32 +253,7 @@ struct Detail:View {
             .toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){tracks=false}}}
         }.presentationDetents([.medium,.large])
     }
-    var qualitySheet:some View {
-        let sample=adjusted(post.images.first{picked.contains($0.id)} ?? post.images[0])
-        return NavigationStack {
-            List {
-                Section("分辨率"){
-                    ForEach([0,-1,2160,1440,1080,720],id:\.self){n in
-                        Button {edge=n} label:{
-                            HStack{
-                                VStack(alignment:.leading){Text(n==0 ? "AUTO":n<0 ? tr("原尺寸 JPEG"):fmt("长边 ≤ %ld",n));Text(n==0 ? tr("优先源文件"):"JPEG · Q\(quality)").font(.caption).foregroundStyle(.secondary)}
-                                Spacer()
-                                VStack(alignment:.trailing,spacing:4){
-                                    Text(sample.formatted(edge:n,q:quality).resolution).font(.subheadline.monospacedDigit())
-                                    FileSizeText(sources:sample.formatted(edge:n,q:quality).fileComponents,site:post.site).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Image(systemName:"checkmark").opacity(n==edge ? 1:0)
-                            }
-                        }
-                    }
-                }
-                Section("JPEG 质量"){
-                    Picker("JPEG 质量",selection:$quality){ForEach([95,90,85,75],id:\.self){Text("Q\($0)").tag($0)}}.pickerStyle(.segmented).onChange(of:quality){_,_ in if edge==0 {edge = -1}}
-                }
-            }.navigationTitle("图片画质").navigationBarTitleDisplayMode(.inline)
-            .toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){qualities=false}}}
-        }.presentationDetents([.large])
-    }
+
 }
 struct MoviePreview:View {
     let url:URL

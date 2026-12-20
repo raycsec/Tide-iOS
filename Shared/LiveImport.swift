@@ -38,6 +38,11 @@ struct LiveImport:Decodable,Identifiable {
             let live=entry.kind=="live",video=entry.kind=="video"
             var urls=[try validated(entry.url,video:video)]
             if let backup=entry.backup,!backup.isEmpty {urls.append(try validated(backup,video:video))}
+            // Older Shortcuts may pass a resized JPEG URL. Restore the source key.
+            if !video,let u=urls.first,u.host=="ci.xiaohongshu.com",u.query?.hasPrefix("imageView2/")==true,
+               let clean=("https://sns-img-bd.xhscdn.com"+u.path).address {
+                urls=[clean]
+            } else if !video {urls=Array(urls.prefix(1))}
             var r=Resource(kind:live ? .live : video ? .video:.image,urls:urls)
             if live {
                 guard let motion=entry.motion,(1...3).contains(motion.count) else{throw Problem("实况视频轨缺失，请重新解析。")}
