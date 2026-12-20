@@ -48,6 +48,8 @@ jobs:
             out/Logs.png
             out/LogDetail.png
             out/WebGallery.png
+            out/ActivityDark.png
+            out/ActivityLight.png
           retention-days: 14
       - name: Check iPhone and Duo screens
         timeout-minutes: 28

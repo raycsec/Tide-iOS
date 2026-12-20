@@ -65,6 +65,7 @@ struct Transfer:Identifiable,Codable {
     var usedBackup=false
     var generation=UUID()
     var fileExt="jpg"
+    var liveBatch:UUID?=nil
     var folder:URL {Space.root.appendingPathComponent(id.uuidString,isDirectory:true)}
     func file(_ s:String)->URL {folder.appendingPathComponent(s)}
     var primary:URL {
@@ -110,9 +111,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     private var waitingNotices=[UUID:Int]()
     var sessionResets=Set<String>()
     var lanes:Int {min(8,max(1,Space.defaults.object(forKey:"lanes") as? Int ?? 4))}
-    var batch=Set<UUID>()
-    var previous=Date.distantPast
-    var activity:Activity<TransferAttributes>?
+    #if MAIN_APP
+    let liveDownloads=DownloadActivity()
+    #endif
     private override init(){
         super.init()
         rows=Transfer.readAll()
@@ -192,20 +193,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             else if item.plan != nil {recoverAssembly(item)} else {finish(item)}
         }
         #if MAIN_APP
-        // The extension owns its session until iOS explicitly hands us its events.
-        let enabled=ActivityAuthorizationInfo().areActivitiesEnabled && (Space.defaults.object(forKey:"activity") as? Bool ?? true)
-        if !enabled {activity=nil;batch.removeAll()}
-        for a in Activity<TransferAttributes>.activities where activity?.id != a.id {
-            if enabled && rows.contains(where:{$0.active}) && activity==nil {activity=a;batch=Set(rows.filter(\.active).map(\.id))}
-            else {Task{await a.end(nil,dismissalPolicy:.immediate)}}
-        }
+        liveDownloads.restore(rows)
         let active=rows.filter(\.active)
         if !active.isEmpty, UIApplication.shared.applicationState == .active {
-            if enabled {
-                batch.formUnion(active.map(\.id))
-                beginActivity(active.first?.title ?? tr("拾流"))
-                updateActivity(force:true)
-            }
             if active.contains(where:{$0.session==Space.own}),callbacks[Space.own]==nil {
                 _=session(Space.own)
                 checkTransfers(in:Space.own,afterLaunch:true)
@@ -238,7 +228,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
         else {rows.insert(t,at:0)}
         if persist {t.write()}
-        updateActivity(force:!t.active)
+        #if MAIN_APP
+        liveDownloads.changed(t,rows:rows)
+        #endif
     }
     func noteWaiting(_ item:Transfer,code:Int?=nil){
         // One entry per stall, and at most one additional entry if the
@@ -247,14 +239,16 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         waitingNotices[item.id]=code ?? 0
         DiagnosticLog.record(.waiting,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:code,elapsedMS:item.elapsedMS)
     }
-    func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int)->[UUID] {
+    func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int,liveIntent:Bool=false)->[UUID] {
         guard !assets.isEmpty else{return []}
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
-        let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total)}
+        var new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total)}
         // Send the first resume() before requesting UI or doing disk I/O for
         // the rest of a batch. start persists the real task IDs before resume.
         _=session(Space.own)
-        batch.formUnion(new.map(\.id))
+        #if MAIN_APP
+        for i in new.indices {liveDownloads.include(&new[i])}
+        #endif
         rows.insert(contentsOf:new.reversed(),at:0)
         for item in new {
             DiagnosticLog.record(.queued,task:item.id)
@@ -264,8 +258,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         confirmSubmission(new)
         #if MAIN_APP
         ContinuedDownloads.shared.track(new)
+        liveDownloads.start(post.title,intent:liveIntent)
         #endif
-        beginActivity(post.title)
         return new.map(\.id)
     }
     // Scheduling hints include an allowance for the headers. They are not
@@ -537,17 +531,17 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         if t.usedBackup {t.message+=tr(" · 使用备用源")}
         put(t)
     }
-    func retry(_ item:Transfer) {
+    func retry(_ item:Transfer,liveIntent:Bool=false) {
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
               t.phase == .failed || t.phase == .cancelled else{return}
         DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:0,code:t.responseIssueCode)
         t.session=Space.own
         t.handoffs=nil
-        batch.insert(t.id)
         #if MAIN_APP
+        liveDownloads.include(&t)
         ContinuedDownloads.shared.track([t])
+        liveDownloads.start(t.title,intent:liveIntent)
         #endif
-        beginActivity(t.title)
         if t.isStream && !FileManager.default.fileExists(atPath:t.primary.path) {
             if [401,403,404,410].contains(t.responseIssueCode ?? 0) ||
                 t.message==tr(StreamIssue.failed.rawValue) || t.message==tr(StreamIssue.malformed.rawValue){
@@ -602,57 +596,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         handlers.forEach{$0()}
     }
     #if MAIN_APP
-    func activityPreferenceChanged(_ enabled:Bool){
-        batch.removeAll()
-        if !enabled {
-            activity=nil
-            for existing in Activity<TransferAttributes>.activities {
-                Task {await existing.end(nil,dismissalPolicy:.immediate)}
-            }
-            return
-        }
-        let current=rows.filter(\.active)
-        guard let first=current.first else{return}
-        batch=Set(current.map(\.id))
-        beginActivity(first.title)
-        updateActivity(force:true)
+    func activityPreferenceChanged(_ enabled:Bool) {
+        liveDownloads.preferenceChanged(enabled,rows:rows)
     }
     #endif
-    func beginActivity(_ title:String) {
-        #if MAIN_APP
-        guard !ContinuedDownloads.shared.isManaging else{return}
-        guard activity==nil,UIApplication.shared.applicationState == .active,ActivityAuthorizationInfo().areActivitiesEnabled,Space.defaults.object(forKey:"activity") as? Bool != false else{return}
-        let state=TransferAttributes.ContentState(progress:0,detail:tr("正在下载"),total:batch.count,ended:false)
-        activity=try? Activity.request(attributes:TransferAttributes(title:String(title.prefix(52))),content:ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:1800)),pushType:nil)
-        #endif
-    }
-    func updateActivity(force:Bool){
-        #if MAIN_APP
-        guard let activity=activity else {
-            if force {batch.formIntersection(rows.lazy.filter(\.active).map(\.id))}
-            return
-        }
-        guard force || Date().timeIntervalSince(previous)>1.2 else{return}
-        let items=rows.filter{batch.contains($0.id)}
-        guard !items.isEmpty else{return}
-        previous=Date()
-        let done=items.filter{$0.phase == .finished}.count
-        let ended=items.allSatisfy{!$0.active}
-        let value=items.map(\.progress).reduce(0,+)/Double(items.count)
-        let detail:String
-        if ended {
-            detail=items.contains(where:\.canResume) ? tr("已暂停"):fmt("已完成 %ld / %ld 项",done,items.count)
-        }else if done==0,let current=items.first(where:\.active),items.filter(\.active).allSatisfy({$0.progress<0.01}) {
-            let bytes=items.filter(\.active).reduce(Int64(0)){$0+min(Int64.max-$0,$1.receivedBytes ?? 0)}
-            if bytes>0 {detail=fmt("已接收 %@",ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file))}
-            else {detail=current.message.isEmpty ? tr("正在连接"):current.message}
-        }else {detail=fmt("%ld 项 · 已完成 %ld",items.count,done)}
-        let state=TransferAttributes.ContentState(progress:value,detail:detail,total:items.count,ended:ended)
-        let content=ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:900))
-        if ended {
-            self.activity=nil;batch.removeAll()
-            Task{await activity.end(content,dismissalPolicy:.after(Date(timeIntervalSinceNow:30)))}
-        } else { Task{await activity.update(content)} }
-        #endif
-    }
 }

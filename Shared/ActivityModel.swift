@@ -1,10 +1,166 @@
+import Foundation
+#if canImport(ActivityKit) && os(iOS)
 import ActivityKit
-struct TransferAttributes:ActivityAttributes {
-    struct ContentState:Codable,Hashable {
-        var progress:Double
-        var detail:String
-        var total:Int
-        var ended:Bool
+#endif
+
+/// A compact snapshot. No URLs, request headers or full error strings enter ActivityKit.
+struct TransferAttributes: Codable {
+    enum Phase: String, Codable {
+        case running, complete, partial, failed, paused, cancelled
+
+        var label: String {
+            switch self {
+            case .running: return tr("正在下载")
+            case .complete: return tr("下载完成")
+            case .partial: return tr("部分完成")
+            case .failed: return tr("下载失败")
+            case .paused: return tr("已暂停")
+            case .cancelled: return tr("已取消")
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .running: return "arrow.down.circle.fill"
+            case .complete: return "checkmark.circle.fill"
+            case .partial: return "exclamationmark.circle.fill"
+            case .failed: return "xmark.circle.fill"
+            case .paused: return "pause.circle.fill"
+            case .cancelled: return "stop.circle.fill"
+            }
+        }
+        var retain: Bool { self == .complete || self == .partial || self == .failed }
     }
-    var title:String
+
+    struct ContentState: Codable, Hashable {
+        var progress: Double
+        var detail: String
+        var total: Int
+        var ended: Bool
+        // Old activities decode while an update is being installed.
+        var result: Phase?
+        var completed: Int?
+        var finishedAt: Date?
+        var removeAt: Date?
+
+        var phase: Phase { result ?? (ended ? (progress >= 1 ? .complete : .partial) : .running) }
+        var percent: Int {
+            guard progress.isFinite else { return 0 }
+            return min(phase == .complete ? 100 : 99, Int(max(0, min(1, progress)) * 100))
+        }
+        var compact: String {
+            switch phase {
+            case .running: return "\(percent)%"
+            case .complete: return tr("完成")
+            case .partial: return "\(completed ?? 0)/\(total)"
+            case .failed: return tr("失败")
+            case .paused: return tr("暂停")
+            case .cancelled: return tr("取消")
+            }
+        }
+    }
+    var title: String
+    var batchID: UUID?
+
+    static func short(_ text: String) -> String {
+        // A single grapheme can itself exceed the ActivityKit payload limit.
+        let value = String(decoding: text.utf8.prefix(240), as: UTF8.self)
+        return String(value.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+#if canImport(ActivityKit) && os(iOS)
+extension TransferAttributes: ActivityAttributes {}
+#endif
+
+enum ActivityTiming {
+    static let minutes = [0, 1, 5, 15, 30, 60, 240]
+    static let standard = 15
+    static let island: Duration = .milliseconds(2400)
+
+    static func retention(_ choice: Int?) -> Int {
+        guard let choice, minutes.contains(choice) else { return standard }
+        return choice
+    }
+    static func label(_ minutes: Int) -> String {
+        switch minutes {
+        case 0: return tr("不保留")
+        case 1: return tr("1 分钟")
+        case 60: return tr("1 小时")
+        case 240: return tr("4 小时")
+        default: return fmt("%ld 分钟", minutes)
+        }
+    }
+}
+
+/// Shared by the native Live Activity and the OS-managed continued processing job.
+/// Progress never reaches 100 percent until the output file has been committed.
+struct ActivityTotals {
+    typealias Phase = TransferAttributes.Phase
+    private(set) var active = 0, done = 0, failed = 0, paused = 0, cancelled = 0
+    private(set) var saved = 0, missing = 0
+    private var bytes: Int64 = 0
+    private var sum: Double = 0
+    private var firstMessage = ""
+    var total: Int { active + done + failed + paused + cancelled }
+    var phase: Phase {
+        if active > 0 || total == 0 { return .running }
+        if done == total { return .complete }
+        if done > 0 { return .partial }
+        if failed > 0 { return .failed }
+        return paused > 0 ? .paused : .cancelled
+    }
+
+    mutating func include(_ phase: Phase, progress: Double = 0, received: Int64 = 0,
+                          album: Bool = false, savedToPhotos: Bool = false, message: String = "") {
+        switch phase {
+        case .running:
+            active += 1
+            bytes += min(Int64.max - bytes, max(0, received))
+            if active == 1 { firstMessage = TransferAttributes.short(message) }
+        case .complete:
+            done += 1
+            if savedToPhotos { saved += 1 } else if album { missing += 1 }
+        case .failed: failed += 1
+        case .paused: paused += 1
+        case .cancelled: cancelled += 1
+        case .partial: return // Aggregate presentation only.
+        }
+        sum += phase == .complete ? 1 : (progress.isFinite ? min(max(progress, 0), 0.99) : 0)
+    }
+
+    private var detail: String {
+        if active > 0 {
+            if done == 0 && sum < 0.01 * Double(active) {
+                if bytes > 0 {
+                    return fmt("已接收 %@", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                }
+                return firstMessage.isEmpty ? tr("正在连接") : firstMessage
+            }
+            return total == 1 ? tr("正在下载") : fmt("%ld 项 · 已完成 %ld", total, done)
+        }
+        if phase == .complete {
+            if missing > 0 {
+                return total == 1 ? tr("已下载，未存入相册") : fmt("%ld 项已下载 · %ld 项未存入相册", done, missing)
+            }
+            if total == 1 { return saved == 1 ? tr("已存入相册") : tr("已保存在下载中") }
+            if saved == total { return fmt("已存入相册 %ld 项", saved) }
+            if saved == 0 { return fmt("%ld 项已保存在下载中", done) }
+            return fmt("%ld 项已下载 · %ld 项已存入相册", done, saved)
+        }
+        if total == 1 { return tr("轻点查看下载") }
+        var parts = [String]()
+        if done > 0 { parts.append(fmt("完成 %ld 项", done)) }
+        if failed > 0 { parts.append(fmt("失败 %ld 项", failed)) }
+        if paused > 0 { parts.append(fmt("暂停 %ld 项", paused)) }
+        if cancelled > 0 { parts.append(fmt("取消 %ld 项", cancelled)) }
+        return parts.joined(separator: " · ")
+    }
+    func snapshot(at date: Date, minutes: Int?) -> TransferAttributes.ContentState {
+        let ended = phase != .running
+        let keep = phase.retain ? ActivityTiming.retention(minutes) : 0
+        let progress = phase == .complete ? 1 : min(0.99, sum / Double(max(total, 1)))
+        return .init(progress: progress, detail: detail, total: total, ended: ended,
+                     result: phase, completed: done, finishedAt: ended ? date : nil,
+                     removeAt: keep > 0 ? date.addingTimeInterval(Double(keep * 60)) : nil)
+    }
 }

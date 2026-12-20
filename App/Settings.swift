@@ -6,6 +6,7 @@ struct Settings:View {
     @AppStorage("theme",store:Space.defaults) var theme=0
     @AppStorage("autoClip",store:Space.defaults) var clip=true
     @AppStorage("activity",store:Space.defaults) var activity=true
+    @AppStorage("activity.minutes",store:Space.defaults) private var activityMinutes=ActivityTiming.standard
     @AppStorage("web.render",store:Space.defaults) private var webRender=true
     @AppStorage("web.workers",store:Space.defaults) private var webWorkers=4
     @AppStorage("web.gallery",store:Space.defaults) private var webGallery=true
@@ -47,6 +48,13 @@ struct Settings:View {
                     TideToggle("剪贴板识别",isOn:$clip)
                     TideToggle("保存到相册",isOn:$album)
                     TideToggle("实时活动",isOn:$activity)
+                    if activity {
+                        Picker("完成后锁屏保留",selection:$activityMinutes) {
+                            ForEach(ActivityTiming.minutes,id:\.self){value in
+                                Text(ActivityTiming.label(value)).tag(value)
+                            }
+                        }
+                    }
                     TideToggle("默认勾选文案",isOn:$copy)
                 }
                 downloadPreferences

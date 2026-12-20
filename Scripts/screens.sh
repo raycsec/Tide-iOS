@@ -134,6 +134,11 @@ shot "$PHONE" zh-Hans dark -QueuePauseProbe DownloadsPaused
 shot "$PHONE" zh-Hans dark -LogsProbe Logs
 shot "$PHONE" zh-Hans light -LogDetailProbe LogDetail
 python3 -u Scripts/web_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
+xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -TideUITest -ActivityProbe -AppleLanguages "(zh-Hans)"
+for t in $(seq 1 48); do if [ -f "$data/Documents/activity-test.txt" ]; then break; fi; sleep 1; done
+cat "$data/Documents/activity-test.txt" | tee -a out/Build.txt
+grep -q '^PASS: native Live Activity views' out/Build.txt
+cp "$data/Documents/ActivityLight.png" "$data/Documents/ActivityDark.png" out/
 if [ "$mode" = "transport" ]; then
   printf '%s' "$background_status" > build/background-status
   exit 0

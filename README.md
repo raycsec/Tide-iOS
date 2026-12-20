@@ -2,6 +2,12 @@
 
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
+## 1.7.1
+
+- 下载真正完成后，灵动岛把箭头换成对勾并短暂显示「完成」。锁屏卡片保留作品名、完成时间和保存位置。点卡片可回到下载页。部分完成、失败、暂停、取消分别显示。相册写入失败时会说明文件仍在下载中。
+- 「设置 → 常用 → 完成后锁屏保留」默认 15 分钟，可选不保留、1 分钟、5 分钟、15 分钟、30 分钟、1 小时或 4 小时。暂停、取消不会留下长期卡片。
+- 拾流在结束实时活动前先发布结果，通常显示约 2.4 秒。常亮显示、减少动态效果或系统调度会影响动画。长任务的系统后台处理指示由 iOS 管理。详见 [活动生命周期](https://developer.apple.com/documentation/activitykit/displaying-live-data-with-live-activities) 和 [动画规则](https://developer.apple.com/documentation/widgetkit/animating-data-updates-in-widgets-and-live-activities)。
+
 ## 1.7.0
 
 - 网页扫描会读取普通图片、原图链接、响应式规格、背景、同站弹窗、脚本中的媒体地址和视频。预览出现后，临时 WebKit 会话在本机静默检查动态内容，扫描中可随时停止或下载已选项目。

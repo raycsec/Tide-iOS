@@ -4,37 +4,44 @@ import WidgetKit
 
 @main
 struct TransferWidget: Widget {
-    private let accent=Color(red:0.56,green:0.73,blue:0.82)
+    private let downloads = URL(string: "tide://downloads")
+
     var body: some WidgetConfiguration {
-        ActivityConfiguration(for:TransferAttributes.self) { ctx in
-            HStack(spacing:14) {
-                Image(systemName:ctx.state.ended ? "checkmark.circle.fill":"arrow.down.circle.fill").font(.largeTitle).foregroundStyle(accent)
-                VStack(alignment:.leading,spacing:6) {
-                    Text(ctx.attributes.title).font(.headline).lineLimit(1)
-                    ProgressView(value:ctx.state.progress).tint(accent)
-                    Text(ctx.state.detail).font(.caption).foregroundStyle(.secondary)
+        ActivityConfiguration(for: TransferAttributes.self) { context in
+            DownloadActivityView(title: context.attributes.title, state: context.state)
+                .padding(.horizontal, 18).padding(.vertical, 15)
+                .widgetURL(downloads)
+        } dynamicIsland: { context in
+            let state = context.state
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    HStack(spacing: 6) {
+                        IslandMark(state: state).frame(width: 22, height: 22)
+                        Text(verbatim: state.ended ? state.phase.label : tr("拾流"))
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1).minimumScaleFactor(0.72)
+                    }
                 }
-                percent(ctx.state.progress).font(.headline)
-            }.padding().widgetURL(URL(string:"tide://downloads"))
-        } dynamicIsland: { ctx in
-            DynamicIsland {
-                DynamicIslandExpandedRegion(.leading){Label("拾流",systemImage:"arrow.down.circle.fill").foregroundStyle(accent)}
-                DynamicIslandExpandedRegion(.trailing){percent(ctx.state.progress)}
+                DynamicIslandExpandedRegion(.trailing) {
+                    if let date = state.finishedAt {
+                        Text(date, style: .time).font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        IslandValue(state: state).font(.headline)
+                    }
+                }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment:.leading) {
-                        Text(ctx.attributes.title).lineLimit(1).font(.headline)
-                        ProgressView(value:ctx.state.progress).tint(accent)
-                        Text(ctx.state.detail).font(.caption).foregroundStyle(.secondary)
-                    }.padding(.horizontal,6)
+                    DownloadActivityView(title: context.attributes.title, state: state, expanded: true)
+                        .padding(.horizontal, 6).padding(.top, 3)
                 }
-            } compactLeading:{
-                Image(systemName:"arrow.down.circle.fill").foregroundStyle(accent)
-            } compactTrailing:{
-                percent(ctx.state.progress).font(.caption)
-            } minimal:{
-                ProgressView(value:ctx.state.progress).progressViewStyle(.circular).tint(accent)
-            }.widgetURL(URL(string:"tide://downloads")).keylineTint(accent)
+            } compactLeading: {
+                IslandMark(state: state).frame(width: 19, height: 19)
+            } compactTrailing: {
+                IslandValue(state: state).font(.caption).frame(maxWidth: 42)
+            } minimal: {
+                IslandMark(state: state, minimal: true).frame(width: 20, height: 20)
+            }
+            .widgetURL(downloads)
+            .keylineTint(state.phase.tint)
         }
     }
-    func percent(_ value:Double)->some View {Text("\(Int(value*100))%").monospacedDigit()}
 }

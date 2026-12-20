@@ -130,6 +130,7 @@ struct Root:View {
             let args=ProcessInfo.processInfo.arguments
             guard args.contains("-TideUITest") else{return}
             if args.contains("-BackgroundProbe"){await BackgroundProbe.run();return}
+            if args.contains("-ActivityProbe"){await ActivityProbe.run();return}
             if args.contains("-WebTransferProbe"){selected=await WebProbe.run();return}
             var sample=SimulatorProbe.example()
             card=sample;link=sample.source

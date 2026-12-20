@@ -1,5 +1,6 @@
 """Three independent loopback servers, one long-lived simulator app process."""
 
+import concurrent.futures
 import hashlib
 import http.server
 import shutil
@@ -184,6 +185,7 @@ def run(series, case):
                 self.send_error(503)
                 return
             if duplicate:
+                stamp(name + "-duplicate-GET")
                 errors.append(f"Unexpected repeat GET for {name}")
                 self.send_error(410)
                 return
@@ -236,6 +238,8 @@ def run(series, case):
         stamp("bound")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        switch = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        safari = None
         try:
             stamp("launch" if cold else "command")
             series.start(case, server.server_port, nonce)
@@ -253,8 +257,16 @@ def run(series, case):
             if (folder / "background").exists():
                 raise RuntimeError("The app left the foreground before all requests started")
             stamp("ready")
-            simctl("launch", device, "com.apple.mobilesafari")
-            wait(lambda: (folder / "background").exists(), 16, "UIApplication background notification")
+            # simctl may return well after didEnterBackground. Gate the
+            # server on the app's lifecycle event, not the host tool's exit.
+            safari = switch.submit(simctl, "launch", device, "com.apple.mobilesafari")
+
+            def transitioned():
+                if safari.done():
+                    safari.result()
+                return (folder / "background").exists()
+
+            wait(transitioned, 85, "UIApplication background notification")
             stamp("Safari")
             if cold:
                 wait(zero_confirmed, 2, "zero progress at the background transition")
@@ -295,6 +307,7 @@ def run(series, case):
                 time.monotonic()-sent_time, (folder / "received-in-background").exists(),
                 finished_in_background, (folder / "persisted-in-background").exists()), flush=True)
             diagnostics("before foreground")
+            safari.result()
             stamp("return")
             simctl("launch", device, bundle)
             print(f"Simulator reactivation command: {time.monotonic() - origin - stamps['return']:.1f}s", flush=True)
@@ -322,7 +335,9 @@ def run(series, case):
             diagnostic_only.set()
             if folder.is_dir() and not (folder / "cleaned").exists():
                 (folder / "abort").touch()
-            if in_background():
+            if safari is not None:
+                concurrent.futures.wait([safari], timeout=86)
+            if in_background() or safari is not None:
                 simctl("launch", device, bundle)
             if folder.is_dir():
                 deadline = time.monotonic() + 12
@@ -333,6 +348,7 @@ def run(series, case):
             raise
         finally:
             release.set()
+            switch.shutdown(wait=True)
             server.shutdown()
             thread.join(timeout=1)
             if series.ready and folder.is_dir() and not folder.is_symlink():
@@ -343,6 +359,9 @@ def run_series(device, bundle):
     series = Series(device, bundle)
     failed = False
     try:
+        # Boot Safari separately. The cold case still launches a new Tide
+        # process and must leave with no headers or media bytes delivered.
+        simctl("launch", device, "com.apple.mobilesafari")
         for name in ("cold", "still", "live"):
             try:
                 run(series, name)

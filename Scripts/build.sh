@@ -5,6 +5,9 @@ mkdir -p build/Payload out Generated
 swiftc -swift-version 5 App/YouTubeNavigation.swift Tests/YouTubeNavigationTest.swift -o build/check-youtube
 build/check-youtube
 xcrun --sdk iphoneos --show-sdk-version | grep '^27\.'
+swiftc -parse-as-library -swift-version 5 Shared/Language.swift Shared/ActivityModel.swift Tests/ActivityTest.swift -o build/check-activity
+build/check-activity > build/activity-result.txt
+cat build/activity-result.txt
 swift Scripts/icon.swift
 command -v xcodegen || brew install xcodegen
 xcodegen generate
@@ -42,3 +45,4 @@ Path('out/Build.txt').write_text('\n'.join(checks)+'\n')
 PY
 (cd build && /usr/bin/zip -qry ../out/Tide.ipa Payload)
 shasum -a 256 out/Tide.ipa | tee -a out/Build.txt
+cat build/activity-result.txt >> out/Build.txt

@@ -51,8 +51,7 @@ import Combine
         InitialTransferWindow.shared.include(items)
         if isManaging {ids.formUnion(items.map(\.id));return}
         guard let identifier,UIApplication.shared.applicationState == .active,
-              Space.defaults.object(forKey:"activity") as? Bool != false,
-              Transfers.shared.activity==nil else{return}
+              Space.defaults.object(forKey:"activity") as? Bool != false else{return}
         // Small static images with a known length already have a short handoff
         // window. Unknown-length media may need a longer user-visible job.
         let needsTime=items.count>1 || items.contains{item in
@@ -74,9 +73,9 @@ import Combine
                 self.submission=nil
                 self.ids.removeAll()
                 let center=Transfers.shared
-                if let active=center.rows.first(where:\.active){
-                    center.beginActivity(active.title)
-                    center.updateActivity(force:true)
+                if let active=center.rows.first(where:\.active) {
+                    center.liveDownloads.start(active.title)
+                    center.liveDownloads.refresh(center.rows)
                 }
             }
         }
@@ -103,8 +102,9 @@ import Combine
                 }
             }
         }
-        observer=Transfers.shared.$rows.receive(on:RunLoop.main).sink{[weak self] rows in
-            self?.report(rows)
+        observer=Transfers.shared.$rows.receive(on:RunLoop.main).sink{[weak self] _ in
+            // An older queued snapshot may predate a newly appended batch.
+            self?.report(Transfers.shared.rows)
         }
     }
 
@@ -112,13 +112,16 @@ import Combine
         guard let job else{return}
         let items=rows.filter{ids.contains($0.id)}
         guard items.contains(where:\.active) else{
-            complete(!items.isEmpty && items.allSatisfy{$0.phase == .finished})
+            guard !items.isEmpty else {complete(false);return}
+            let final=ActivityTotals.summarize(items).snapshot(at:Date(),minutes:0)
+            job.updateTitle(final.phase.label,subtitle:final.detail)
+            complete(final.phase == .complete)
             return
         }
         guard Date().timeIntervalSince(previous)>0.6 else{return}
         previous=Date()
         let done=items.filter{$0.phase == .finished}.count
-        let value=items.reduce(0.0){$0+max(0,min(1,$1.progress))}/Double(items.count)
+        let value=items.reduce(0.0){$0+($1.progress.isFinite ? max(0,min(1,$1.progress)):0)}/Double(items.count)
         job.progress.completedUnitCount=min(999,Int64(value*1000))
         let detail=items.count==1 ? (items[0].message.isEmpty ? tr("正在下载"):items[0].message)
             : fmt("%ld 项 · 已完成 %ld",items.count,done)

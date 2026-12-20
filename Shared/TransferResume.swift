@@ -56,11 +56,11 @@ extension Transfers {
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation && $0.canResume}) else{return}
         DiagnosticLog.record(.resumed,task:t.id,bytes:t.receivedBytes)
         t.handoffs=nil
-        batch.insert(t.id)
         #if MAIN_APP
+        liveDownloads.include(&t)
         ContinuedDownloads.shared.track([t])
+        liveDownloads.start(t.title)
         #endif
-        beginActivity(t.title)
         if t.isStream {t.session=Space.own;startStream(t);return}
         if t.plan != nil {
             t.session=Space.own

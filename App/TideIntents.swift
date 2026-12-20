@@ -74,7 +74,7 @@ struct ResolveTideLink:AppIntent {
 #if !(DEBUG && targetEnvironment(simulator) && TIDE_OLDER_SIM)
 @AppIntent(.tool)
 #endif
-struct QueueTideMedia:AppIntent {
+struct QueueTideMedia:LiveActivityIntent {
     static var title:LocalizedStringResource="下载作品媒体"
     static var description=IntentDescription("从分享链接直接下载图片、实况、视频或全部媒体。按偏好排队，返回新增任务数。")
     @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
@@ -109,7 +109,8 @@ extension IntentResolver {
         let keep=try await keepDuplicates(batch,intent:intent)
         let waiting=unique(batch.selected(keepDuplicates:keep),post:post,active:center.rows)
         guard !waiting.isEmpty else{return 0}
-        return center.enqueue(waiting,post:post,album:toAlbum,retries:config.object(forKey:"retries") as? Int ?? 2).count
+        return center.enqueue(waiting,post:post,album:toAlbum,retries:config.object(forKey:"retries") as? Int ?? 2,
+                              liveIntent:intent is QueueTideMedia).count
     }
     @MainActor static func keepDuplicates<I:AppIntent>(_ batch:DownloadBatch,intent:I)async throws->Bool {
         try Task.checkCancellation()
@@ -166,7 +167,7 @@ struct DownloadStatus:AppIntent {
 #if !(DEBUG && targetEnvironment(simulator) && TIDE_OLDER_SIM)
 @AppIntent(.tool)
 #endif
-struct RetryLastDownload:AppIntent {
+struct RetryLastDownload:LiveActivityIntent {
     static let title:LocalizedStringResource="重试最近失败的下载"
     static let description=IntentDescription("重试最近一项失败的下载。已有相同任务运行时跳过，返回重试数量。")
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
@@ -183,7 +184,7 @@ struct RetryLastDownload:AppIntent {
         guard center.rows.contains(where:{$0.generation==failure.generation && $0.phase == .failed}),
               !center.rows.contains(where:{($0.active || $0.canResume || $0.phase == .finished) && $0.contentIdentity==failure.contentIdentity})
         else{return .result(value:0)}
-        center.retry(failure)
+        center.retry(failure,liveIntent:true)
         return .result(value:1)
     }
 }
