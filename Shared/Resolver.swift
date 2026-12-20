@@ -27,12 +27,18 @@ enum Site:String, Codable, CaseIterable {
         }
     }
 }
-enum Kind:String,Codable {case image,video}
+enum Kind:String,Codable {case image,video,live}
+struct SoundTrack:Codable,Hashable {
+    var title:String
+    var urls:[URL]
+}
 struct Resource: Codable, Identifiable, Hashable {
     var id=UUID()
     var kind:Kind
     var urls:[URL]
     var audio:[URL]=[]
+    var sounds:[SoundTrack]=[]
+    var motion:[URL]=[]
     var preview:URL?=nil
     var w:Int=0
     var h:Int=0
@@ -41,7 +47,7 @@ struct Resource: Codable, Identifiable, Hashable {
     var key:String=""
     var resolution:String {w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? "源文件" : tag}
     var quality:String {
-        let extra=rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000) : (tag==resolution ? "" : tag)
+        let extra=[tag==resolution ? "" : tag,rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000):""].filter{!$0.isEmpty}.joined(separator:" · ")
         return resolution+(extra.isEmpty ? "" : " · "+extra)
     }
     var thumb:URL? {preview ?? (kind == .image ? urls.first : nil)}
@@ -68,7 +74,7 @@ struct Post:Identifiable {
     var text:String=""
     var images:[Resource]=[]
     var videos:[Resource]=[]
-    var caption:String {[title,text==title ? "" : text].filter{!$0.isEmpty}.joined(separator:"\n\n")}
+    var caption:String {(!text.isEmpty && text.hasPrefix(title)) ? text : [title,text].filter{!$0.isEmpty}.joined(separator:"\n\n")}
     var cover:URL? {images.first?.thumb ?? videos.first?.thumb}
     var summary:String { [images.isEmpty ? "" : "\(images.count) 张图片",videos.isEmpty ? "" : "视频",text.isEmpty ? "" : "文案"].filter{!$0.isEmpty}.joined(separator:" · ") }
 }
@@ -238,6 +244,17 @@ enum Resolver {
             var key=photo.str("fileId")
             if key.isEmpty {key=original?.absoluteString.one(#"sns-webpic-[^/]+/[^/]+/[^/]+/([^!?]+)"#) ?? ""}
             var item=Resource(kind:.image,urls:[original].compactMap{$0},w:photo.num("width"),h:photo.num("height"))
+            let streams=[photo.obj("stream"),photo.obj("livePhoto").obj("media").obj("stream"),photo.obj("live_photo").obj("media").obj("stream")]
+            var options:[Object]=[]
+            for bucket in streams {
+                for value in bucket.values {options += value as? [Object] ?? []}
+            }
+            options.sort {$0.num("width")*$0.num("height") > $1.num("width")*$1.num("height")}
+            for v in options {
+                let candidates=[v.str("masterUrl").address,v.str("master_url").address].compactMap{$0}
+                item.motion += (candidates+v.urls("backupUrls")+v.urls("backup_urls")).filter{$0.pathExtension != "m3u8"}
+            }
+            if !item.motion.isEmpty {item.tag="实况"}
             if !key.one(#"^([a-zA-Z0-9_./~-]+)$"#).isEmpty && !key.contains("..") {
                 item.key=key
                 let ci="https://ci.xiaohongshu.com/"+key+"?imageView2/"
@@ -318,15 +335,16 @@ enum Resolver {
         let current=pages.indices.contains(part-1) ? pages[part-1] : video
         let cid=current.str("cid")
         var play=state(page.body,"__playinfo__").obj("data")
-        if play.obj("dash").isEmpty && play.rows("durl").isEmpty && !cid.isEmpty {
-            for fn in [16,0] {
-                let addr="https://api.bilibili.com/x/player/playurl?\(query)&cid=\(cid)&qn=80&fnval=\(fn)&platform=html5&fourk=1"
+        if !cid.isEmpty && play.obj("dash").rows("video").isEmpty && play.rows("durl").isEmpty {
+            for fn in [4048,0] {
+                let addr="https://api.bilibili.com/x/player/playurl?\(query)&cid=\(cid)&qn=127&fnval=\(fn)&platform=html5&fourk=1"
                 if let u=addr.address,let reply=try? await fetch(u,site:.bili){
                     play=reply.json.obj("data")
                     if !play.obj("dash").rows("video").isEmpty || !play.rows("durl").isEmpty {break}
                 }
             }
         }
+        if play.num("is_drm")==1 || play.num("drm_type")>0 {throw Problem("该视频受 DRM 保护，无法导出。")}
         return biliPost(url:page.url,info:video,play:play)
     }
     static func biliPost(url:URL,info:Object,play:Object)->Post {
@@ -341,13 +359,23 @@ enum Resolver {
         let dash=play.obj("dash")
         let audios=dash.rows("audio").filter{$0.str("codecs").isEmpty || $0.str("codecs").hasPrefix("mp4a")}
         let audio=audios.max{$0.num("bandwidth")<$1.num("bandwidth")}.map(sources) ?? []
+        var sounds:[SoundTrack]=[]
+        if !audio.isEmpty {sounds.append(SoundTrack(title:"AAC",urls:audio))}
+        let flac=dash.obj("flac").obj("audio")
+        for row in [flac]+dash.obj("dolby").rows("audio")+dash.rows("audio") {
+            let id=row.num("id"), codec=row.str("codecs").lowercased()
+            let name=id==30251 || codec.contains("flac") ? "Hi-Res · FLAC" : id==30250 || codec.contains("ec-3") ? "杜比全景声":""
+            guard !name.isEmpty,!sounds.contains(where:{$0.title==name}),!sources(row).isEmpty else{continue}
+            sounds.append(SoundTrack(title:name,urls:sources(row)))
+        }
         var seen=Set<String>()
         for v in dash.rows("video").sorted(by:{$0.num("bandwidth")>$1.num("bandwidth")}) {
             let codec=v.str("codecs")
-            guard codec.isEmpty || codec.hasPrefix("avc") || codec.hasPrefix("hev") || codec.hasPrefix("hvc") else{continue}
+            guard v.num("drm_type")==0,codec.isEmpty || ["avc","hev","hvc","dvhe","dvh1","av01"].contains(where:{codec.hasPrefix($0)}) else{continue}
             let urls=sources(v)
-            guard !urls.isEmpty, seen.insert("\(v.num("width"))x\(v.num("height"))").inserted else{continue}
-            p.videos.append(Resource(kind:.video,urls:urls,audio:audio,preview:cover,w:v.num("width"),h:v.num("height"),rate:v.num("bandwidth")))
+            let tag=v.num("id")==126 || codec.hasPrefix("dv") ? "杜比视界" : v.num("id")==125 ? "HDR" : v.str("frameRate").hasPrefix("60") ? "60 fps":""
+            guard !urls.isEmpty, seen.insert("\(v.num("width"))x\(v.num("height"))\(tag)").inserted else{continue}
+            p.videos.append(Resource(kind:.video,urls:urls,audio:sounds.first?.urls ?? [],sounds:sounds,preview:cover,w:v.num("width"),h:v.num("height"),rate:v.num("bandwidth"),tag:tag))
         }
         if play.rows("durl").count==1,let v=play.rows("durl").first,!sources(v).isEmpty {
             let size=info.obj("dimension")

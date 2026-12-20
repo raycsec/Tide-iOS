@@ -1,0 +1,64 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import UIKit
+
+final class ShareController:UIViewController {
+    override func viewDidLoad(){
+        super.viewDidLoad()
+        let sources=(extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap{$0.attachments ?? []}
+        let host=UIHostingController(rootView:ShareRoot(sources:sources){[weak self] in
+            self?.extensionContext?.completeRequest(returningItems:nil)
+        })
+        addChild(host);host.view.frame=view.bounds;host.view.autoresizingMask=[.flexibleWidth,.flexibleHeight]
+        view.addSubview(host.view);host.didMove(toParent:self)
+    }
+}
+struct ShareRoot:View {
+    let sources:[NSItemProvider]
+    var done:()->Void
+    @ObservedObject var center=Transfers.shared
+    @State private var post:Post?
+    @State private var status=""
+    @State private var localIDs:[UUID]=[]
+    @State private var loading=false
+    var body:some View {
+        NavigationStack {
+            if let p=post {
+                Detail(post:p,center:center){ids in
+                    if Space.shared != nil {done()}
+                    else {localIDs=ids;post=nil}
+                }.environment(\.shareClose,done)
+            } else {
+                VStack(spacing:22){
+                    if !localIDs.isEmpty {
+                        Text("当前签名未配置 App 群组，请保持窗口打开。").font(.footnote)
+                        ForEach(center.rows.filter{localIDs.contains($0.id)}){item in
+                            Text(item.message.isEmpty ? item.phase.rawValue:item.message)
+                            ProgressView(value:item.progress)
+                            if !item.active {ForEach(item.exportFiles,id:\.self){u in ShareLink(item:u){Text("导出 "+u.lastPathComponent)}}}
+                        }
+                    } else if loading {ProgressView("正在读取分享内容…")}
+                    else {Text(status);Button("重试"){Task{await load()}}.buttonStyle(.glassProminent)}
+                }.padding().navigationTitle("拾流").navigationBarTitleDisplayMode(.inline)
+                    .toolbar{ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark",action:done)}}
+            }
+        }.task{await load()}
+    }
+    func load() async {
+        guard localIDs.isEmpty else{return}
+        loading=true
+        defer{loading=false}
+        for provider in sources {
+            for type in [UTType.url,UTType.plainText,UTType.text] where provider.hasItemConformingToTypeIdentifier(type.identifier){
+                let value=try? await provider.loadItem(forTypeIdentifier:type.identifier,options:nil)
+                let s=(value as? URL)?.absoluteString ?? (value as? String) ?? ((value as? Data).flatMap{String(data:$0,encoding:.utf8)} ?? "")
+                if let url=Resolver.link(s){
+                    do {post=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2)}
+                    catch {status=error.localizedDescription}
+                    return
+                }
+            }
+        }
+        status="分享内容里没有可识别的链接。"
+    }
+}

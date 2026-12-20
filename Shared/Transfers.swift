@@ -1,0 +1,292 @@
+import Foundation
+import ActivityKit
+import Photos
+import Combine
+import ImageIO
+import AVFoundation
+
+enum Space {
+    static let group="group.app.raycsec.tide"
+    static let shared=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:group)
+    static let root:URL = {
+        let u=(shared ?? URL.applicationSupportDirectory).appendingPathComponent("Transfers",isDirectory:true)
+        try? FileManager.default.createDirectory(at:u,withIntermediateDirectories:true)
+        var loc=u,flags=URLResourceValues()
+        flags.isExcludedFromBackup=true
+        try? loc.setResourceValues(flags)
+        return loc
+    }()
+    static let defaults=shared == nil ? UserDefaults.standard : (UserDefaults(suiteName:group) ?? .standard)
+    static let mainID="app.raycsec.tide.transfers"
+    static let shareID="app.raycsec.tide.share.transfers"
+    #if MAIN_APP
+    static let own=mainID
+    #else
+    static let own=shareID
+    #endif
+}
+struct Transfer:Identifiable,Codable {
+    enum Phase:String,Codable {
+        case waiting="等待",running="下载中",processing="处理中",finished="已完成",failed="失败",cancelled="已取消"
+    }
+    var id=UUID()
+    var created=Date()
+    var title:String
+    var site:Site
+    var asset:Resource
+    var album:Bool
+    var retries:Int
+    var session=Space.own
+    var phase:Phase = .waiting
+    var message=""
+    var attempt=0
+    var isSecond=false
+    var progress=0.0
+    var saved=false
+    var usedBackup=false
+    var generation=UUID()
+    var fileExt="jpg"
+    var folder:URL {Space.root.appendingPathComponent(id.uuidString,isDirectory:true)}
+    func file(_ s:String)->URL {folder.appendingPathComponent(s)}
+    var primary:URL {file(asset.kind == .video ? "video.mp4":"image."+fileExt)}
+    var secondary:URL {file(asset.kind == .live ? "motion.mp4":"audio.m4a")}
+    var resultURL:URL {asset.kind == .live ? file("paired.jpg"):asset.audio.isEmpty ? primary:file("merged.mov")}
+    var urls:[URL] {isSecond ? (asset.kind == .live ? asset.motion:asset.audio) : asset.urls}
+    var dual:Bool {asset.kind == .live || !asset.audio.isEmpty}
+    var active:Bool {phase == .running || phase == .processing || phase == .waiting}
+    var exportFiles:[URL] {
+        let paths=[resultURL,file("paired.mov"),primary,secondary]
+        var seen=Set<URL>()
+        return paths.filter{FileManager.default.fileExists(atPath:$0.path) && seen.insert($0).inserted}
+    }
+    func write(){
+        try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        try? JSONEncoder().encode(self).write(to:file("task.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+    }
+    static func readAll()->[Transfer] {
+        let dirs=(try? FileManager.default.contentsOfDirectory(at:Space.root,includingPropertiesForKeys:nil)) ?? []
+        return dirs.compactMap{u -> Transfer? in
+            guard let d=try? Data(contentsOf:u.appendingPathComponent("task.json")) else{return nil}
+            return try? JSONDecoder().decode(Transfer.self,from:d)
+        }.sorted{$0.created>$1.created}
+    }
+}
+@MainActor
+final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownloadDelegate {
+    static let shared=Transfers()
+    @Published private(set) var rows:[Transfer]=[]
+    var sessions:[String:URLSession]=[:]
+    var callbacks:[String:()->Void]=[:]
+    var processing=Set<UUID>()
+    var batch=Set<UUID>()
+    var previous=Date.distantPast
+    var activity:Activity<TransferAttributes>?
+    private override init(){
+        super.init()
+        rows=Transfer.readAll()
+        _=session(Space.own)
+    }
+    func session(_ name:String)->URLSession {
+        if let s=sessions[name]{return s}
+        let config:URLSessionConfiguration
+        if name==Space.shareID && Space.shared==nil {config = .default}
+        else {
+            config = .background(withIdentifier:name)
+            config.sessionSendsLaunchEvents=true
+            config.isDiscretionary=false
+            if Space.shared != nil {config.sharedContainerIdentifier=Space.group}
+        }
+        config.httpMaximumConnectionsPerHost=3
+        config.timeoutIntervalForRequest=45
+        config.timeoutIntervalForResource=86400
+        config.waitsForConnectivity=true
+        let s=URLSession(configuration:config,delegate:self,delegateQueue:OperationQueue.main)
+        sessions[name]=s
+        return s
+    }
+    func reconnect(_ name:String,completion:@escaping ()->Void) {
+        callbacks[name]=completion
+        reload();_=session(name)
+    }
+    func reload(){
+        let disk=Transfer.readAll()
+        let own=rows.filter{$0.session==Space.own && $0.active}
+        rows=disk.map{d in own.first{$0.id==d.id} ?? d}
+        for item in rows where item.phase == .processing && !processing.contains(item.id) && item.session==Space.own {
+            finish(item)
+        }
+        #if MAIN_APP
+        for item in rows where item.active && item.session==Space.shareID { _=session(item.session) }
+        for a in Activity<TransferAttributes>.activities where activity?.id != a.id {
+            if rows.contains(where:{$0.active}) && activity==nil {activity=a;batch=Set(rows.filter(\.active).map(\.id))}
+            else {Task{await a.end(nil,dismissalPolicy:.immediate)}}
+        }
+        #endif
+    }
+    func put(_ t:Transfer,persist:Bool=true){
+        if let i=rows.firstIndex(where:{$0.id==t.id}) {rows[i]=t}
+        else {rows.insert(t,at:0)}
+        if persist {t.write()}
+        updateActivity(force:!t.active)
+    }
+    func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int)->[UUID] {
+        let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:retries)}
+        for item in new {batch.insert(item.id);put(item)}
+        beginActivity(post.title)
+        for item in new {start(item)}
+        return new.map(\.id)
+    }
+    func start(_ source:Transfer) {
+        var item=source
+        let index=max(0,item.attempt-item.retries)
+        guard index<item.urls.count else{fail(item,"资源不可用，请重新解析。");return}
+        let url=item.urls[index]
+        var req=Resolver.request(url,site:item.site)
+        req.timeoutInterval=60
+        if index>0 {item.usedBackup=true}
+        item.generation=UUID()
+        item.phase = .running
+        item.message=item.attempt>0 ? (index>0 ? "备用地址":"重试 \(item.attempt)") : item.isSecond ? (item.asset.kind == .live ? "实况视频":"音轨") : ""
+        let task=session(item.session).downloadTask(with:req)
+        task.taskDescription=item.generation.uuidString
+        if item.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,item.attempt)))}
+        put(item);task.resume()
+    }
+    func row(_ task:URLSessionTask)->Transfer? {
+        guard let ref=task.taskDescription else{return nil}
+        return rows.first{$0.generation.uuidString==ref && $0.phase == .running}
+    }
+    func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
+        guard var item=row(downloadTask),totalBytesExpectedToWrite>0 else{return}
+        let f=min(1,Double(totalBytesWritten)/Double(totalBytesExpectedToWrite))
+        let percent=item.dual ? (item.isSecond ? 0.55+f*0.4:f*0.55):f*0.95
+        if percent-item.progress>=0.01 {item.progress=percent;put(item,persist:false)}
+    }
+    func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL) {
+        guard var item=row(downloadTask) else{return}
+        let http=downloadTask.response as? HTTPURLResponse
+        let code=http?.statusCode ?? 0
+        let mime=http?.mimeType ?? ""
+        guard (200...299).contains(code),!mime.contains("html"),!mime.contains("json"),!mime.contains("mpegurl") else {
+            error(item,"HTTP \(code)，链接失效或没有访问权限。");return
+        }
+        if !item.isSecond && item.asset.kind != .video {
+            guard let img=CGImageSourceCreateWithURL(location as CFURL,nil),CGImageSourceGetCount(img)>0,
+                  let type=CGImageSourceGetType(img) as String? else {error(item,"图片解码失败。");return}
+            item.fileExt=["public.png":"png","public.heic":"heic","public.avif":"avif","org.webmproject.webp":"webp","com.compuserve.gif":"gif"][type] ?? "jpg"
+        } else {
+            guard let h=try? FileHandle(forReadingFrom:location) else{error(item,"视频无法读取。");return}
+            let data=(try? h.read(upToCount:128)) ?? Data()
+            try? h.close()
+            guard data.count>=12 && (["ftyp","moof","styp","moov","mdat"].contains(String(decoding:data[4..<8],as:UTF8.self)) || data.starts(with:Data("fLaC".utf8))) else {
+                error(item,"平台未返回可保存的媒体文件。");return
+            }
+        }
+        let dest=item.isSecond ? item.secondary:item.primary
+        do {
+            try? FileManager.default.removeItem(at:dest)
+            try FileManager.default.moveItem(at:location,to:dest)
+        } catch {fail(item,"写入失败，请检查剩余空间。");return}
+        if item.dual && !item.isSecond {
+            item.isSecond=true;item.attempt=0;item.progress=0.55;start(item)
+        } else {finish(item)}
+    }
+    func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
+        guard let e=e,let item=row(task) else{return}
+        error(item,e.localizedDescription)
+    }
+    func error(_ item:Transfer,_ reason:String){
+        var t=item
+        t.attempt+=1
+        if t.attempt<t.urls.count+t.retries {
+            t.progress=t.isSecond ? 0.55:0
+            start(t)
+        } else {fail(t,reason)}
+    }
+    func fail(_ item:Transfer,_ reason:String){
+        var t=item;t.phase = .failed;t.message=reason;put(t)
+    }
+    func finish(_ input:Transfer) {
+        guard processing.insert(input.id).inserted else{return}
+        var t=input
+        t.phase = .processing;t.progress=0.96
+        t.message=t.asset.kind == .live ? "合成实况":t.dual ? "合并音视频":"保存中"
+        put(t)
+        Task {
+            defer { processing.remove(t.id);release(t.session) }
+            do {
+                if t.asset.kind == .live {
+                    try await Library.pair(t.primary,motion:t.secondary,output:t.resultURL,video:t.file("paired.mov"))
+                } else if t.dual {
+                    try await Library.merge(t.primary,audio:t.secondary,out:t.resultURL)
+                }
+                if t.album && !t.saved {try await Library.add(t);t.saved=true}
+                t.phase = .finished;t.progress=1
+                t.message=t.saved ? (t.asset.kind == .live ? "实况已存入相册":"已存入相册"):"已保存在下载中"
+                if t.usedBackup {t.message += t.asset.kind == .image && t.fileExt=="jpg" ? " · 回退 JPG":" · 使用备用源"}
+                put(t)
+            }catch{
+                fail(t,error.localizedDescription+(t.exportFiles.isEmpty ? "" : " 原件已保留。"))
+            }
+        }
+    }
+    func retry(_ item:Transfer,save:Bool=false) {
+        var t=item
+        t.session=Space.own
+        if save {t.album=true}
+        batch.insert(t.id)
+        beginActivity(t.title)
+        if FileManager.default.fileExists(atPath:t.primary.path) && (!t.dual || FileManager.default.fileExists(atPath:t.secondary.path)) {
+            finish(t)
+        } else {
+            t.attempt=0;t.progress=0;t.isSecond=t.dual && FileManager.default.fileExists(atPath:t.primary.path)
+            start(t)
+        }
+    }
+    func cancel(_ item:Transfer){
+        guard item.phase == .running else{return}
+        var t=item
+        t.phase = .cancelled;t.message="已停止";put(t)
+        session(t.session).getAllTasks{tasks in tasks.filter{$0.taskDescription==item.generation.uuidString}.forEach{$0.cancel()}}
+    }
+    func remove(_ item:Transfer){
+        guard !item.active else{return}
+        try? FileManager.default.removeItem(at:item.folder)
+        rows.removeAll{$0.id==item.id}
+    }
+    var flushed=Set<String>()
+    func urlSessionDidFinishEvents(forBackgroundURLSession session:URLSession) {
+        guard let name=session.configuration.identifier else{return}
+        flushed.insert(name);release(name)
+    }
+    func release(_ name:String){
+        guard flushed.contains(name),!rows.contains(where:{$0.session==name && processing.contains($0.id)}) else{return}
+        flushed.remove(name)
+        callbacks.removeValue(forKey:name)?()
+    }
+    func beginActivity(_ title:String) {
+        #if MAIN_APP
+        guard activity==nil,ActivityAuthorizationInfo().areActivitiesEnabled,Space.defaults.object(forKey:"activity") as? Bool != false else{return}
+        let state=TransferAttributes.ContentState(progress:0,detail:"正在下载",total:batch.count,ended:false)
+        activity=try? Activity.request(attributes:TransferAttributes(title:String(title.prefix(52))),content:ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:1800)),pushType:nil)
+        #endif
+    }
+    func updateActivity(force:Bool){
+        #if MAIN_APP
+        guard let activity=activity,force || Date().timeIntervalSince(previous)>1.2 else{return}
+        let items=rows.filter{batch.contains($0.id)}
+        guard !items.isEmpty else{return}
+        previous=Date()
+        let done=items.filter{$0.phase == .finished}.count
+        let ended=items.allSatisfy{!$0.active}
+        let value=items.map(\.progress).reduce(0,+)/Double(items.count)
+        let detail=ended ? "已完成 \(done) / \(items.count) 项" : "\(items.count) 项 · 已完成 \(done)"
+        let state=TransferAttributes.ContentState(progress:value,detail:detail,total:items.count,ended:ended)
+        let content=ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:900))
+        if ended {
+            self.activity=nil;batch.removeAll()
+            Task{await activity.end(content,dismissalPolicy:.after(Date(timeIntervalSinceNow:30)))}
+        } else { Task{await activity.update(content)} }
+        #endif
+    }
+}
