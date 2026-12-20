@@ -60,6 +60,8 @@ import CoreImage
             lines.append("Live Photo JPEG + MOV timed metadata OK")
             try await Library.add(item)
             lines.append("PhotoKit accepted paired resource")
+            do {lines.append(try await StreamProbe.run(movie:item.secondary))}
+            catch {lines.append("Playback test: "+String(describing:error))}
             item.phase = .finished;item.saved=true;item.progress=1;item.message=tr("实况已存入相册");item.write()
             let pair=PreviewPair(still:item.resultURL,clip:item.file("paired.mov"))
             if await pair.load(pixels:700) != nil {lines.append("PHLivePhoto preview loaded")}

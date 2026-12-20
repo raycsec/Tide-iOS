@@ -165,7 +165,7 @@ struct Root:View {
             Button {
                 if let post=card {selected=post} else {open(u.absoluteString)}
             } label:{Label("直接预览",systemImage:"eye").frame(maxWidth:.infinity)}
-            .buttonStyle(.glassProminent).controlSize(.large).disabled(busy)
+            .buttonStyle(.glassProminent).controlSize(.large).tint(.indigo).disabled(busy)
         }.panel()
     }
     var inputCard:some View {
@@ -204,7 +204,7 @@ struct Root:View {
                 } label:{
                     if busy {Label("取消解析",systemImage:"xmark").frame(maxWidth:.infinity)}
                     else {Label("解析链接",systemImage:"arrow.right").frame(maxWidth:.infinity)}
-                }.buttonStyle(.glassProminent).controlSize(.large)
+                }.buttonStyle(.glassProminent).controlSize(.large).tint(.indigo)
             }
         }.panel()
     }

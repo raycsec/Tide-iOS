@@ -197,7 +197,7 @@ struct Detail:View {
                     HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && withText ? "doc.on.doc":"arrow.down.to.line")}
                         Text(selectionCount==0 ? (withText ? tr("复制文案"):tr("请选择内容")):fmt("下载 %ld 项",selectionCount)).bold()}
                         .frame(maxWidth:.infinity)
-                }.buttonStyle(.glassProminent).disabled(selectionCount==0 && !withText)
+                }.buttonStyle(.glassProminent).tint(.indigo).disabled(selectionCount==0 && !withText)
             }.controlSize(.large).disabled(saving)
         }.padding(.vertical,12).padding(.horizontal,18).frame(maxWidth:760).frame(maxWidth:.infinity).background(.ultraThinMaterial)
     }

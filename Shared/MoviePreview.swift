@@ -11,7 +11,10 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
     private let site:Site
     private let sound:Bool
     private var reads=[ObjectIdentifier:Task<Void,Never>]()
-    init(_ urls:[URL],site:Site,sound:Bool){self.urls=urls;self.site=site;self.sound=sound}
+    private let connection:URLSession
+    init(_ urls:[URL],site:Site,sound:Bool,connection:URLSession){
+        self.urls=urls;self.site=site;self.sound=sound;self.connection=connection
+    }
     func asset()->AVURLAsset {
         let proxy=URL(string:"tide-range://"+UUID().uuidString+(sound ? "/track.m4a":"/track.mp4"))!
         let asset=AVURLAsset(url:proxy)
@@ -44,7 +47,7 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
             r.setValue("bytes=\(start)-\(end)",forHTTPHeaderField:"Range")
             r.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
             do {
-                let (stream,response)=try await URLSession.shared.bytes(for:r)
+                let (stream,response)=try await connection.bytes(for:r)
                 defer{stream.task.cancel()}
                 guard let http=response as? HTTPURLResponse,http.statusCode==206,
                       let n=SizeHeader.length(http),n>start,
@@ -85,8 +88,11 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
     }
 }
 
-@MainActor private final class PreviewPlayer:ObservableObject {
+@MainActor final class PreviewPlayer:ObservableObject {
     let player=AVPlayer()
+    private let connection:URLSession
+    init(connection:URLSession = .shared) {self.connection=connection}
+    var bufferingLocally:Bool {scratch != nil}
     @Published var loading=true
     @Published var message=""
     @Published var issue=""
@@ -136,8 +142,9 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
                     try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
                     let movie=dir.appendingPathComponent("preview.mp4")
                     let audio=dir.appendingPathComponent("sound.m4a")
-                    async let picture:Void=Self.download(resource.urls,site:site,file:movie)
-                    async let sound:Void=Self.download(resource.audio,site:site,file:audio)
+                    let client=self.connection
+                    async let picture:Void=Self.download(resource.urls,site:site,file:movie,session:client)
+                    async let sound:Void=Self.download(resource.audio,site:site,file:audio,session:client)
                     _=try await (picture,sound)
                     if resource.audio.isEmpty {source=AVURLAsset(url:movie)}
                     else {
@@ -147,12 +154,12 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
                     }
                 } else if site == .web && resource.audio.isEmpty {source=AVURLAsset(url:u)}
                 else {
-                    let v=PreviewLoader(resource.urls,site:site,sound:false)
+                    let v=PreviewLoader(resource.urls,site:site,sound:false,connection:connection)
                     self.loaders=[v]
                     let movie=v.asset()
                     if resource.audio.isEmpty {source=movie}
                     else {
-                        let audio=PreviewLoader(resource.audio,site:site,sound:true)
+                        let audio=PreviewLoader(resource.audio,site:site,sound:true,connection:connection)
                         self.loaders.append(audio)
                         let mix=AVMutableComposition()
                         let tracks:[(AVURLAsset,AVMediaType)]=[(movie,.video),(audio.asset(),.audio)]
@@ -182,12 +189,12 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
             }catch{if !Task.isCancelled {failed()}}
         }
     }
-    private nonisolated static func download(_ urls:[URL],site:Site,file:URL) async throws {
+    private nonisolated static func download(_ urls:[URL],site:Site,file:URL,session:URLSession) async throws {
         guard !urls.isEmpty else{return}
         for url in urls.prefix(3){
             try Task.checkCancellation()
             do {
-                let (temp,response)=try await URLSession.shared.download(for:Resolver.request(url,site:site))
+                let (temp,response)=try await session.download(for:Resolver.request(url,site:site))
                 defer {try? FileManager.default.removeItem(at:temp)}
                 guard let r=response as? HTTPURLResponse,(200...299).contains(r.statusCode),
                       !(r.mimeType ?? "").contains("html") else{continue}

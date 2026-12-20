@@ -33,7 +33,7 @@ xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destinatio
 install "$PHONE"
 shot "$PHONE" zh-Hans light -URLProbe Tide
 data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
-for t in $(seq 1 32); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
+for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
 shot "$PHONE" zh-Hans dark -HomeProbe Night
 shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
