@@ -4,3 +4,4 @@
 "用${applicationName}下载剪贴板链接" = "Download the clipboard link with ${applicationName}";
 "查看${applicationName}下载进度" = "Check download progress in ${applicationName}";
 "用${applicationName}重试下载" = "Retry a download with ${applicationName}";
+"用${applicationName}复制作品文案" = "Copy post text with ${applicationName}";

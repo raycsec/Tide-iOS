@@ -61,7 +61,7 @@ struct ResolveTideLink:AppIntent {
 @AppIntent(.tool)
 struct QueueTideMedia:AppIntent {
     static var title:LocalizedStringResource="下载作品媒体"
-    static var description=IntentDescription("按拾流中的偏好加入下载队列，返回新增任务数。")
+    static var description=IntentDescription("从分享链接直接下载图片、实况、视频或全部媒体。按偏好排队，返回新增任务数。")
     @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
     @Parameter(title:"媒体类型",description:"选择静态图片、实况照片、视频或全部媒体。",default:.all) var selection:TideSelection
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
@@ -136,12 +136,28 @@ struct RetryLastDownload:AppIntent {
     }
 }
 
+@AppIntent(.tool)
+struct CopyTideCaption:AppIntent {
+    static let title:LocalizedStringResource="复制作品文案"
+    static let description=IntentDescription("从作品链接提取标题和正文，复制到剪贴板并把文案原文返回给 Siri 或下一步。")
+    @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
+    @MainActor func perform()async throws -> some IntentResult & ReturnsValue<String> {
+        let post=try await IntentResolver.resolve(link)
+        let caption=post.caption.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !caption.isEmpty else{throw Problem("这篇作品没有文案。")}
+        try Task.checkCancellation()
+        UIPasteboard.general.string=caption
+        return .result(value:caption)
+    }
+}
+
 struct TideShortcuts:AppShortcutsProvider {
     static var appShortcuts:[AppShortcut] {
         AppShortcut(intent:ImportLink(),phrases:["用\(.applicationName)预览链接"],shortTitle:"预览链接",systemImageName:"eye")
         AppShortcut(intent:ResolveTideLink(),phrases:["用\(.applicationName)解析链接"],shortTitle:"解析分享链接",systemImageName:"link")
         AppShortcut(intent:QueueTideMedia(),phrases:["用\(.applicationName)下载作品"],shortTitle:"下载作品媒体",systemImageName:"arrow.down.circle")
 
+        AppShortcut(intent:CopyTideCaption(),phrases:["用\(.applicationName)复制作品文案"],shortTitle:"复制作品文案",systemImageName:"doc.on.doc")
         AppShortcut(intent:ClipboardDownload(),phrases:["用\(.applicationName)下载剪贴板链接"],shortTitle:"下载剪贴板链接",systemImageName:"doc.on.clipboard")
         AppShortcut(intent:DownloadStatus(),phrases:["查看\(.applicationName)下载进度"],shortTitle:"查询下载进度",systemImageName:"list.bullet")
         AppShortcut(intent:RetryLastDownload(),phrases:["用\(.applicationName)重试下载"],shortTitle:"重试最近失败的下载",systemImageName:"arrow.clockwise")
@@ -153,6 +169,8 @@ struct AutomationGuide:View {
         List {
             Section("试着对 Siri 说"){
                 Text("用拾流下载剪贴板链接")
+                Text("用拾流下载这个链接里的图片")
+                Text("用拾流复制作品文案")
                 Text("查看拾流下载进度")
                 Text("用拾流重试下载")
             }
@@ -160,6 +178,7 @@ struct AutomationGuide:View {
                 guide("预览链接","eye","打开作品，手动选择项目和规格。")
                 guide("解析分享链接","link","传入分享文字，返回文案、网址、媒体链接或 JSON。")
                 guide("下载作品媒体","arrow.down.circle","按偏好加入队列，返回新增任务数。支持只下载实况。")
+                guide("复制作品文案","doc.on.doc","复制标题和正文，同时把原文返回给 Siri。")
                 guide("下载剪贴板链接","doc.on.clipboard","打开拾流读取链接，可能需要允许粘贴。")
                 guide("查询下载进度","list.bullet","返回进行中、已完成和失败的数量。")
                 guide("重试最近失败的下载","arrow.clockwise","仅重试最近一项失败的任务。")

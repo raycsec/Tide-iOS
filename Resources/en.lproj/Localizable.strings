@@ -307,3 +307,10 @@
 "用户要求下载剪贴板中的链接时，打开拾流，读取分享文字并将所选媒体加入队列。返回新增任务数。" = "When asked to download a clipboard link, open Tide and queue selected media. Return the number added.";
 "查询当前正在下载、已完成和失败的任务数，不返回链接或文案。" = "Count active, finished and failed downloads without exposing links or captions.";
 "重试最近一项失败的下载。已有相同任务运行时跳过，返回重试数量。" = "Retry the latest failed download unless already running. Return the number retried.";
+"复制作品文案" = "Copy Post Text";
+"从作品链接提取标题和正文，复制到剪贴板并把文案原文返回给 Siri 或下一步。" = "Get the title and body from a shared post, copy them, and return the text to Siri or the next action.";
+"这篇作品没有文案。" = "This post has no text.";
+"用拾流下载这个链接里的图片" = "Download photos from this link with Tide";
+"用拾流复制作品文案" = "Copy post text with Tide";
+"复制标题和正文，同时把原文返回给 Siri。" = "Copy the title and body and return the text to Siri.";
+"从分享链接直接下载图片、实况、视频或全部媒体。按偏好排队，返回新增任务数。" = "Download images, Live Photos, video or all media from a shared link. Return the number of tasks queued.";
