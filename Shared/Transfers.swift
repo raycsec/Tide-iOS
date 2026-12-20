@@ -54,6 +54,12 @@ struct Transfer:Identifiable,Codable {
     var attempt=0
     var isSecond=false
     var progress=0.0
+    var receivedBytes:Int64?=nil
+    var secondaryBytes:Int64?=nil
+    var primaryUnknown:Bool?=nil
+    var secondaryUnknown:Bool?=nil
+    var lastProgressAt:Date?=nil
+    var diagnostic:String?=nil
     var saved=false
     var usedBackup=false
     var generation=UUID()
@@ -196,6 +202,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         req.timeoutInterval=TransferRecovery.requestTimeout
         if index>0 {item.usedBackup=true}
         item.generation=UUID()
+        item.recordBytes(0,secondary:item.isSecond)
         item.phase = .running
         item.message=item.attempt>0 ? (index>0 ? tr("备用地址"):fmt("重试 %ld",item.attempt)) : item.isSecond ? (item.asset.kind == .live ? tr("实况视频"):tr("音轨")) : ""
         let partner=prepareCompanion(&item)
@@ -207,6 +214,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
         }
         let task=session(item.session).downloadTask(with:req)
+        task.priority=URLSessionTask.highPriority
         task.taskDescription=item.generation.uuidString+(probe ? ":0":"")
         item.taskIDs=[(probe ? 0:-1):task.taskIdentifier]
         if item.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,item.attempt)))}
@@ -214,34 +222,15 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
         guard var item=row(downloadTask,in:session) else{return}
-        if item.ownsCompanion(downloadTask){
-            if totalBytesExpectedToWrite>0 {
-                companionProgress(item,fraction:min(1,Double(totalBytesWritten)/Double(totalBytesExpectedToWrite)))
-            }
-            return
-        }
         if let part=segment(downloadTask),item.plan != nil,
            let http=downloadTask.response as? HTTPURLResponse,
            http.statusCode != 206 || totalBytesWritten==bytesWritten,
            !acceptSegmentHeaders(item,part:part,response:http) {
+            item.diagnostic=http.statusCode==206 ? tr("分段信息已失效"):
+                http.statusCode==200 ? tr("服务器不支持当前分段"):TransferIssue.http(http.statusCode)
             downloadTask.cancel();fallback(item);return
         }
-        guard totalBytesExpectedToWrite>0 else{return}
-        if let index=segment(downloadTask) {
-            if var plan=item.plan,plan.pieces.indices.contains(index) {
-                plan.pieces[index].bytes=min(plan.pieces[index].count,totalBytesWritten)
-                item.plan=plan
-                let value=Double(plan.pieces.map(\.bytes).reduce(0,+))/Double(plan.total)*(item.dual ? 0.55:0.95)+item.companionProgress
-                if value-item.progress>=0.005 {item.progress=value;put(item,persist:false)}
-            } else if (downloadTask.response as? HTTPURLResponse)?.statusCode==200 {
-                let value=Double(totalBytesWritten)/Double(totalBytesExpectedToWrite)*(item.dual ? 0.55:0.95)+item.companionProgress
-                if value-item.progress>=0.005 {item.progress=value;put(item,persist:false)}
-            }
-            return
-        }
-        let f=min(1,Double(totalBytesWritten)/Double(totalBytesExpectedToWrite))
-        let percent=item.dual ? (item.isSecond ? 0.55+f*0.4:f*0.55+item.companionProgress):f*0.95
-        if percent-item.progress>=0.01 {item.progress=percent;put(item,persist:false)}
+        reportBytes(item,task:downloadTask,written:totalBytesWritten,expected:totalBytesExpectedToWrite)
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL) {
         guard var item=row(downloadTask,in:session) else{return}
@@ -257,7 +246,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         if let idx=segment(downloadTask),!(idx==0 && code==200 && item.plan==nil) {
             if code==206,let http=http {
                 receive(item,part:idx,response:http,path:location)
-            } else {fallback(item)}
+            } else {
+                item.diagnostic=code==200 ? tr("服务器不支持当前分段"):TransferIssue.http(code)
+                fallback(item)
+            }
             return
         }
         if code==206 {
@@ -266,7 +258,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             guard SegmentPlan.isCompleteRange(value,length:Int64(length)) else{invalid("文件返回不完整。");return}
         }
         guard (200...299).contains(code),!mime.contains("html"),!mime.contains("json"),!mime.contains("mpegurl") else {
-            invalid(fmt("HTTP %ld，链接失效或没有访问权限。",code));return
+            invalid(TransferIssue.http(code));return
         }
         if !partner && !item.isSecond && item.asset.kind != .video {
             guard let img=CGImageSourceCreateWithURL(location as CFURL,nil),CGImageSourceGetCount(img)>0,
@@ -288,6 +280,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
         let dest=(partner || item.isSecond) ? item.secondary:item.primary
         do {
+            if let bytes=try? location.resourceValues(forKeys:[.fileSizeKey]).fileSize {
+                item.recordBytes(Int64(bytes),secondary:partner || item.isSecond)
+            }
             try? FileManager.default.removeItem(at:dest)
             try FileManager.default.moveItem(at:location,to:dest)
         } catch {
@@ -305,9 +300,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         else {finish(item)}
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
-        guard let item=row(task,in:session) else{return}
+        guard var item=row(task,in:session) else{return}
         if item.ownsCompanion(task) {
-            if let e {companionFailed(item,reason:"网络连接中断",network:e as? URLError)}
+            if let e {companionFailed(item,reason:TransferIssue.network(e),network:e as? URLError)}
             return
         }
         guard let e else{
@@ -316,16 +311,19 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             }
             return
         }
+        let issue=TransferIssue.network(e)
+        item.diagnostic=issue
         if handleInterruption(e,item:item) {return}
         if segment(task) != nil {
-            if item.plan != nil {segmentInterrupted(item,reason:e.localizedDescription)}
+            if item.plan != nil {segmentInterrupted(item,reason:issue)}
             else {fallback(item)}
             return
         }
-        error(item,e.localizedDescription)
+        error(item,issue)
     }
     func error(_ item:Transfer,_ reason:String){
         var t=item
+        t.diagnostic=tr(reason)
         t.attempt+=1
         if t.attempt<t.urls.count+t.retries {
             t.progress=t.isSecond ? 0.55:t.companionProgress
@@ -334,7 +332,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func fail(_ item:Transfer,_ reason:String){
         cancelCompanion(item)
-        var t=item;t.companion=nil;t.phase = .failed;t.message=tr(reason);put(t)
+        var t=item;t.companion=nil;t.phase = .failed;t.diagnostic=tr(reason);t.message=tr(reason);put(t)
     }
     func finish(_ input:Transfer) {
         guard processing.insert(input.id).inserted else{return}
@@ -374,7 +372,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 if t.usedBackup {t.message += tr(" · 使用备用源")}
                 put(t)
             }catch{
-                fail(t,error.localizedDescription+(t.exportFiles.isEmpty ? "" : tr(" 原件已保留。")))
+                let detail=(error as? Problem)?.errorDescription ?? (tr("媒体处理失败")+" · "+String((error as NSError).code))
+                fail(t,detail+(t.exportFiles.isEmpty ? "" : tr(" 原件已保留。")))
             }
         }
     }
@@ -498,7 +497,14 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let done=items.filter{$0.phase == .finished}.count
         let ended=items.allSatisfy{!$0.active}
         let value=items.map(\.progress).reduce(0,+)/Double(items.count)
-        let detail=ended ? (items.contains(where:\.canResume) ? tr("已暂停"):fmt("已完成 %ld / %ld 项",done,items.count)) : fmt("%ld 项 · 已完成 %ld",items.count,done)
+        let detail:String
+        if ended {
+            detail=items.contains(where:\.canResume) ? tr("已暂停"):fmt("已完成 %ld / %ld 项",done,items.count)
+        }else if done==0,let current=items.first(where:\.active),items.filter(\.active).allSatisfy({$0.progress<0.01}) {
+            let bytes=items.filter(\.active).reduce(Int64(0)){$0+min(Int64.max-$0,$1.receivedBytes ?? 0)}
+            if bytes>0 {detail=fmt("已接收 %@",ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file))}
+            else {detail=current.message.isEmpty ? tr("正在连接"):current.message}
+        }else {detail=fmt("%ld 项 · 已完成 %ld",items.count,done)}
         let state=TransferAttributes.ContentState(progress:value,detail:detail,total:items.count,ended:ended)
         let content=ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:900))
         if ended {

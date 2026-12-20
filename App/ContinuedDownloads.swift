@@ -126,52 +126,70 @@ import Combine
     }
 }
 
-/// Cover the small gap between the user's tap, native format checks, album
-/// lookup and handing tasks to the system. This is not a periodic timer.
+/// Acquire one finite background assertion at the tap, before any asynchronous
+/// photo inspection or album checks. Transfer ownership of that same window
+/// to the queued tasks even if the scene becomes inactive in the meantime.
 @MainActor final class DownloadHandoff {
-    private var token:UIBackgroundTaskIdentifier = .invalid
-    init(){
-        token=UIApplication.shared.beginBackgroundTask(withName:"Tide.Handoff"){ [weak self] in
-            self?.end()
-        }
-    }
+    private var lease:UUID?
+    init(){lease=InitialTransferWindow.shared.reserve()}
     func end(){
-        guard token != .invalid else{return}
-        let old=token
-        token = .invalid
-        UIApplication.shared.endBackgroundTask(old)
+        guard let lease else{return}
+        self.lease=nil
+        InitialTransferWindow.shared.release(lease)
     }
 }
 
-/// Keep a short transfer's delegate and file handoff runnable across the
-/// foreground transition. There is one finite assertion for the batch.
-/// No timer renews it, and losing it never cancels a URLSession task.
 @MainActor private final class InitialTransferWindow {
     static let shared=InitialTransferWindow()
     private var token:UIBackgroundTaskIdentifier = .invalid
     private var generation=UUID()
+    private var preparing=Set<UUID>()
     private var ids=Set<UUID>()
     private var observer:AnyCancellable?
+    private var firstCheck:Task<Void,Never>?
 
-    func include(_ items:[Transfer]){
-        guard UIApplication.shared.applicationState == .active else{return}
-        ids.formUnion(items.map(\.id))
-        guard token == .invalid else{return}
+    private func acquire()->Bool {
+        if token != .invalid {return true}
+        guard UIApplication.shared.applicationState != .background else{return false}
         let id=UUID()
         generation=id
         token=UIApplication.shared.beginBackgroundTask(withName:"Tide.TransferHandoff"){[weak self] in
             self?.end(id)
         }
-        guard token != .invalid else{ids.removeAll();return}
-        // Subscribe after synchronous enqueue/resume has published the active
-        // rows, so the initial value cannot end the assertion prematurely.
-        Task { @MainActor in
-            guard self.generation==id,self.token != .invalid else{return}
-            self.observer=Transfers.shared.$rows.receive(on:RunLoop.main).sink{[weak self] _ in
-                guard let self,self.generation==id else{return}
-                if !Transfers.shared.rows.contains(where:{$0.active && self.ids.contains($0.id)}) {
-                    self.end(id)
-                }
+        return token != .invalid
+    }
+    func reserve()->UUID? {
+        guard acquire() else{return nil}
+        let id=UUID()
+        preparing.insert(id)
+        return id
+    }
+    func release(_ id:UUID){
+        guard preparing.remove(id) != nil else{return}
+        if preparing.isEmpty && ids.isEmpty {end(generation)}
+    }
+    func include(_ items:[Transfer]){
+        guard !items.isEmpty,acquire() else{return}
+        ids.formUnion(items.map(\.id))
+        let id=generation
+        // A single delayed check can repair an orphan. Do not poll or
+        // duplicate a scheduled request merely because a server is slow.
+        if firstCheck==nil {
+            firstCheck=Task { [weak self] in
+                do {try await Task.sleep(for:.seconds(10))} catch {return}
+                guard let self,self.generation==id,self.token != .invalid else{return}
+                self.firstCheck=nil
+                Transfers.shared.reconcileStalled()
+            }
+        }
+        guard observer==nil else{return}
+        observer=Transfers.shared.$rows.receive(on:RunLoop.main).sink{ [weak self] _ in
+            guard let self,self.generation==id else{return}
+            // Read the newest published state. enqueue() first installs all
+            // rows synchronously, then hands the individual tasks to iOS.
+            if !Transfers.shared.rows.contains(where:{$0.active && self.ids.contains($0.id)}) {
+                self.ids.removeAll()
+                if self.preparing.isEmpty {self.end(id)}
             }
         }
     }
@@ -179,8 +197,9 @@ import Combine
         guard generation==id,token != .invalid else{return}
         let previous=token
         token = .invalid
-        observer?.cancel()
-        observer=nil
+        firstCheck?.cancel();firstCheck=nil
+        observer?.cancel();observer=nil
+        preparing.removeAll()
         ids.removeAll()
         UIApplication.shared.endBackgroundTask(previous)
     }

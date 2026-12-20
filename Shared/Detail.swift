@@ -12,6 +12,7 @@ struct Detail:View {
     var historyError=""
     var onSubmit:([UUID])->Void
     @Environment(\.dismiss) var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("album",store:Space.defaults) var album=true
     @AppStorage("retries",store:Space.defaults) var retries=2
@@ -149,7 +150,11 @@ struct Detail:View {
                 ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark"){if let close=shareClose {close()} else {dismiss()}}}
             }
         }
-        .onDisappear {preparing?.cancel();preparing=nil;saving=false}
+        .task(id:post.id){await PhotoInspector.prewarm(post.images,site:post.site)}
+        .onDisappear {
+            // Leaving the foreground must not cancel a confirmed download.
+            if scenePhase == .active {preparing?.cancel();preparing=nil;saving=false}
+        }
         .onAppear{
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-GalleryProbe") {viewer=true}

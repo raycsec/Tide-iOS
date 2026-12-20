@@ -5,12 +5,16 @@ import UIKit
 /// post titles are persisted. No timers or polling are used to keep iOS awake.
 struct BackgroundObservation {
     private var baseline=[UUID:Double]()
+    private var initialBytes=[UUID:Int64]()
     private var complete=Set<UUID>()
     private var interrupted=Set<UUID>()
     private var advanced=false
 
     init(rows:[Transfer]){
-        for row in rows where row.active {baseline[row.id]=row.progress}
+        for row in rows where row.active {
+            baseline[row.id]=row.progress
+            initialBytes[row.id]=row.receivedBytes ?? 0
+        }
     }
     mutating func update(_ rows:[Transfer]){
         for row in rows {
@@ -18,7 +22,7 @@ struct BackgroundObservation {
             guard let initial=baseline[row.id] else{continue}
             if row.phase == .finished {complete.insert(row.id)}
             else if row.phase == .failed || row.canResume {interrupted.insert(row.id)}
-            else if row.progress>initial {advanced=true}
+            else if row.progress>initial || (row.receivedBytes ?? 0)>(initialBytes[row.id] ?? 0) {advanced=true}
         }
     }
     var result:BackgroundReport {

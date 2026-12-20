@@ -83,6 +83,24 @@ struct QueueView:View {
         }.tabRoot(current==nil && !selecting)
     }
 
+    private var runningRows:[Transfer] {
+        let rows=center.rows.filter{$0.active && matches($0)}
+        #if DEBUG && targetEnvironment(simulator)
+        let args=ProcessInfo.processInfo.arguments
+        if args.contains("-TideUITest"),args.contains("-QueuePauseProbe"),
+           var start=center.rows.first(where:{$0.phase == .finished}) {
+            start.id=UUID(uuidString:"00000000-0000-4000-8000-000000000003")!
+            start.phase = .running;start.progress=0;start.message=""
+            start.receivedBytes=nil;start.saved=false
+            var small=start
+            small.id=UUID(uuidString:"00000000-0000-4000-8000-000000000004")!
+            small.observe(bytes:524288,expected:1024000000,part:0,partner:false)
+            return [start,small]+rows
+        }
+        #endif
+        return rows
+    }
+
     private var pausedRows:[Transfer] {
         let rows=center.rows.filter{$0.canResume && matches($0)}
         #if DEBUG && targetEnvironment(simulator)
@@ -110,7 +128,7 @@ struct QueueView:View {
             .jumpToTop(selectionDepth,first:items.first?.id,last:items.last?.id,count:items.count)
             .environment(\.editMode,.constant(.active))
         } else {
-            let running=center.rows.filter{$0.active && matches($0)}
+            let running=runningRows
             let paused=pausedRows
             let results=completed.filter(matches)
             List {
@@ -151,7 +169,7 @@ struct QueueView:View {
             }
             .jumpToTop(depth,first:running.first?.id ?? paused.first?.id ?? results.first?.id,
                        last:results.last?.id ?? paused.last?.id ?? running.last?.id,count:running.count+paused.count+results.count)
-            .refreshable{center.reload()}
+            .refreshable{center.reload();center.reconcileStalled()}
             .overlay {
                 if center.rows.isEmpty {
                     ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))
@@ -232,13 +250,7 @@ struct QueueView:View {
             VStack(alignment:.leading,spacing:5){
                 Text(item.title).font(.headline).lineLimit(textSize.isAccessibilitySize ? nil:roomy ? 2:1)
                 Text(item.asset.quality).font(.caption).foregroundStyle(.secondary).lineLimit(textSize.isAccessibilitySize ? nil:2)
-                if item.active || item.canResume {
-                    ProgressView(value:item.progress)
-                    Text("\(Int(item.progress*100))%  "+(item.canResume && item.message.isEmpty ? tr("已暂停"):item.message))
-                        .monospacedDigit().font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text(item.message).font(.caption).foregroundStyle(item.phase == .failed ? Color.orange:Color.secondary)
-                }
+                TransferReadout(item:item)
             }.frame(maxWidth:.infinity,alignment:.leading)
         }.contentShape(.rect)
     }

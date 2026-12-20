@@ -114,6 +114,7 @@ actor ImagePipeline {
                     source=CGImageSourceCreateWithURL(file as CFURL,nil)
                 }
                 guard let source=source else{return nil}
+                if !url.isFileURL {PhotoInspector.remember(source,for:url)}
                 let options:[CFString:Any]=[kCGImageSourceCreateThumbnailFromImageAlways:true,
                     kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceShouldCacheImmediately:true,
                     kCGImageSourceThumbnailMaxPixelSize:pixels]

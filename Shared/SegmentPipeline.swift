@@ -19,6 +19,7 @@ extension Transfers {
             SizeHeader.invalidateRange(url)
         }
         var t=item;t.plan=nil;t.plain=true;t.progress=item.companionProgress
+        if t.diagnostic==nil {t.diagnostic=tr("服务器不支持当前分段")}
         start(t)
     }
     /// Submit all slices while the user is initiating the download. Without
@@ -50,6 +51,7 @@ extension Transfers {
         if initialProbe {
             guard part==0,let range=SizeHeader.partial(response),range.start==0 else{fallback(t);return}
             if range.total==size && range.end==size-1 {
+                t.recordBytes(size,secondary:false)
                 do {
                     try? FileManager.default.removeItem(at:t.primary)
                     try FileManager.default.moveItem(at:path,to:t.primary)
@@ -72,6 +74,7 @@ extension Transfers {
         } catch {fallback(t);return}
         plan.pieces[part].done=true;plan.pieces[part].bytes=size
         t.plan=plan
+        t.observe(bytes:size,expected:size,part:part,partner:false)
         t.message=fmt("并行下载 · %ld 路",plan.lanes)
         put(t)
         if initialProbe {requestRemaining(t)}
@@ -93,6 +96,7 @@ extension Transfers {
             request.setValue(plan.validator,forHTTPHeaderField:condition)
             request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
             let task=session(t.session).downloadTask(with:request)
+            task.priority=URLSessionTask.highPriority
             task.taskDescription=t.generation.uuidString+":\(i)"
             if t.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,t.attempt)))}
             identifiers[i]=task.taskIdentifier
@@ -109,6 +113,7 @@ extension Transfers {
               Int64(length)==plan.total,validMP4(item.primary) else{assemble(item);return}
         var t=item
         clearParts(t);t.plan=nil
+        t.recordBytes(plan.total,secondary:false)
         advance(t)
     }
     func validMP4(_ u:URL)->Bool {

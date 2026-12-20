@@ -1,4 +1,4 @@
-name: iPhone
+name: Tide iOS
 on:
   push:
     branches: [main]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: iphone-${{ github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.ref_name }}
   cancel-in-progress: true
 jobs:
   ios:
@@ -35,9 +35,20 @@ jobs:
           name: Tide-unsigned
           path: out/Tide.ipa
           retention-days: 14
-      - name: Check simulator, Live Photo and URLSession
-        timeout-minutes: 33
-        run: bash Scripts/screens.sh phone
+      - name: Check background transfers and Live Photos
+        timeout-minutes: 18
+        run: bash Scripts/screens.sh transport
+      - uses: actions/upload-artifact@v6
+        if: always() && hashFiles('out/Build.txt') != ''
+        with:
+          name: Tide-background
+          path: |
+            out/Build.txt
+            out/DownloadsPaused.png
+          retention-days: 14
+      - name: Check iPhone and Duo screens
+        timeout-minutes: 28
+        run: bash Scripts/screens.sh views
       - uses: actions/upload-artifact@v6
         if: always() && hashFiles('out/Tide.ipa') != ''
         with:

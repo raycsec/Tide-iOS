@@ -29,7 +29,7 @@ if ! available >/dev/null 2>&1; then
   sed -e 's/iOS: "27.3"/iOS: "27.2"/' -e 's/$(TIDE_TEST_CONDITIONS)/TIDE_OLDER_SIM/' project.yml > UITest.yml
   xcodegen generate --spec UITest.yml
 fi
-echo "UI runtime $runtime (simulator only)" | tee -a out/Build.txt
+if [ "$mode" != "views" ]; then echo "UI runtime $runtime (simulator only)" | tee -a out/Build.txt; fi
 DUO=""
 if [ "$mode" = "pad" ]; then
   deviceID=$(pickPad)
@@ -85,9 +85,10 @@ shot() {
     done
   fi
 }
+if [ "$mode" != "views" ]; then
 # Only this simulator build needs HTTP to the loopback test server. Preserve
 # the generated plist even if xcodebuild fails. The release IPA is untouched.
-if [ "$mode" = "phone" ]; then
+if [ "$mode" != "pad" ]; then
   cp Generated/Info.plist build/BeforeLoopbackProbe.plist
   trap 'cp build/BeforeLoopbackProbe.plist Generated/Info.plist' EXIT
   python3 - <<'PY'
@@ -101,7 +102,7 @@ path.write_bytes(plistlib.dumps(info))
 PY
 fi
 xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$deviceID" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -quiet build
-if [ "$mode" = "phone" ]; then
+if [ "$mode" != "pad" ]; then
   cp build/BeforeLoopbackProbe.plist Generated/Info.plist
   trap - EXIT
 fi
@@ -124,6 +125,15 @@ grep -q 'PASS: QueueBatch export native PHLivePhoto' out/Build.txt
 # Keep collecting the remaining screenshots even if this regression fails.
 background_status=0
 python3 -u Scripts/background_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
+shot "$PHONE" zh-Hans dark -QueuePauseProbe DownloadsPaused
+if [ "$mode" = "transport" ]; then
+  printf '%s' "$background_status" > build/background-status
+  exit 0
+fi
+else
+  data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
+  background_status=$(cat build/background-status)
+fi
 shot "$PHONE" zh-Hans dark -MixedProbe Mixed
 # Inspect the pushed pages and the same stack after popping. No modal test sheets.
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
@@ -152,7 +162,6 @@ sleep 2
 xcrun simctl io "$PHONE" screenshot out/SettingsLight.png
 shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans light -BatchProbe Batch
-shot "$PHONE" zh-Hans dark -QueuePauseProbe DownloadsPaused
 shot "$PHONE" zh-Hans dark -PrefsProbe Preferences
 shot "$PHONE" zh-Hans light -GuideProbe Guide
 shot "$PHONE" zh-Hans dark -GuideProbe GuideNight
@@ -201,4 +210,6 @@ grep -q 'PASS: favorite retention' out/Build.txt
 test "$background_status" -eq 0
 grep -q '^PASS: background transport,' out/Build.txt
 grep -q '^PASS: background Live Photo transport,' out/Build.txt
+grep -q '^PASS: background cold start,' out/Build.txt
 grep -q '^PASS: SF Symbol scroll-to-top button appeared' out/Build.txt
+grep -q '^PASS: first byte, unknown length' out/Build.txt

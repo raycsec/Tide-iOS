@@ -85,6 +85,8 @@ extension IntentResolver {
         if let video=items.first(where:{$0.kind == .video}){
             Task {await ForegroundPlan.prepare(video,site:post.site)}
         }
+        let handoff=DownloadHandoff()
+        defer {handoff.end()}
         let prepared=await PhotoInspector.prepared(items,site:post.site,preference:config.string(forKey:"photoPreference") ?? "AUTO")
         try Task.checkCancellation()
         let toAlbum=config.object(forKey:"album") as? Bool ?? true

@@ -65,9 +65,9 @@ extension Transfers {
         }
     }
 
-    func checkTransfers(in name:String,afterLaunch:Bool=false,verifyDrift:Bool=true) {
+    func checkTransfers(in name:String,afterLaunch:Bool=false,verifyDrift:Bool=true,only:Set<UUID>?=nil) {
         guard let channel=sessions[name] else{return}
-        let snapshot=rows.filter{$0.session==name && ($0.phase == .running || $0.phase == .waiting)}
+        let snapshot=rows.filter{$0.session==name && ($0.phase == .running || $0.phase == .waiting) && only?.contains($0.id) != false}
         guard !snapshot.isEmpty else{return}
         guard recoveryChecks.insert(name).inserted else{
             if !afterLaunch {checkAgain.insert(name)}
@@ -78,7 +78,7 @@ extension Transfers {
             defer {
                 recoveryChecks.remove(name)
                 if checkAgain.remove(name) != nil {checkTransfers(in:name)}
-                else if drift && verifyDrift {checkTransfers(in:name,verifyDrift:false)}
+                else if drift && verifyDrift {checkTransfers(in:name,verifyDrift:false,only:only)}
                 release(name)
             }
             // Let cold-start delegate delivery catch up. Never infer an orphan
@@ -91,7 +91,9 @@ extension Transfers {
             for old in snapshot {
                 guard let item=rows.first(where:{$0.id==old.id && $0.generation==old.generation && $0.session==name}),
                       item.phase == .running || item.phase == .waiting,
+                      item.taskIDs==old.taskIDs,
                       pendingValidation[item.generation]==nil else{continue}
+                if only != nil && item.lastProgressAt != old.lastProgressAt {continue}
                 if let plan=item.plan,plan.remaining.isEmpty {recoverAssembly(item);continue}
                 let missing=TransferRecovery.missing(in:item,held:held)
                 if !missing.isEmpty {repair(item,missing:missing)}
@@ -114,7 +116,7 @@ extension Transfers {
             networkInterruptions.remove(t.generation)
             if network && t.attempt+1<t.retries+t.urls.count {
                 clearParts(t);t.plan=nil
-                error(t,tr("网络连接中断"))
+                error(t,t.diagnostic ?? tr("网络连接中断"))
             } else {
                 park(t,message:"传输中断，点继续重试。")
             }
@@ -125,6 +127,7 @@ extension Transfers {
         else if missing.count==total {restoreParts(t)}
         else {
             for i in missing {t.plan?.pieces[i].bytes=0}
+            if let plan=t.plan {t.recordBytes(plan.pieces.reduce(0){$0+$1.bytes},secondary:false)}
             t.phase = .running
             t.message=tr("恢复分段下载")
             requestRemaining(t,only:Set(missing))
@@ -138,15 +141,19 @@ extension Transfers {
         t.phase = .paused
         t.generation=UUID()
         t.taskIDs=nil
+        if let plan=t.plan {t.recordBytes(plan.savedBytes,secondary:false)}
         t.progress=t.savedProgress
         t.message=tr(message)
         put(t)
     }
 
-    func handleInterruption(_ error:Error,item:Transfer)->Bool {
+    func handleInterruption(_ error:Error,item source:Transfer)->Bool {
         guard let problem=error as? URLError else{return false}
+        var item=source
+        item.diagnostic=TransferIssue.network(error)
         switch problem.code {
         case .backgroundSessionInUseByAnotherProcess:
+            put(item)
             return true
         case .cancelled,.backgroundSessionWasDisconnected:
             // A user's explicit cancel/pause no longer satisfies row(_:in:).
@@ -172,12 +179,15 @@ extension Transfers {
         sessions[name]=nil
         let busy=(error as? URLError)?.code == .backgroundSessionInUseByAnotherProcess
         let affected=rows.filter{$0.session==name && $0.canPause}
+        if let error {
+            for var t in affected {t.diagnostic=TransferIssue.network(error);put(t)}
+        }
         if !busy && error != nil && !affected.isEmpty {
             if sessionResets.insert(name).inserted {
                 _=session(name)
                 checkTransfers(in:name)
             } else {
-                for item in affected {park(item,message:"后台传输已停止，点继续下载。")}
+                for item in rows where item.session==name && item.canPause {park(item,message:"后台传输已停止，点继续下载。")}
             }
         }
         if callbacks[name] != nil {flushed.insert(name);release(name)}

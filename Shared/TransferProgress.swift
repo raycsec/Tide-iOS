@@ -1,0 +1,137 @@
+import Foundation
+
+/// Use an allowlist of error labels. NSError text may include signed URLs,
+/// local paths or account details, so it must not be stored in task history.
+enum TransferIssue {
+    static func network(_ error:Error)->String {
+        let key:String
+        switch (error as? URLError)?.code {
+        case .timedOut:key="连接超时"
+        case .networkConnectionLost:key="网络连接中断"
+        case .notConnectedToInternet:key="网络未连接"
+        case .cannotConnectToHost:key="无法连接服务器"
+        case .cannotFindHost,.dnsLookupFailed:key="域名解析失败"
+        case .dataNotAllowed,.internationalRoamingOff:key="当前网络受限"
+        case .cancelled:key="系统已取消传输"
+        case .backgroundSessionWasDisconnected:key="后台会话已断开"
+        case .backgroundSessionInUseByAnotherProcess:key="后台会话正被使用"
+        case .userAuthenticationRequired:key="需要登录"
+        case .secureConnectionFailed,.serverCertificateUntrusted,.serverCertificateHasBadDate,
+             .serverCertificateHasUnknownRoot,.serverCertificateNotYetValid:key="安全连接失败"
+        case .cannotWriteToFile,.cannotCreateFile,.cannotMoveFile:key="无法写入文件"
+        case .badServerResponse,.cannotParseResponse:key="服务器响应异常"
+        default:key="网络异常"
+        }
+        return tr(key)+" · "+String((error as NSError).code)
+    }
+    static func http(_ status:Int)->String {
+        let key:String
+        switch status {
+        case 401:key="需要登录"
+        case 403:key="服务器拒绝访问"
+        case 404,410:key="资源不存在或已过期"
+        case 408,504:key="连接超时"
+        case 412,416:key="分段信息已失效"
+        case 429:key="请求过于频繁"
+        case 500...599:key="服务器暂时不可用"
+        case 200...299:key="返回内容不是媒体"
+        default:key="服务器响应异常"
+        }
+        return status>0 ? "HTTP \(status) · "+tr(key):tr(key)
+    }
+}
+
+extension Transfer {
+    var lengthUnknown:Bool {primaryUnknown==true || secondaryUnknown==true}
+    var primaryBytes:Int64 {max(0,(receivedBytes ?? 0)-(secondaryBytes ?? 0))}
+
+    /// Counts are absolute per logical track, never the sum of delegate deltas.
+    /// Retrying a track replaces its old partial count but keeps its sibling.
+    mutating func recordBytes(_ bytes:Int64,secondary:Bool,unknown:Bool=false) {
+        let value=max(0,bytes)
+        let other=secondary ? primaryBytes:(secondaryBytes ?? 0)
+        if secondary {
+            secondaryBytes=value>0 ? value:nil
+            secondaryUnknown=unknown && value>0
+        } else {primaryUnknown=unknown && value>0}
+        let amount=other+min(Int64.max-other,value)
+        receivedBytes=amount>0 ? amount:nil
+        if value>0 {lastProgressAt=Date()}
+    }
+
+    mutating func observe(bytes:Int64,expected:Int64,part:Int?,partner:Bool) {
+        guard bytes>0 else{return}
+        if let index=part,var state=plan,state.pieces.indices.contains(index){
+            state.pieces[index].bytes=min(state.pieces[index].count,bytes)
+            plan=state
+            let total=state.pieces.reduce(Int64(0)){$0+$1.bytes}
+            recordBytes(total,secondary:false)
+            progress=Double(total)/Double(state.total)*(dual ? 0.55:0.95)+companionProgress
+            return
+        }
+        recordBytes(bytes,secondary:partner || isSecond,unknown:expected<=0)
+        guard expected>0 else{return}
+        let f=min(1,Double(bytes)/Double(expected))
+        if partner {
+            let primary=max(0,progress-companionProgress)
+            companion?.fraction=f
+            progress=min(0.95,primary+companionProgress)
+        } else if isSecond {progress=0.55+f*0.4}
+        else {progress=f*(dual ? 0.55:0.95)+companionProgress}
+    }
+}
+
+extension Transfers {
+    /// The first valid byte matters even if a server omits Content-Length.
+    /// After that update the UI at most five times per second per transfer.
+    func reportBytes(_ source:Transfer,task:URLSessionDownloadTask,written:Int64,expected:Int64) {
+        guard written>0 else{return}
+        let partner=source.ownsCompanion(task)
+        let index=segment(task)
+        let previous:Int64
+        if let index,let plan=source.plan,plan.pieces.indices.contains(index){
+            previous=plan.pieces[index].bytes
+        } else {previous=partner || source.isSecond ? source.secondaryBytes ?? 0:source.primaryBytes}
+        guard written>previous else{return}
+        if previous>0,let stamp=source.lastProgressAt,Date().timeIntervalSince(stamp)<0.2 {return}
+        var length=expected
+        if let response=task.response as? HTTPURLResponse {
+            let type=response.mimeType?.lowercased() ?? ""
+            guard (200...299).contains(response.statusCode),!type.contains("html"),
+                  !type.contains("json"),!type.contains("mpegurl") else{return}
+            if source.plan==nil || partner {
+                // A probe's Content-Length describes its slice, not the movie.
+                if response.statusCode==206 {length=SizeHeader.partial(response)?.total ?? -1}
+                else if length<=0 {length=SizeHeader.length(response) ?? -1}
+            }
+        }else if index != nil && source.plan==nil {length = -1}
+        var t=source
+        t.observe(bytes:written,expected:length,part:index,partner:partner)
+        put(t,persist:source.receivedBytes==nil)
+    }
+
+    /// A one-shot check for existing system tasks, never a cancellation timer.
+    func reconcileStalled(){
+        let now=Date()
+        let candidates=rows.filter{
+            ($0.phase == .running || $0.phase == .waiting) &&
+            ($0.session==Space.own || callbacks[$0.session] != nil) &&
+            now.timeIntervalSince($0.lastProgressAt ?? $0.created)>=8
+        }
+        for name in Set(candidates.map(\.session)) {
+            guard let channel=sessions[name],!recoveryChecks.contains(name) else{continue}
+            let ids=Set(candidates.filter{$0.session==name}.map(\.id))
+            channel.getAllTasks { [weak self] tasks in
+                Task { @MainActor in
+                    guard let self,self.sessions[name] === channel else{return}
+                    for case let task as URLSessionDownloadTask in tasks where task.state == .running {
+                        guard let item=self.row(task,in:channel),ids.contains(item.id),
+                              task.response is HTTPURLResponse else{continue}
+                        self.reportBytes(item,task:task,written:task.countOfBytesReceived,expected:task.countOfBytesExpectedToReceive)
+                    }
+                }
+            }
+            checkTransfers(in:name,only:ids)
+        }
+    }
+}

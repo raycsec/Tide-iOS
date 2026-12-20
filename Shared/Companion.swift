@@ -40,6 +40,7 @@ extension Transfers {
         var request=Resolver.request(url,site:item.site)
         request.timeoutInterval=TransferRecovery.requestTimeout
         let task=session(item.session).downloadTask(with:request)
+        task.priority=URLSessionTask.highPriority
         let token=UUID()
         task.taskDescription=token.uuidString
         item.companion=CompanionTrack(generation:token,taskID:task.taskIdentifier)
@@ -65,6 +66,7 @@ extension Transfers {
 
     func companionFailed(_ item:Transfer,reason:String,network:URLError?=nil){
         var t=item
+        t.diagnostic=tr(reason)
         t.progress=max(0,t.progress-t.companionProgress)
         t.companion?.fraction=0
         t.companion?.failure=reason
@@ -78,6 +80,13 @@ extension Transfers {
         var t=original
         let current=rows.first{$0.id==t.id && $0.generation==t.generation}
         let partner=current?.companion ?? t.companion
+        // The second track may have advanced while the first was assembling.
+        if let current {
+            if let bytes=current.secondaryBytes {
+                t.recordBytes(bytes,secondary:true,unknown:current.secondaryUnknown==true)
+            }
+            t.diagnostic=current.diagnostic ?? t.diagnostic
+        }
         t.isSecond=true;t.attempt=0;t.progress=0.55;t.companion=nil
         if FileManager.default.fileExists(atPath:t.secondary.path) {
             finish(t)

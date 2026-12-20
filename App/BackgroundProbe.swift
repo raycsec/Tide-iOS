@@ -5,8 +5,8 @@ import CryptoKit
 import Foundation
 import UIKit
 
-/// The runner only sends the rest of each resource once this app has actually
-/// entered the background. The probe holds no extra background assertion.
+/// The runner holds each response (including headers for a cold start) until
+/// the app enters the background. The probe holds no background assertion.
 @MainActor enum BackgroundProbe {
     static func run() async {
         let args = ProcessInfo.processInfo.arguments
@@ -18,7 +18,8 @@ import UIKit
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-            try await check(folder: folder, address: address, live: args.contains("-LiveBackgroundProbe"))
+            try await check(folder: folder, address: address, live: args.contains("-LiveBackgroundProbe"),
+                            cold: args.contains("-ColdBackgroundProbe"))
         } catch {
             let reason = (error as? Problem)?.message ?? "fixture error \((error as NSError).code)"
             try? Data(reason.utf8).write(to: folder.appendingPathComponent("failed"), options: .atomic)
@@ -87,7 +88,7 @@ import UIKit
         SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func check(folder: URL, address: URL, live: Bool) async throws {
+    private static func check(folder: URL, address: URL, live: Bool, cold: Bool) async throws {
         let app = UIApplication.shared
         for _ in 0..<80 {
             if app.applicationState == .active { break }
@@ -137,7 +138,19 @@ import UIKit
                 try? Data().write(to: completed, options: .atomic)
             }
         }
-        defer { observation.cancel() }
+        var zeroCheck: AnyCancellable?
+        if cold {
+            let marker = folder.appendingPathComponent("background-at-zero")
+            // Observe synchronously at the lifecycle transition, without waiting
+            // for a network callback or keeping the app running in the background.
+            zeroCheck = notices.publisher(for: UIApplication.didEnterBackgroundNotification).sink { _ in
+                guard let current = center.rows.first(where: { $0.id == id }),
+                      current.phase == .running, current.progress == 0, current.attempt == 0,
+                      current.generation == initial.generation, current.session == Space.own else { return }
+                try? Data(id.uuidString.utf8).write(to: marker, options: .atomic)
+            }
+        }
+        defer { observation.cancel(); zeroCheck?.cancel() }
         try Data(id.uuidString.utf8).write(to: folder.appendingPathComponent("started"), options: .atomic)
         for _ in 0..<1100 {
             guard let row = center.rows.first(where: { $0.id == id }) else { throw Problem("Row disappeared") }

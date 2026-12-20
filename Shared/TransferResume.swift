@@ -18,6 +18,8 @@ extension Transfers {
             // Invalidating the generation discards late completions from old parts.
             stopTasks(t)
             if t.companion?.pending==true {cancelCompanion(t);t.companion=nil}
+            if t.companion==nil {t.recordBytes(0,secondary:true)}
+            t.recordBytes(t.plan?.savedBytes ?? 0,secondary:false)
             t.generation=UUID()
             t.progress=t.savedProgress
         }
@@ -110,6 +112,7 @@ extension Transfers {
         pending.generation=UUID()
         pending.taskIDs=nil
         pending.phase = .waiting
+        pending.recordBytes(plan.savedBytes,secondary:false)
         let partner=prepareCompanion(&pending)
         pending.progress=pending.savedProgress
         pending.message=tr("校验分段")

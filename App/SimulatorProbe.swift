@@ -82,6 +82,8 @@ import WebKit
         if filtered.isEmpty && IntentResolver.unique(post.images+post.images,post:post,active:[]).count==1 {
             lines.append("PASS: repeated automation cannot enqueue duplicate active downloads")
         }
+        do {lines.append(try firstByteFixture())}
+        catch {lines.append("Initial transfer test failed: "+String(describing:error))}
         do {lines.append(try backgroundHandoffFixture())}
         catch {lines.append("Background handoff test failed: "+String(describing:error))}
         do {lines.append(try pausedFixture())}
@@ -203,6 +205,27 @@ import WebKit
         if let row=queue.rows.first(where:{ids.contains($0.id)}) {lines.append("Background URLSession "+row.phase.rawValue+" "+row.message)}
         try? (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
     }
+    private static func firstByteFixture()throws->String {
+        let url=URL(string:"https://example.org/large.mp4")!
+        var row=Transfer(title:"Video",site:.web,asset:Resource(kind:.video,urls:[url]),album:false,retries:1,source:url)
+        row.phase = .running
+        guard TransferReadout.amount(row)==nil else{throw Problem("Unstarted task displays zero percent")}
+        var log=BackgroundObservation(rows:[row])
+        row.observe(bytes:4096,expected:-1,part:nil,partner:false)
+        log.update([row])
+        guard row.lengthUnknown,row.receivedBytes==4096,TransferReadout.amount(row)?.contains("%")==false,
+              log.result.advanced else{throw Problem("Missing unknown-length progress")}
+        row.observe(bytes:16384,expected:2_000_000_000,part:0,partner:false)
+        guard !row.lengthUnknown,row.progress>0,row.progress<0.01,row.receivedBytes==16384,
+              TransferReadout.amount(row)?.contains("%")==false else{throw Problem("Missing first range progress")}
+        row.observe(bytes:120000000,expected:2000000000,part:0,partner:false)
+        guard TransferReadout.amount(row)?.contains("%")==true else{throw Problem("No determinate progress")}
+        let issue=TransferIssue.network(URLError(.timedOut,userInfo:[NSURLErrorFailingURLErrorKey:url]))
+        guard issue.contains("-1001"),!issue.contains("example.org"),TransferIssue.http(403).contains("403")
+        else{throw Problem("Failure code or privacy check")}
+        return "PASS: first byte, unknown length, sub-percent progress and private error labels"
+    }
+
     private static func backgroundHandoffFixture() throws->String {
         let permitted=["app.test.downloadBatch.*","app.test.finalize"]
         var workload=ProcessingWorkload()

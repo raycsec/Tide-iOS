@@ -1,4 +1,4 @@
-"""Exercise independent still-image and dual-resource Live Photo transfers."""
+"""Exercise warm and cold image transfers plus a dual-resource Live Photo."""
 
 import hashlib
 import http.server
@@ -18,7 +18,7 @@ def simctl(*args):
     return result.stdout.strip()
 
 
-def run(device, bundle, *, live=False):
+def run(device, bundle, *, live=False, cold=False):
     nonce = str(uuid.uuid4()).upper()
     data = Path(simctl("get_app_container", device, bundle, "data"))
     if not data.is_absolute() or not (data / "Documents").is_dir():
@@ -33,6 +33,17 @@ def run(device, bundle, *, live=False):
     counts = dict.fromkeys(routes.values(), 0)
     lock = threading.Lock()
     errors = []
+
+    def in_background():
+        return (folder / "background").exists() and not (folder / "foreground").exists()
+
+    def zero_confirmed():
+        marker = folder / "background-at-zero"
+        started = folder / "started"
+        if not in_background() or not marker.is_file() or not started.is_file():
+            return False
+        transfer = started.read_text()
+        return bool(transfer) and marker.read_text() == transfer
 
     def wait(predicate, seconds, description):
         deadline = time.monotonic() + seconds
@@ -71,24 +82,34 @@ def run(device, bundle, *, live=False):
                 valid = payload[4:8] == b"ftyp" if movie else payload.startswith(b"\xff\xd8")
                 if not valid or len(payload) < (512 if live else 8192):
                     raise ValueError(f"Invalid {name} fixture")
+                if cold:
+                    # Leave even the HTTP headers unsent until the app reports
+                    # that the exact row was at zero when Safari took over.
+                    if not release.wait(timeout=60):
+                        raise TimeoutError()
+                    if not zero_confirmed():
+                        errors.append("Cold response released without a zero-progress background transition")
+                        return
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp4" if movie else "image/jpeg")
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                cut = min(2048, len(payload) // 4)
-                self.wfile.write(payload[:cut])
-                self.wfile.flush()
-                prefix[name].set()
-                if not release.wait(timeout=60):
-                    raise TimeoutError()
+                cut = 0
+                if not cold:
+                    cut = min(2048, len(payload) // 4)
+                    self.wfile.write(payload[:cut])
+                    self.wfile.flush()
+                    prefix[name].set()
+                    if not release.wait(timeout=60):
+                        raise TimeoutError()
                 # Let the still finish first to exercise the transfer's handoff
                 # to a motion task that was already started in the foreground.
                 if movie:
                     if not sent["source.jpg"].wait(timeout=2):
                         raise TimeoutError()
                     time.sleep(0.5)
-                if not (folder / "background").exists() or (folder / "foreground").exists():
+                if not in_background():
                     errors.append("App was not in the background when the response resumed")
                     return
                 self.wfile.write(payload[cut:])
@@ -101,19 +122,29 @@ def run(device, bundle, *, live=False):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            options = ["-LiveBackgroundProbe"] if live else []
+            options = ["-LiveBackgroundProbe"] if live else ["-ColdBackgroundProbe"] if cold else []
             simctl("launch", "--terminate-running-process", device, bundle, "-TideUITest",
                    "-BackgroundProbe", str(server.server_port), nonce, *options)
-            wait(lambda: all(event.is_set() for event in prefix.values()) and (folder / "started").exists(),
-                 30, "foreground requests for " + ", ".join(prefix))
+            if cold:
+                # Switch immediately after enqueue. The request itself may still
+                # be waiting to connect, so never gate this launch on a GET.
+                wait(lambda: (folder / "started").exists(), 30, "enqueue of the cold transfer")
+            else:
+                wait(lambda: all(event.is_set() for event in prefix.values()) and (folder / "started").exists(),
+                     30, "foreground requests for " + ", ".join(prefix))
             if (folder / "background").exists():
                 raise RuntimeError("The app left the foreground before all requests started")
             simctl("launch", device, "com.apple.mobilesafari")
             wait(lambda: (folder / "background").exists(), 16, "UIApplication background notification")
-            print(f"Background probe: Safari active, holding {len(routes)} foreground GET(s) for 5 s", flush=True)
-            time.sleep(5)
+            if cold:
+                wait(zero_confirmed, 2, "zero progress at the background transition")
+                print("Cold start: Safari active, zero progress recorded, releasing headers and full JPEG", flush=True)
+            else:
+                print(f"Background probe: Safari active, holding {len(routes)} foreground GET(s) for 5 s", flush=True)
+                time.sleep(5)
             release.set()
-            wait(lambda: all(event.is_set() for event in sent.values()), 5, "completion of loopback responses")
+            wait(lambda: all(event.is_set() for event in sent.values()), 15 if cold else 5,
+                 "completion of loopback responses")
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline and not (folder / "completed-in-background").exists():
                 if (folder / "failed").exists() or errors:
@@ -131,13 +162,15 @@ def run(device, bundle, *, live=False):
                 raise RuntimeError("Request count or SHA-256 mismatch")
             if live:
                 print("PASS: background Live Photo transport, two foreground GETs, both SHA-256 digests and paired JPEG/MOV verified")
+            elif cold:
+                print(f"PASS: background cold start, one GET, all {len(payloads[0])} bytes released after leaving at 0%, persisted JPEG and SHA-256 verified")
             else:
                 print(f"PASS: background transport, one GET, {len(payloads[0])} bytes, persisted JPEG and SHA-256 verified")
             if finished_in_background:
-                subject = "Live Photo assembly" if live else "transfer"
+                subject = "Live Photo assembly" if live else "cold transfer" if cold else "transfer"
                 print(f"PASS: {subject} reached finished state while the app was in the background")
             else:
-                subject = "Live Photo assembly" if live else "finished state"
+                subject = "Live Photo assembly" if live else "cold transfer" if cold else "finished state"
                 print(f"DEFERRED: {subject} confirmed after foreground activation only")
         finally:
             release.set()
@@ -151,6 +184,7 @@ if __name__ == "__main__":
     try:
         run(*sys.argv[1:])
         run(*sys.argv[1:], live=True)
+        run(*sys.argv[1:], cold=True)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"FAIL: background transport: {exc}")
         sys.exit(1)
