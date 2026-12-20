@@ -1,0 +1,80 @@
+import Combine
+import UIKit
+
+/// A summary of *observed* callbacks. No requests, URLs, task identifiers or
+/// post titles are persisted. No timers or polling are used to keep iOS awake.
+struct BackgroundObservation {
+    private var baseline=[UUID:Double]()
+    private var complete=Set<UUID>()
+    private var interrupted=Set<UUID>()
+    private var advanced=false
+
+    init(rows:[Transfer]){
+        for row in rows where row.active {baseline[row.id]=row.progress}
+    }
+    mutating func update(_ rows:[Transfer]){
+        for row in rows {
+            if row.active && baseline[row.id]==nil {baseline[row.id]=row.progress}
+            guard let initial=baseline[row.id] else{continue}
+            if row.phase == .finished {complete.insert(row.id)}
+            else if row.phase == .failed || row.canResume {interrupted.insert(row.id)}
+            else if row.progress>initial {advanced=true}
+        }
+    }
+    var result:BackgroundReport {
+        BackgroundReport(total:baseline.count,completed:complete.count,interrupted:interrupted.count,advanced:advanced)
+    }
+}
+
+struct BackgroundReport:Codable,Equatable {
+    let total:Int
+    let completed:Int
+    let interrupted:Int
+    let advanced:Bool
+    var label:String {
+        if interrupted>0 {return fmt("完成 %ld 项，中断 %ld 项",completed,interrupted)}
+        if completed>0 {return fmt("已完成 %ld / %ld 项",completed,total)}
+        return advanced ? tr("收到进度更新"):tr("未收到进度更新")
+    }
+}
+
+@MainActor final class BackgroundStatus {
+    static let shared=BackgroundStatus()
+    private static let key="background.lastObservation"
+    private var observation:BackgroundObservation?
+    private var last:BackgroundReport?
+    private var observers=Set<AnyCancellable>()
+    static func latest()->BackgroundReport? {
+        guard let data=UserDefaults.standard.data(forKey:key) else{return nil}
+        return try? JSONDecoder().decode(BackgroundReport.self,from:data)
+    }
+
+    func start(){
+        guard observers.isEmpty else{return}
+        let notifications=NotificationCenter.default
+        notifications.publisher(for:UIApplication.didEnterBackgroundNotification).sink { [weak self] _ in
+            self?.begin()
+        }.store(in:&observers)
+        notifications.publisher(for:UIApplication.willEnterForegroundNotification).sink { [weak self] _ in
+            self?.observation=nil
+        }.store(in:&observers)
+        if UIApplication.shared.applicationState == .background {begin()}
+        Transfers.shared.$rows.sink { [weak self] rows in
+            guard let self,self.observation != nil,
+                  UIApplication.shared.applicationState == .background else{return}
+            self.observation?.update(rows)
+            self.recordIfNeeded()
+        }.store(in:&observers)
+    }
+    private func begin(){
+        observation=BackgroundObservation(rows:Transfers.shared.rows)
+        last=nil
+        recordIfNeeded()
+    }
+    private func recordIfNeeded(){
+        guard let result=observation?.result,result.total>0,result != last,
+              let data=try? JSONEncoder().encode(result) else{return}
+        UserDefaults.standard.set(data,forKey:Self.key)
+        last=result
+    }
+}

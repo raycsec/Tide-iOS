@@ -12,7 +12,12 @@ struct SegmentPlan:Codable {
     var total:Int64
     var validator:String
     var pieces:[Segment]
+    // Legacy plans have an already downloaded 1 MiB probe in part zero.
+    // Foreground plans start all parts together, so zero can finish last.
+    var queuedTogether:Bool?=nil
+    var lanes:Int {pieces.count-(queuedTogether==true ? 0:1)}
     static let first:Int64=1024*1024
+    static func eligible(_ length:Int64)->Bool {length>=8*first && length<128*1024*first}
     // An unsolicited 206 may contain just the file signature and a few bytes.
     // Outside the segment pipeline only a proven full range is a complete file.
     static func isCompleteRange(_ header:String?,length:Int64)->Bool {
@@ -21,7 +26,7 @@ struct SegmentPlan:Codable {
         return parts.count==2 && parts[0].lowercased()=="bytes" && parts[1]=="0-\(length-1)/\(length)"
     }
     static func layout(_ length:Int64,lanes:Int,validator:String)->SegmentPlan? {
-        guard length>=8*first,length<128*1024*first,lanes>=2,lanes<=8,!validator.isEmpty else{return nil}
+        guard eligible(length),(2...8).contains(lanes),!validator.isEmpty else{return nil}
         var parts=[Segment(start:0,end:first-1,bytes:first,done:true)]
         let step=(length-first+Int64(lanes)-1)/Int64(lanes)
         var offset=first
@@ -32,13 +37,24 @@ struct SegmentPlan:Codable {
         }
         return SegmentPlan(total:length,validator:validator,pieces:parts)
     }
+    static func foreground(_ length:Int64,lanes:Int,validator:String)->SegmentPlan? {
+        guard eligible(length),(2...8).contains(lanes),SizeHeader.condition(for:validator) != nil else{return nil}
+        let parts=(0..<lanes).map {index in
+            let start=length*Int64(index)/Int64(lanes)
+            let next=length*Int64(index+1)/Int64(lanes)
+            return Segment(start:start,end:next-1)
+        }
+        return SegmentPlan(total:length,validator:validator,pieces:parts,queuedTogether:true)
+    }
     // Never count partial URLSession writes as durable progress.
     var savedBytes:Int64 {pieces.filter(\.done).reduce(0){$0+$1.count}}
     var remaining:[Int] {pieces.indices.filter{!pieces[$0].done}}
     func validatedForResume(at folder:URL)->Self? {
-        guard (3...9).contains(pieces.count),pieces.first?.done==true,
-              var verified=Self.layout(total,lanes:pieces.count-1,validator:validator),
-              verified.pieces.count==pieces.count else{return nil}
+        guard queuedTogether==true || pieces.first?.done==true else{return nil}
+        let layout=queuedTogether==true
+            ? Self.foreground(total,lanes:lanes,validator:validator)
+            : Self.layout(total,lanes:lanes,validator:validator)
+        guard var verified=layout,verified.pieces.count==pieces.count else{return nil}
         for (i,p) in pieces.enumerated() {
             guard p.start==verified.pieces[i].start,p.end==verified.pieces[i].end else{return nil}
             if !p.done {continue}

@@ -76,6 +76,47 @@ func checkParts() throws {
     print("PASS: segment restart reuses verified parts, rejects missing or truncated parts")
 }
 try checkParts()
+func checkForegroundRanges()throws {
+    let url=URL(string:"https://media.example.org/ranges/v1.mp4")!
+    let length=Int64(8*1024*1024+143)
+    func response(_ code:Int=206,tag:String="\"revision-9\"",length:String="1",encoding:String="identity")->HTTPURLResponse {
+        HTTPURLResponse(url:url,statusCode:code,httpVersion:nil,headerFields:[
+            "Content-Range":"bytes 0-0/8388751","Content-Length":length,"Content-Encoding":encoding,"ETag":tag])!
+    }
+    precondition(!SizeHeader.recordRange(response(200),for:url))
+    precondition(!SizeHeader.recordRange(response(206,tag:"W/\"weak\""),for:url))
+    precondition(!SizeHeader.recordRange(response(206,length:"2"),for:url))
+    precondition(!SizeHeader.recordRange(response(206,encoding:"gzip"),for:url))
+    precondition(SizeHeader.rangeProof(url)==nil)
+    precondition(SizeHeader.recordRange(response(),for:url))
+    guard let proof=SizeHeader.rangeProof(url),proof.length==length,proof.validator=="\"revision-9\"" else{fatalError("No confirmed version")}
+    SizeHeader.invalidateRange(url)
+    precondition(SizeHeader.rangeProof(url)==nil)
+    let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+    defer {try? FileManager.default.removeItem(at:dir)}
+    for n in 2...8 {
+        guard var plan=SegmentPlan.foreground(length,lanes:n,validator:proof.validator) else{fatalError("Missing ranges")}
+        precondition(plan.lanes==n && plan.savedBytes==0 && plan.remaining==Array(0..<n))
+        var payload=Data()
+        for i in plan.pieces.indices.reversed(){
+            let data=Data(repeating:UInt8(i+13),count:Int(plan.pieces[i].count))
+            try data.write(to:dir.appendingPathComponent("part-\(i)"))
+            payload.insert(contentsOf:data,at:0)
+            if i==0 {
+                let restored=try JSONDecoder().decode(SegmentPlan.self,from:JSONEncoder().encode(plan))
+                precondition(restored.validatedForResume(at:dir)?.remaining==[0])
+            }
+            plan.pieces[i].done=true
+        }
+        let out=dir.appendingPathComponent("full.mp4")
+        try plan.concatenate(at:dir,output:out)
+        let result=try Data(contentsOf:out)
+        precondition(payload==result && result.count==Int(length))
+    }
+    print("PASS: preflight validates one-byte responses, preserves out-of-order foreground segments and reassembles 2-8 lanes")
+}
+try checkForegroundRanges()
 print("PASS: single lane, 2 through 8-way segment recombination")
 let yt=URL(string:"https://youtu.be/aaaaaaaaaaa")!
 precondition(YouTubeSource.canonical(yt)?.absoluteString=="https://www.youtube.com/watch?v=aaaaaaaaaaa")

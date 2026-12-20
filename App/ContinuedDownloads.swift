@@ -5,15 +5,21 @@ import Combine
 
 /// A download still belongs to URLSession. This foreground-initiated request
 /// lets iOS also run the local work between transfers and finish a batch.
-@MainActor final class ContinuedDownloads {
+@MainActor final class ContinuedDownloads:ObservableObject {
     static let shared=ContinuedDownloads()
     private var identifier:String?
-    private var job:BGContinuedProcessingTask?
+    @Published private var job:BGContinuedProcessingTask?
     private var ids=Set<UUID>()
     private var observer:AnyCancellable?
     private var previous=Date.distantPast
-    private var submission:UUID?
+    @Published private var submission:UUID?
     var isManaging:Bool {submission != nil || job != nil}
+
+    var mode:String {
+        if job != nil {return tr("持续处理中")}
+        if submission != nil {return tr("正在申请")}
+        return tr("系统后台传输")
+    }
 
     static func permittedID(bundleID:String?,permitted:[String])->String? {
         guard let bundleID,!bundleID.isEmpty else{return nil}
@@ -42,6 +48,7 @@ import Combine
 
     func track(_ items:[Transfer]){
         guard !items.isEmpty else{return}
+        InitialTransferWindow.shared.include(items)
         if isManaging {ids.formUnion(items.map(\.id));return}
         guard let identifier,UIApplication.shared.applicationState == .active,
               Space.defaults.object(forKey:"activity") as? Bool != false,
@@ -133,5 +140,48 @@ import Combine
         let old=token
         token = .invalid
         UIApplication.shared.endBackgroundTask(old)
+    }
+}
+
+/// Keep a short transfer's delegate and file handoff runnable across the
+/// foreground transition. There is one finite assertion for the batch.
+/// No timer renews it, and losing it never cancels a URLSession task.
+@MainActor private final class InitialTransferWindow {
+    static let shared=InitialTransferWindow()
+    private var token:UIBackgroundTaskIdentifier = .invalid
+    private var generation=UUID()
+    private var ids=Set<UUID>()
+    private var observer:AnyCancellable?
+
+    func include(_ items:[Transfer]){
+        guard UIApplication.shared.applicationState == .active else{return}
+        ids.formUnion(items.map(\.id))
+        guard token == .invalid else{return}
+        let id=UUID()
+        generation=id
+        token=UIApplication.shared.beginBackgroundTask(withName:"Tide.TransferHandoff"){[weak self] in
+            self?.end(id)
+        }
+        guard token != .invalid else{ids.removeAll();return}
+        // Subscribe after synchronous enqueue/resume has published the active
+        // rows, so the initial value cannot end the assertion prematurely.
+        Task { @MainActor in
+            guard self.generation==id,self.token != .invalid else{return}
+            self.observer=Transfers.shared.$rows.receive(on:RunLoop.main).sink{[weak self] _ in
+                guard let self,self.generation==id else{return}
+                if !Transfers.shared.rows.contains(where:{$0.active && self.ids.contains($0.id)}) {
+                    self.end(id)
+                }
+            }
+        }
+    }
+    private func end(_ id:UUID){
+        guard generation==id,token != .invalid else{return}
+        let previous=token
+        token = .invalid
+        observer?.cancel()
+        observer=nil
+        ids.removeAll()
+        UIApplication.shared.endBackgroundTask(previous)
     }
 }

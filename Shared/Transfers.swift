@@ -47,6 +47,7 @@ struct Transfer:Identifiable,Codable {
     // Optional to keep previously saved task records readable.
     var handoffs:Int?=nil
     var taskIDs:[Int:Int]?=nil
+    var companion:CompanionTrack?=nil
     var session=Space.own
     var phase:Phase = .waiting
     var message=""
@@ -197,7 +198,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         item.generation=UUID()
         item.phase = .running
         item.message=item.attempt>0 ? (index>0 ? tr("备用地址"):fmt("重试 %ld",item.attempt)) : item.isSecond ? (item.asset.kind == .live ? tr("实况视频"):tr("音轨")) : ""
+        let partner=prepareCompanion(&item)
+        defer {partner?.resume()}
         let probe=item.asset.kind == .video && !item.isSecond && item.plain != true && lanes>1
+        if probe && startKnownSegments(item,url:url) {return}
         if probe {
             req.setValue("bytes=0-\(SegmentPlan.first-1)",forHTTPHeaderField:"Range")
             req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
@@ -209,21 +213,34 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         put(item);task.resume()
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
-        guard var item=row(downloadTask,in:session),totalBytesExpectedToWrite>0 else{return}
+        guard var item=row(downloadTask,in:session) else{return}
+        if item.ownsCompanion(downloadTask){
+            if totalBytesExpectedToWrite>0 {
+                companionProgress(item,fraction:min(1,Double(totalBytesWritten)/Double(totalBytesExpectedToWrite)))
+            }
+            return
+        }
+        if let part=segment(downloadTask),item.plan != nil,
+           let http=downloadTask.response as? HTTPURLResponse,
+           http.statusCode != 206 || totalBytesWritten==bytesWritten,
+           !acceptSegmentHeaders(item,part:part,response:http) {
+            downloadTask.cancel();fallback(item);return
+        }
+        guard totalBytesExpectedToWrite>0 else{return}
         if let index=segment(downloadTask) {
             if var plan=item.plan,plan.pieces.indices.contains(index) {
                 plan.pieces[index].bytes=min(plan.pieces[index].count,totalBytesWritten)
                 item.plan=plan
-                let value=Double(plan.pieces.map(\.bytes).reduce(0,+))/Double(plan.total)*(item.dual ? 0.55:0.95)
+                let value=Double(plan.pieces.map(\.bytes).reduce(0,+))/Double(plan.total)*(item.dual ? 0.55:0.95)+item.companionProgress
                 if value-item.progress>=0.005 {item.progress=value;put(item,persist:false)}
             } else if (downloadTask.response as? HTTPURLResponse)?.statusCode==200 {
-                let value=Double(totalBytesWritten)/Double(totalBytesExpectedToWrite)*(item.dual ? 0.55:0.95)
+                let value=Double(totalBytesWritten)/Double(totalBytesExpectedToWrite)*(item.dual ? 0.55:0.95)+item.companionProgress
                 if value-item.progress>=0.005 {item.progress=value;put(item,persist:false)}
             }
             return
         }
         let f=min(1,Double(totalBytesWritten)/Double(totalBytesExpectedToWrite))
-        let percent=item.dual ? (item.isSecond ? 0.55+f*0.4:f*0.55):f*0.95
+        let percent=item.dual ? (item.isSecond ? 0.55+f*0.4:f*0.55+item.companionProgress):f*0.95
         if percent-item.progress>=0.01 {item.progress=percent;put(item,persist:false)}
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL) {
@@ -232,7 +249,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let http=downloadTask.response as? HTTPURLResponse
         let code=http?.statusCode ?? 0
         let mime=http?.mimeType ?? ""
-        if let idx=segment(downloadTask),!(idx==0 && code==200) {
+        let partner=item.ownsCompanion(downloadTask)
+        func invalid(_ reason:String){
+            if partner {companionFailed(item,reason:reason)}
+            else {error(item,reason)}
+        }
+        if let idx=segment(downloadTask),!(idx==0 && code==200 && item.plan==nil) {
             if code==206,let http=http {
                 receive(item,part:idx,response:http,path:location)
             } else {fallback(item)}
@@ -241,12 +263,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         if code==206 {
             let value=http?.value(forHTTPHeaderField:"Content-Range")
             let length=(try? location.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0
-            guard SegmentPlan.isCompleteRange(value,length:Int64(length)) else{error(item,"文件返回不完整。");return}
+            guard SegmentPlan.isCompleteRange(value,length:Int64(length)) else{invalid("文件返回不完整。");return}
         }
         guard (200...299).contains(code),!mime.contains("html"),!mime.contains("json"),!mime.contains("mpegurl") else {
-            error(item,fmt("HTTP %ld，链接失效或没有访问权限。",code));return
+            invalid(fmt("HTTP %ld，链接失效或没有访问权限。",code));return
         }
-        if !item.isSecond && item.asset.kind != .video {
+        if !partner && !item.isSecond && item.asset.kind != .video {
             guard let img=CGImageSourceCreateWithURL(location as CFURL,nil),CGImageSourceGetCount(img)>0,
                   let type=CGImageSourceGetType(img) as String? else {error(item,"图片解码失败。");return}
             let ext=UTType(type)?.preferredFilenameExtension ?? ""
@@ -257,29 +279,37 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 item.asset.h=info[kCGImagePropertyPixelHeight] as? Int ?? item.asset.h
             }
         } else {
-            guard let h=try? FileHandle(forReadingFrom:location) else{error(item,"视频无法读取。");return}
+            guard let h=try? FileHandle(forReadingFrom:location) else{invalid("视频无法读取。");return}
             let data=(try? h.read(upToCount:128)) ?? Data()
             try? h.close()
             guard data.count>=12 && (["ftyp","moof","styp","moov","mdat"].contains(String(decoding:data[4..<8],as:UTF8.self)) || data.starts(with:Data("fLaC".utf8))) else {
-                error(item,"平台未返回可保存的媒体文件。");return
+                invalid("平台未返回可保存的媒体文件。");return
             }
         }
-        let dest=item.isSecond ? item.secondary:item.primary
+        let dest=(partner || item.isSecond) ? item.secondary:item.primary
         do {
             try? FileManager.default.removeItem(at:dest)
             try FileManager.default.moveItem(at:location,to:dest)
-        } catch {fail(item,"写入失败，请检查剩余空间。");return}
+        } catch {
+            if partner {invalid("写入失败，请检查剩余空间。")}
+            else {fail(item,"写入失败，请检查剩余空间。")}
+            return
+        }
+        if partner {companionProgress(item,fraction:1,saved:true);return}
         advance(item)
     }
     func advance(_ original:Transfer) {
         var item=original
         item.handoffs=nil;item.taskIDs=nil
-        if item.dual && !item.isSecond {
-            item.isSecond=true;item.attempt=0;item.progress=0.55;start(item)
-        } else {finish(item)}
+        if item.dual && !item.isSecond {takeCompanion(item)}
+        else {finish(item)}
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
         guard let item=row(task,in:session) else{return}
+        if item.ownsCompanion(task) {
+            if let e {companionFailed(item,reason:"网络连接中断",network:e as? URLError)}
+            return
+        }
         guard let e else{
             if networkInterruptions.contains(item.generation) || (item.handoffs ?? 0)>=TransferRecovery.maxHandoffs {
                 checkTransfers(in:item.session)
@@ -298,12 +328,13 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         var t=item
         t.attempt+=1
         if t.attempt<t.urls.count+t.retries {
-            t.progress=t.isSecond ? 0.55:0
+            t.progress=t.isSecond ? 0.55:t.companionProgress
             start(t)
         } else {fail(t,reason)}
     }
     func fail(_ item:Transfer,_ reason:String){
-        var t=item;t.phase = .failed;t.message=tr(reason);put(t)
+        cancelCompanion(item)
+        var t=item;t.companion=nil;t.phase = .failed;t.message=tr(reason);put(t)
     }
     func finish(_ input:Transfer) {
         guard processing.insert(input.id).inserted else{return}
@@ -381,6 +412,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         t.session=Space.own
         t.handoffs=nil
         batch.insert(t.id)
+        #if MAIN_APP
+        ContinuedDownloads.shared.track([t])
+        #endif
         beginActivity(t.title)
         if t.plan != nil && t.phase == .failed {
             if t.attempt<=t.retries {t.attempt=0}
@@ -399,14 +433,15 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
               t.canPause || t.canResume || t.phase == .waiting else{return}
         stopTasks(t)
+        cancelCompanion(t)
         clearParts(t)
-        t.plan=nil;t.phase = .cancelled;t.message=tr("已停止");put(t)
+        t.plan=nil;t.companion=nil;t.phase = .cancelled;t.message=tr("已停止");put(t)
     }
     func remove(_ item:Transfer){
         guard !processing.contains(item.id),rows.contains(where:{
             $0.id==item.id && $0.generation==item.generation && !$0.active
         }) else{return}
-        if item.canResume {stopTasks(item)}
+        if item.canResume {stopTasks(item);cancelCompanion(item)}
         PhotoIndex.preserveBeforeRemoval(item)
         try? FileManager.default.removeItem(at:item.folder)
         rows.removeAll{$0.id==item.id}

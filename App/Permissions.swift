@@ -34,6 +34,9 @@ struct PermissionsView:View {
     @State private var add=PHPhotoLibrary.authorizationStatus(for:.addOnly)
     @State private var allowed=ActivityAuthorizationInfo().areActivitiesEnabled
     @State private var refresh=UIApplication.shared.backgroundRefreshStatus
+    @State private var report=BackgroundStatus.latest()
+    @State private var lowPower=ProcessInfo.processInfo.isLowPowerModeEnabled
+    @ObservedObject private var continued=ContinuedDownloads.shared
 
     private func label(_ status:PHAuthorizationStatus)->String {
         switch status {
@@ -50,6 +53,8 @@ struct PermissionsView:View {
         add=PHPhotoLibrary.authorizationStatus(for:.addOnly)
         allowed=ActivityAuthorizationInfo().areActivitiesEnabled
         refresh=UIApplication.shared.backgroundRefreshStatus
+        report=BackgroundStatus.latest()
+        lowPower=ProcessInfo.processInfo.isLowPowerModeEnabled
     }
     var body:some View {
         Form {
@@ -65,9 +70,18 @@ struct PermissionsView:View {
             Section {
                 LabeledContent("剪贴板识别",value:clipboard ? tr("由系统确认"):tr("已关闭"))
                 LabeledContent("实时活动",value:!activity ? tr("已关闭"):allowed ? tr("可用"):tr("未允许"))
-                LabeledContent("后台刷新",value:refresh == .available ? tr("可用"):refresh == .restricted ? tr("受限制"):tr("已关闭"))
             } footer:{
                 Text("粘贴提示由系统在读取时显示。")
+            }
+            Section {
+                LabeledContent("传输方式",value:continued.mode)
+                LabeledContent("后台刷新",value:refresh == .available ? tr("可用"):refresh == .restricted ? tr("受限制"):tr("已关闭"))
+                LabeledContent("低电量模式",value:lowPower ? tr("已开启"):tr("已关闭"))
+                if let report {LabeledContent("上次后台下载",value:report.label)}
+            } header:{
+                Text("后台下载")
+            } footer:{
+                Text("进度可能延后更新。请勿从多任务界面划掉拾流。")
             }
             Section {
                 Button {

@@ -60,6 +60,16 @@ shot() {
   elif [ "$flag" = "-LongHistoryProbe" ] || [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ] || [ "$flag" = "-LicenseProbe" ]; then
     sleep 3
   fi
+  if [ "$flag" = "-LongHistoryProbe" ]; then
+    for t in $(seq 1 20); do
+      if [ -f "$data/Documents/arrowReady" ]; then break; fi
+      sleep 1
+    done
+    if [ -f "$data/Documents/arrowReady" ]; then
+      echo 'PASS: SF Symbol scroll-to-top button appeared beyond row 60' | tee -a out/Build.txt
+    fi
+    sleep 1
+  fi
   if [ "$device" = "$DUO" ]; then
     xcrun simctl io "$device" screenshot --display=3 "out/$name-inner.png" || xcrun simctl io "$device" screenshot --display=primary-1 "out/$name-inner.png"
     xcrun simctl io "$device" screenshot --display=1 "out/$name-outer.png"
@@ -190,3 +200,5 @@ grep -q 'PASS: history filters' out/Build.txt
 grep -q 'PASS: favorite retention' out/Build.txt
 test "$background_status" -eq 0
 grep -q '^PASS: background transport,' out/Build.txt
+grep -q '^PASS: background Live Photo transport,' out/Build.txt
+grep -q '^PASS: SF Symbol scroll-to-top button appeared' out/Build.txt

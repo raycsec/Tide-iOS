@@ -82,6 +82,9 @@ extension IntentResolver {
         let config=Space.defaults
         let items=ShortcutMedia.select(post,kind:selection.rawValue,videoLimit:config.integer(forKey:"video"))
         guard !items.isEmpty else {throw Problem("作品中没有所选类型的媒体。")}
+        if let video=items.first(where:{$0.kind == .video}){
+            Task {await ForegroundPlan.prepare(video,site:post.site)}
+        }
         let prepared=await PhotoInspector.prepared(items,site:post.site,preference:config.string(forKey:"photoPreference") ?? "AUTO")
         try Task.checkCancellation()
         let toAlbum=config.object(forKey:"album") as? Bool ?? true

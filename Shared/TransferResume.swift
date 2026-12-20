@@ -4,8 +4,8 @@ extension Transfer {
     var canPause:Bool {phase == .running}
     var canResume:Bool {phase == .paused}
     var savedProgress:Double {
-        guard let plan,plan.total>0 else{return isSecond ? 0.55:0}
-        return Double(plan.savedBytes)/Double(plan.total)*(dual ? 0.55:0.95)
+        guard let plan,plan.total>0 else{return isSecond ? 0.55:companionProgress}
+        return Double(plan.savedBytes)/Double(plan.total)*(dual ? 0.55:0.95)+companionProgress
     }
 }
 
@@ -17,6 +17,7 @@ extension Transfers {
         if t.plan != nil {
             // Invalidating the generation discards late completions from old parts.
             stopTasks(t)
+            if t.companion?.pending==true {cancelCompanion(t);t.companion=nil}
             t.generation=UUID()
             t.progress=t.savedProgress
         }
@@ -30,9 +31,10 @@ extension Transfers {
         session(name).getAllTasks { [weak self] tasks in
             Task { @MainActor in
                 guard let self else{return}
-                let ids=Set(self.rows.filter{$0.session==name && $0.canResume && $0.plan==nil}.map{$0.generation.uuidString})
+                let paused=self.rows.filter{$0.session==name && $0.canResume && $0.plan==nil}
+                let ids=Set(paused.map{$0.generation.uuidString}+paused.compactMap{$0.companion?.generation.uuidString})
                 for task in tasks where task.state == .running {
-                    if let tag=task.taskDescription,ids.contains(String(tag.prefix(36))) {task.suspend()}
+                    if let tag=TransferRecovery.tag(for:task,among:paused),ids.contains(String(tag.prefix(36))) {task.suspend()}
                 }
             }
         }
@@ -42,6 +44,9 @@ extension Transfers {
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation && $0.canResume}) else{return}
         t.handoffs=nil
         batch.insert(t.id)
+        #if MAIN_APP
+        ContinuedDownloads.shared.track([t])
+        #endif
         beginActivity(t.title)
         if t.plan != nil {
             t.session=Space.own
@@ -55,13 +60,23 @@ extension Transfers {
         session(t.session).getAllTasks { [weak self] tasks in
             Task { @MainActor in
                 guard let self,var latest=self.rows.first(where:{$0.id==id && $0.generation==generation && $0.phase == .waiting}) else{return}
-                if let task=tasks.first(where:{$0.taskDescription?.hasPrefix(generation.uuidString)==true && ($0.state == .suspended || $0.state == .running)}) {
+                let live=tasks.filter{$0.state == .suspended || $0.state == .running}
+                let sibling=live.first(where:{latest.ownsCompanion($0)})
+                if latest.companion?.pending==true && sibling==nil {latest.companion=nil}
+                if let task=live.first(where:{TransferRecovery.tag(for:$0,among:[latest])?.hasPrefix(generation.uuidString)==true}) {
                     latest.phase = .running
+                    let replacement=self.prepareCompanion(&latest)
                     self.put(latest)
                     if task.state == .suspended {task.resume()}
+                    if sibling?.state == .suspended {sibling?.resume()}
+                    replacement?.resume()
                 } else {
                     // iOS may discard an old task. Only restart its current track.
                     self.stopTasks(latest)
+                    if latest.session != Space.own,sibling != nil {
+                        sibling?.cancel()
+                        latest.companion=nil
+                    }else if sibling?.state == .suspended {sibling?.resume()}
                     latest.session=Space.own
                     self.restartTrack(latest)
                 }
@@ -73,15 +88,18 @@ extension Transfers {
         var t=item
         let local=FileManager.default.fileExists(atPath:t.primary.path)
         if local && (!t.dual || FileManager.default.fileExists(atPath:t.secondary.path)){
+            cancelCompanion(t)
+            t.companion=nil
             finish(t)
             return
         }
+        if local && t.dual && !t.isSecond {advance(t);return}
         if t.dual {
             let second=local
             if second != t.isSecond {t.attempt=0}
             t.isSecond=second
         }
-        t.progress=t.isSecond ? 0.55:0
+        t.progress=t.isSecond ? 0.55:t.companionProgress
         start(t)
     }
 
@@ -92,9 +110,11 @@ extension Transfers {
         pending.generation=UUID()
         pending.taskIDs=nil
         pending.phase = .waiting
+        let partner=prepareCompanion(&pending)
         pending.progress=pending.savedProgress
         pending.message=tr("校验分段")
         put(pending)
+        partner?.resume()
         let folder=pending.folder,id=pending.id,token=pending.generation,name=pending.session
         // A failed segment may be the final background delegate event. Keep
         // the event completion until the replacement requests are scheduled.
@@ -106,7 +126,7 @@ extension Transfers {
             guard let checked else{fallback(t);return}
             t.plan=checked
             t.phase = .running
-            t.message=fmt("并行下载 · %ld 路",checked.pieces.count-1)
+            t.message=fmt("并行下载 · %ld 路",checked.lanes)
             put(t)
             requestRemaining(t)
         }

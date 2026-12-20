@@ -48,6 +48,12 @@ private struct ListJump<ID:Hashable>:ViewModifier {
                         .controlSize(.large)
                         .padding(.trailing,20).padding(.bottom,16)
                         .transition(.opacity)
+                        #if DEBUG && targetEnvironment(simulator)
+                        .onAppear{
+                            guard ProcessInfo.processInfo.arguments.contains("-LongHistoryProbe") else{return}
+                            try? Data().write(to:URL.documentsDirectory.appendingPathComponent("arrowReady"))
+                        }
+                        #endif
                     }
                 }
                 .animation(reduceMotion ? nil:.easeOut(duration:0.16),value:depth.show)
@@ -56,9 +62,12 @@ private struct ListJump<ID:Hashable>:ViewModifier {
                     let args=ProcessInfo.processInfo.arguments
                     guard args.contains("-TideUITest"),args.contains("-LongHistoryProbe"),
                           let last,count>ListDepth.threshold else{return}
-                    try? await Task.sleep(for:.milliseconds(900))
-                    guard !Task.isCancelled else{return}
-                    proxy.scrollTo(last,anchor:.bottom)
+                    for _ in 0..<6 {
+                        try? await Task.sleep(for:.milliseconds(850))
+                        guard !Task.isCancelled else{return}
+                        if depth.show {break}
+                        proxy.scrollTo(last,anchor:.bottom)
+                    }
                     if await SimulatorProbe.awaitSignal("jumpHistory"){jump(proxy)}
                 }
                 #endif

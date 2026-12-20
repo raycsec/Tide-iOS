@@ -1,4 +1,4 @@
-"""Verify one real background URLSession transfer on a booted iOS simulator."""
+"""Exercise independent still-image and dual-resource Live Photo transfers."""
 
 import hashlib
 import http.server
@@ -12,22 +12,26 @@ from pathlib import Path
 
 
 def simctl(*args):
-    result = subprocess.run(["xcrun", "simctl", *args], text=True, capture_output=True, timeout=12)
+    result = subprocess.run(["xcrun", "simctl", *args], text=True, capture_output=True, timeout=30)
     if result.returncode:
         raise RuntimeError(f"simctl {args[0]} failed ({result.returncode})")
     return result.stdout.strip()
 
 
-def run(device, bundle):
+def run(device, bundle, *, live=False):
     nonce = str(uuid.uuid4()).upper()
     data = Path(simctl("get_app_container", device, bundle, "data"))
     if not data.is_absolute() or not (data / "Documents").is_dir():
         raise RuntimeError("Simulator data container unavailable")
     folder = data / "Documents" / ("Background-" + nonce)
-    prefix = threading.Event()
+    routes = {f"/{nonce}.jpg": "source.jpg"}
+    if live:
+        routes[f"/{nonce}.mp4"] = "motion.mp4"
+    prefix = {name: threading.Event() for name in routes.values()}
     release = threading.Event()
-    sent = threading.Event()
-    counts = []
+    sent = {name: threading.Event() for name in routes.values()}
+    counts = dict.fromkeys(routes.values(), 0)
+    lock = threading.Lock()
     errors = []
 
     def wait(predicate, seconds, description):
@@ -49,51 +53,67 @@ def run(device, bundle):
             pass
 
         def do_GET(self):
-            if self.path != f"/{nonce}.jpg":
+            name = routes.get(self.path)
+            if name is None:
                 self.send_error(404)
                 return
-            counts.append(1)
-            if len(counts) != 1:
-                errors.append("A second GET attempted to restart the transfer")
+            with lock:
+                counts[name] += 1
+                duplicate = counts[name] != 1
+            if duplicate:
+                errors.append(f"Unexpected repeat GET for {name}")
                 self.send_error(410)
                 return
             try:
                 self.connection.settimeout(8)
-                payload = (folder / "source.jpg").read_bytes()
-                if not payload.startswith(b"\xff\xd8") or len(payload) < 8192:
-                    raise ValueError("Invalid fixture")
+                payload = (folder / name).read_bytes()
+                movie = name == "motion.mp4"
+                valid = payload[4:8] == b"ftyp" if movie else payload.startswith(b"\xff\xd8")
+                if not valid or len(payload) < (512 if live else 8192):
+                    raise ValueError(f"Invalid {name} fixture")
                 self.send_response(200)
-                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Type", "video/mp4" if movie else "image/jpeg")
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(payload[:2048])
+                cut = min(2048, len(payload) // 4)
+                self.wfile.write(payload[:cut])
                 self.wfile.flush()
-                prefix.set()
-                if not release.wait(timeout=30):
+                prefix[name].set()
+                if not release.wait(timeout=60):
                     raise TimeoutError()
+                # Let the still finish first to exercise the transfer's handoff
+                # to a motion task that was already started in the foreground.
+                if movie:
+                    if not sent["source.jpg"].wait(timeout=2):
+                        raise TimeoutError()
+                    time.sleep(0.5)
                 if not (folder / "background").exists() or (folder / "foreground").exists():
                     errors.append("App was not in the background when the response resumed")
                     return
-                self.wfile.write(payload[2048:])
+                self.wfile.write(payload[cut:])
                 self.wfile.flush()
-                sent.set()
+                sent[name].set()
             except (OSError, ValueError) as exc:
-                errors.append("Loopback server failed: " + type(exc).__name__)
+                errors.append(f"Loopback {name} failed: {type(exc).__name__}")
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Response) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            options = ["-LiveBackgroundProbe"] if live else []
             simctl("launch", "--terminate-running-process", device, bundle, "-TideUITest",
-                   "-BackgroundProbe", str(server.server_port), nonce)
-            wait(lambda: prefix.is_set() and (folder / "started").exists(), 15, "the first 2 KiB")
+                   "-BackgroundProbe", str(server.server_port), nonce, *options)
+            wait(lambda: all(event.is_set() for event in prefix.values()) and (folder / "started").exists(),
+                 30, "foreground requests for " + ", ".join(prefix))
+            if (folder / "background").exists():
+                raise RuntimeError("The app left the foreground before all requests started")
             simctl("launch", device, "com.apple.mobilesafari")
-            wait(lambda: (folder / "background").exists(), 8, "UIApplication background notification")
-            print("Background probe: Safari active, 2 KiB sent, holding the remaining JPEG for 5 s", flush=True)
+            wait(lambda: (folder / "background").exists(), 16, "UIApplication background notification")
+            print(f"Background probe: Safari active, holding {len(routes)} foreground GET(s) for 5 s", flush=True)
             time.sleep(5)
             release.set()
-            wait(sent.is_set, 5, "completion of the loopback response")
+            wait(lambda: all(event.is_set() for event in sent.values()), 5, "completion of loopback responses")
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline and not (folder / "completed-in-background").exists():
                 if (folder / "failed").exists() or errors:
@@ -104,15 +124,21 @@ def run(device, bundle):
             finished_in_background = (folder / "completed-in-background").exists()
             simctl("launch", device, bundle)
             wait(lambda: (folder / "foreground").exists() and (folder / "verified").exists(),
-                 12, "foreground verification of the persisted row")
-            payload = (folder / "source.jpg").read_bytes()
-            if len(counts) != 1 or (folder / "verified").read_text() != hashlib.sha256(payload).hexdigest():
+                 18, "foreground verification of the persisted row")
+            payloads = [(folder / name).read_bytes() for name in routes.values()]
+            hashes = [hashlib.sha256(payload).hexdigest() for payload in payloads]
+            if any(n != 1 for n in counts.values()) or (folder / "verified").read_text().splitlines() != hashes:
                 raise RuntimeError("Request count or SHA-256 mismatch")
-            print(f"PASS: background transport, one GET, {len(payload)} bytes, persisted JPEG and SHA-256 verified")
-            if finished_in_background:
-                print("PASS: transfer reached finished state while the app was in the background")
+            if live:
+                print("PASS: background Live Photo transport, two foreground GETs, both SHA-256 digests and paired JPEG/MOV verified")
             else:
-                print("DEFERRED: finished state confirmed after foreground activation only")
+                print(f"PASS: background transport, one GET, {len(payloads[0])} bytes, persisted JPEG and SHA-256 verified")
+            if finished_in_background:
+                subject = "Live Photo assembly" if live else "transfer"
+                print(f"PASS: {subject} reached finished state while the app was in the background")
+            else:
+                subject = "Live Photo assembly" if live else "finished state"
+                print(f"DEFERRED: {subject} confirmed after foreground activation only")
         finally:
             release.set()
             server.shutdown()
@@ -124,6 +150,7 @@ def run(device, bundle):
 if __name__ == "__main__":
     try:
         run(*sys.argv[1:])
+        run(*sys.argv[1:], live=True)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"FAIL: background transport: {exc}")
         sys.exit(1)

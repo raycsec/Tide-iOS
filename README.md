@@ -2,6 +2,15 @@
 
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
+## 1.6.2
+
+- 前台发起下载后，短任务可在系统允许的有限时间内继续接收回调和写入本机文件。后台执行时间到期后，传输仍由系统下载会话管理。
+
+- 前台安排实况图片和视频、分轨视频和音轨的两个请求。先完成的素材会保留，另一份沿用已提交的任务。
+- 预览视频时检查当前规格是否支持分段。可确认长度和版本时，一次提交多路分块，避免等第一块完成后再安排其余请求。探测结果无法确认时保留原有下载流程。
+- 在「设置 → 权限管理」查看后台传输方式、低电量模式和最近收到的后台下载回调。即使界面未显示新进度，系统仍有可能在传输。
+- iOS 可在应用挂起后接管传输，后台新增的请求可能延迟。平台限制请参阅 [Apple 后台下载](https://developer.apple.com/documentation/foundation/downloading-files-in-the-background)、[任务调度](https://developer.apple.com/documentation/foundation/urlsessionconfiguration/isdiscretionary) 和 [持续后台处理](https://developer.apple.com/documentation/backgroundtasks/performing-long-running-tasks-on-ios-and-ipados)。
+
 ## 1.6.1
 
 - 修复后台任务交接时的回调顺序问题。二次核对系统任务，只补缺失的分段。网络中断后保留已完成分块，暂停或取消的任务不会自动重启。

@@ -1,10 +1,11 @@
 #if DEBUG && targetEnvironment(simulator)
+import AVFoundation
 import Combine
 import CryptoKit
 import Foundation
 import UIKit
 
-/// The runner only sends the rest of the JPEG once this app has actually
+/// The runner only sends the rest of each resource once this app has actually
 /// entered the background. The probe holds no extra background assertion.
 @MainActor enum BackgroundProbe {
     static func run() async {
@@ -17,26 +18,88 @@ import UIKit
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-            try await check(folder: folder, address: address)
+            try await check(folder: folder, address: address, live: args.contains("-LiveBackgroundProbe"))
         } catch {
             let reason = (error as? Problem)?.message ?? "fixture error \((error as NSError).code)"
             try? Data(reason.utf8).write(to: folder.appendingPathComponent("failed"), options: .atomic)
         }
     }
 
-    private static func check(folder: URL, address: URL) async throws {
+    private static func fixture(in center: Transfers, live: Bool) throws -> (Data, Data?) {
+        if live {
+            // Reuse the two synthetic inputs from -URLProbe. The corresponding
+            // pair was already saved and verified, so no new Photos write is needed.
+            guard let seed = center.rows.first(where: {
+                $0.phase == .finished && $0.asset.kind == .live && $0.saved &&
+                $0.title == "Sunset · 01" && $0.source?.absoluteString == "https://example.org/photo" &&
+                $0.asset.w == 640 && $0.asset.h == 480 && HistoryListing.readable($0)
+            }) else { throw Problem("Missing the local Live Photo fixture from URLProbe") }
+            return (try Data(contentsOf: seed.primary), try Data(contentsOf: seed.secondary))
+        }
+        guard let source = SimulatorProbe.example().images.first?.urls.first, source.isFileURL
+        else { throw Problem("Missing local JPEG") }
+        return (try Data(contentsOf: source), nil)
+    }
+
+    private static func scheduled(_ row: Transfer, in session: URLSession) async throws -> Set<UUID> {
+        guard let still = row.asset.urls.first, let motion = row.asset.motion.first,
+              let taskID = row.taskIDs?[-1], let companion = row.companion,
+              companion.pending, taskID != companion.taskID else { throw Problem("No prefetched motion task") }
+        let requests = [still: taskID, motion: companion.taskID]
+        let generations = Set([row.generation, companion.generation])
+        // Verify both task IDs in this exact session. The handoff may promote
+        // the motion component's tag to be the transfer's current generation.
+        for _ in 0..<30 {
+            let tags: [URL: UUID] = await withCheckedContinuation { continuation in
+                session.getAllTasks { tasks in
+                    var result = [URL: UUID]()
+                    for task in tasks where task.state == .running {
+                        guard let url = task.originalRequest?.url, requests[url] == task.taskIdentifier,
+                              let tag = TransferRecovery.tag(for: task, among: [row]),
+                              let id = UUID(uuidString: String(tag.prefix(36))) else { continue }
+                        result[url] = id
+                    }
+                    continuation.resume(returning: result)
+                }
+            }
+            if tags[still] == row.generation, tags[motion] == companion.generation { return generations }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw Problem("Both Live Photo tracks must be scheduled in the foreground")
+    }
+
+    private static func verifyPair(_ transfer: Transfer, jpeg: Data) async throws {
+        let still = try Data(contentsOf: transfer.resultURL)
+        let asset = AVURLAsset(url: transfer.file("paired.mov"))
+        let metadata = try await asset.loadMetadata(for: .quickTimeMetadata)
+        let tracks = try await asset.load(.tracks)
+        let marker = Data([0xff, 0xda])
+        guard let id = LiveJPEG.identifier(still), !id.isEmpty,
+              let contentID = metadata.first(where: { $0.identifier == .quickTimeMetadataContentIdentifier }),
+              try await contentID.load(.stringValue) == id,
+              tracks.contains(where: { $0.mediaType == .video }), tracks.contains(where: { $0.mediaType == .metadata }),
+              let originalScan = jpeg.range(of: marker), let scan = still.range(of: marker),
+              jpeg[originalScan.lowerBound...].elementsEqual(still[scan.lowerBound...])
+        else { throw Problem("Pair metadata, video track or JPEG scan mismatch") }
+    }
+
+    private static func digest(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func check(folder: URL, address: URL, live: Bool) async throws {
         let app = UIApplication.shared
         for _ in 0..<80 {
             if app.applicationState == .active { break }
             try await Task.sleep(for: .milliseconds(100))
         }
         let center = Transfers.shared
-        guard app.applicationState == .active,
-              center.session(Space.own).configuration.identifier == Space.own,
-              let source = SimulatorProbe.example().images.first?.urls.first, source.isFileURL
-        else { throw Problem("No active app, background session or local JPEG") }
-        let jpeg = try Data(contentsOf: source)
+        let session = center.session(Space.own)
+        guard app.applicationState == .active, session.configuration.identifier == Space.own
+        else { throw Problem("No active app or background session") }
+        let (jpeg, motion) = try fixture(in: center, live: live)
         try jpeg.write(to: folder.appendingPathComponent("source.jpg"), options: .atomic)
+        try motion?.write(to: folder.appendingPathComponent("motion.mp4"), options: .atomic)
         let entered = folder.appendingPathComponent("background")
         let returned = folder.appendingPathComponent("foreground")
         let completed = folder.appendingPathComponent("completed-in-background")
@@ -50,35 +113,52 @@ import UIKit
         }
         defer { notices.removeObserver(off); notices.removeObserver(on) }
 
-        let photo = Resource(kind: .image, urls: [address])
+        let motionURL = address.deletingPathExtension().appendingPathExtension("mp4")
+        let photo = Resource(kind: live ? .live : .image, urls: [address], motion: live ? [motionURL] : [])
         let post = Post(source: address, site: .web, title: "Background fixture", images: [photo])
         guard let id = center.enqueue([photo], post: post, album: false, retries: 0).first,
               let initial = center.rows.first(where: { $0.id == id }) else { throw Problem("Enqueue failed") }
-        let observation = center.$rows.sink { rows in
-            if app.applicationState == .background,
-               rows.contains(where: { $0.id == id && $0.phase == .finished && $0.generation == initial.generation }) {
-                try? Data().write(to: completed, options: .atomic)
-            }
-        }
         defer {
-            observation.cancel()
             if let row = center.rows.first(where: { $0.id == id }), row.active { center.cancel(row) }
             if let row = center.rows.first(where: { $0.id == id }) { center.remove(row) }
         }
+        let generations: Set<UUID>
+        if live {
+            generations = try await scheduled(initial, in: session)
+        } else {
+            generations = [initial.generation]
+        }
+        guard app.applicationState == .active, initial.session == Space.own,
+              generations.contains(initial.generation), !FileManager.default.fileExists(atPath: entered.path)
+        else { throw Problem("Foreground scheduling was not confirmed") }
+        let observation = center.$rows.sink { rows in
+            if app.applicationState == .background,
+               rows.contains(where: { $0.id == id && $0.phase == .finished && generations.contains($0.generation) }) {
+                try? Data().write(to: completed, options: .atomic)
+            }
+        }
+        defer { observation.cancel() }
         try Data(id.uuidString.utf8).write(to: folder.appendingPathComponent("started"), options: .atomic)
-        for _ in 0..<600 {
+        for _ in 0..<1100 {
             guard let row = center.rows.first(where: { $0.id == id }) else { throw Problem("Row disappeared") }
             guard row.phase != .failed, row.phase != .cancelled else { throw Problem("Download failed: "+row.message) }
-            guard row.generation == initial.generation else { throw Problem("Transfer restarted") }
+            guard generations.contains(row.generation) else { throw Problem("Transfer restarted") }
             if row.phase == .finished, app.applicationState == .active,
                FileManager.default.fileExists(atPath: returned.path) {
                 let disk = try JSONDecoder().decode(Transfer.self, from: Data(contentsOf: row.file("task.json")))
-                let file = try Data(contentsOf: disk.resultURL)
-                guard disk.id == id, disk.generation == initial.generation, disk.phase == .finished,
-                      disk.progress == 1, disk.asset.w == 1080, disk.asset.h == 1440, file == jpeg
+                let file = try Data(contentsOf: disk.primary)
+                guard disk.id == id, disk.generation == row.generation, disk.phase == .finished,
+                      disk.session == Space.own, disk.asset.kind == photo.kind, disk.progress == 1,
+                      disk.asset.w == (live ? 640 : 1080), disk.asset.h == (live ? 480 : 1440), file == jpeg
                 else { throw Problem("Persisted transfer or JPEG mismatch") }
-                let digest = SHA256.hash(data: file).map { String(format: "%02x", $0) }.joined()
-                try Data(digest.utf8).write(to: folder.appendingPathComponent("verified"), options: .atomic)
+                var hashes = [digest(file)]
+                if let motion {
+                    let clip = try Data(contentsOf: disk.secondary)
+                    guard clip == motion else { throw Problem("Downloaded motion track mismatch") }
+                    try await verifyPair(disk, jpeg: file)
+                    hashes.append(digest(clip))
+                }
+                try Data(hashes.joined(separator: "\n").utf8).write(to: folder.appendingPathComponent("verified"), options: .atomic)
                 return
             }
             try await Task.sleep(for: .milliseconds(100))

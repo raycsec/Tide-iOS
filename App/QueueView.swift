@@ -83,6 +83,21 @@ struct QueueView:View {
         }.tabRoot(current==nil && !selecting)
     }
 
+    private var pausedRows:[Transfer] {
+        let rows=center.rows.filter{$0.canResume && matches($0)}
+        #if DEBUG && targetEnvironment(simulator)
+        let args=ProcessInfo.processInfo.arguments
+        if args.contains("-TideUITest"),args.contains("-QueuePauseProbe"),
+           var example=center.rows.first(where:{$0.phase == .finished}){
+            example.id=UUID(uuidString:"00000000-0000-4000-8000-000000000001")!
+            example.phase = .paused;example.progress=0.43
+            example.message=tr("已暂停")
+            example.saved=false
+            return [example]+rows
+        }
+        #endif
+        return rows
+    }
     @ViewBuilder private var content:some View {
         if selecting {
             let items=ready
@@ -96,7 +111,7 @@ struct QueueView:View {
             .environment(\.editMode,.constant(.active))
         } else {
             let running=center.rows.filter{$0.active && matches($0)}
-            let paused=center.rows.filter{$0.canResume && matches($0)}
+            let paused=pausedRows
             let results=completed.filter(matches)
             List {
                 if !running.isEmpty {

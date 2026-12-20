@@ -417,3 +417,14 @@
 "恢复分段下载" = "Resuming download segments";
 "后台传输已停止，点继续下载。" = "Background transfer stopped. Tap Resume to continue.";
 "正在重新连接" = "Reconnecting";
+"完成 %ld 项，中断 %ld 项" = "%ld done, %ld interrupted";
+"收到进度更新" = "Progress received";
+"未收到进度更新" = "No progress received";
+"持续处理中" = "Continued processing";
+"正在申请" = "Requesting access";
+"系统后台传输" = "Background session";
+"后台下载" = "Background Downloads";
+"传输方式" = "Transfer Mode";
+"低电量模式" = "Low Power Mode";
+"上次后台下载" = "Last Background Run";
+"进度可能延后更新。请勿从多任务界面划掉拾流。" = "Updates may be delayed. Keep Tide in the app switcher.";

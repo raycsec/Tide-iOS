@@ -280,6 +280,7 @@ struct Detail:View {
             }.buttonStyle(.plain)
 
         }
+        .task(id:v.urls.first){await ForegroundPlan.prepare(v,site:post.site)}
     }
     var caption:some View {
         VStack(alignment:.leading,spacing:12){
@@ -342,6 +343,9 @@ struct Detail:View {
         let toAlbum=album,attempts=retries,format=preference,work=post
         notice=""
         saving=true
+        if let video=assets.first(where:{$0.kind == .video}){
+            Task {await ForegroundPlan.prepare(video,site:work.site)}
+        }
         #if MAIN_APP
         let handoff=DownloadHandoff()
         #endif

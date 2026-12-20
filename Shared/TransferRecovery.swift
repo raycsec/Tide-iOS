@@ -19,6 +19,9 @@ enum TransferRecovery {
         // Recover only from the session's own persisted task IDs. A URL by
         // itself cannot distinguish two versions or two explicit downloads.
         guard let url=task.originalRequest?.url else{return nil}
+        if let track=items.first(where:{$0.ownsCompanion(task)})?.companion {
+            return track.generation.uuidString
+        }
         for item in items where item.urls.contains(url) {
             if let part=item.taskIDs?.first(where:{$0.value==task.taskIdentifier})?.key {
                 return item.generation.uuidString+(part<0 ? "":":\(part)")
@@ -33,11 +36,13 @@ extension Transfers {
         let name=session.configuration.identifier ?? Space.own
         guard sessions[name] === session else{return nil}
         if task.taskDescription?.isEmpty != false {
-            task.taskDescription=TransferRecovery.tag(for:task,among:rows.filter{$0.session==name && $0.phase == .running})
+            task.taskDescription=TransferRecovery.tag(for:task,among:rows.filter{$0.session==name && $0.active})
         }
         guard let ref=task.taskDescription,let item=rows.first(where:{
-            $0.session==name && $0.generation.uuidString==String(ref.prefix(36)) && $0.phase == .running
+            $0.session==name && (($0.phase == .running && $0.generation.uuidString==String(ref.prefix(36))) ||
+                ($0.active && $0.ownsCompanion(task)))
         }) else{return nil}
+        if item.ownsCompanion(task) {return item}
         let index=segment(task) ?? -1
         if let expected=item.taskIDs?[index],expected != task.taskIdentifier {return nil}
         return item
@@ -128,7 +133,8 @@ extension Transfers {
 
     private func park(_ item:Transfer,message:String){
         var t=item
-        if sessions[t.session] != nil {stopTasks(t)}
+        if sessions[t.session] != nil {stopTasks(t);cancelCompanion(t)}
+        t.companion=nil
         t.phase = .paused
         t.generation=UUID()
         t.taskIDs=nil

@@ -15,19 +15,41 @@ extension Transfers {
     func fallback(_ item:Transfer) {
         stopTasks(item)
         clearParts(item)
-        var t=item;t.plan=nil;t.plain=true;t.progress=0
+        if let url=item.urls.dropFirst(max(0,item.attempt-item.retries)).first {
+            SizeHeader.invalidateRange(url)
+        }
+        var t=item;t.plan=nil;t.plain=true;t.progress=item.companionProgress
         start(t)
+    }
+    /// Submit all slices while the user is initiating the download. Without
+    /// fresh evidence, let start(_:) send its existing single range probe.
+    func startKnownSegments(_ item:Transfer,url:URL)->Bool {
+        guard item.asset.kind == .video,!item.isSecond,item.plain != true,item.plan==nil,
+              item.phase == .running,item.urls.dropFirst(max(0,item.attempt-item.retries)).first==url,
+              let proof=SizeHeader.rangeProof(url),
+              let plan=SegmentPlan.foreground(proof.length,lanes:lanes,validator:proof.validator) else{return false}
+        var t=item
+        t.plan=plan
+        t.taskIDs=nil
+        t.message=fmt("并行下载 · %ld 路",plan.lanes)
+        requestRemaining(t)
+        return true
+    }
+    func acceptSegmentHeaders(_ item:Transfer,part:Int,response:HTTPURLResponse)->Bool {
+        guard let plan=item.plan,plan.pieces.indices.contains(part),
+              let range=SizeHeader.partial(response),range.total==plan.total,
+              plan.validator==SizeHeader.validator(response) else{return false}
+        let expected=plan.pieces[part]
+        return range.start==expected.start && range.end==expected.end
     }
     func receive(_ original:Transfer,part:Int,response:HTTPURLResponse,path:URL) {
         var t=original
-        let content=response.value(forHTTPHeaderField:"Content-Range") ?? ""
-        let length=Int64(content.split(separator:"/").last.map(String.init) ?? "") ?? 0
+        let initialProbe=t.plan==nil
         let size=Int64((try? path.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)
-        let tag=response.value(forHTTPHeaderField:"ETag") ?? ""
-        let validator=tag.hasPrefix("\"") ? tag:(response.value(forHTTPHeaderField:"Last-Modified") ?? "")
-        if part==0 {
-            if length==size && size>0 && content=="bytes 0-\(size-1)/\(size)" {
-                guard validMP4(path) else{fallback(t);return}
+        if part==0 && !validMP4(path) {fallback(t);return}
+        if initialProbe {
+            guard part==0,let range=SizeHeader.partial(response),range.start==0 else{fallback(t);return}
+            if range.total==size && range.end==size-1 {
                 do {
                     try? FileManager.default.removeItem(at:t.primary)
                     try FileManager.default.moveItem(at:path,to:t.primary)
@@ -35,12 +57,14 @@ extension Transfers {
                 } catch {fail(t,"无法保存视频。")}
                 return
             }
-            if !validMP4(path) {fallback(t);return}
-            t.plan=SegmentPlan.layout(length,lanes:lanes,validator:validator)
+            guard let validator=SizeHeader.validator(response) else{fallback(t);return}
+            t.plan=SegmentPlan.layout(range.total,lanes:lanes,validator:validator)
         }
-        guard var plan=t.plan,plan.total==length,plan.validator==validator,plan.pieces.indices.contains(part) else{fallback(t);return}
+        guard let current=t.plan,acceptSegmentHeaders(t,part:part,response:response) else{fallback(t);return}
+        var plan=current
         let p=plan.pieces[part]
-        guard content=="bytes \(p.start)-\(p.end)/\(length)",size==p.count else{fallback(t);return}
+        if p.done && !initialProbe {return}
+        guard size==p.count else{fallback(t);return}
         do {
             let dest=t.file("part-\(part)")
             try? FileManager.default.removeItem(at:dest)
@@ -48,22 +72,25 @@ extension Transfers {
         } catch {fallback(t);return}
         plan.pieces[part].done=true;plan.pieces[part].bytes=size
         t.plan=plan
-        t.message=fmt("并行下载 · %ld 路",plan.pieces.count-1)
+        t.message=fmt("并行下载 · %ld 路",plan.lanes)
         put(t)
-        if part==0 {requestRemaining(t)}
+        if initialProbe {requestRemaining(t)}
         else if plan.pieces.allSatisfy(\.done) {assemble(t)}
     }
     func requestRemaining(_ t:Transfer,only:Set<Int>?=nil) {
         guard let plan=t.plan,let u=t.urls.dropFirst(max(0,t.attempt-t.retries)).first else{fallback(t);return}
         let indices=plan.remaining
         if indices.isEmpty {assemble(t);return}
+        guard let condition=SizeHeader.condition(for:plan.validator) else{fallback(t);return}
         var updated=t,tasks=[URLSessionDownloadTask]()
         var identifiers=t.taskIDs ?? [:]
         for i in indices where only?.contains(i) != false {
             var request=Resolver.request(u,site:t.site)
             request.timeoutInterval=TransferRecovery.requestTimeout
             request.setValue(plan.pieces[i].header,forHTTPHeaderField:"Range")
-            request.setValue(plan.validator,forHTTPHeaderField:"If-Range")
+            // A failed If-Range instructs a server to send the entire file.
+            // Require the original version instead, so stale requests get 412.
+            request.setValue(plan.validator,forHTTPHeaderField:condition)
             request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
             let task=session(t.session).downloadTask(with:request)
             task.taskDescription=t.generation.uuidString+":\(i)"

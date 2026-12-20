@@ -229,7 +229,17 @@ import WebKit
             row.phase=phase
             if !TransferRecovery.missing(in:row,held:[]).isEmpty {throw Problem("Stopped transfer would restart")}
         }
-        return "PASS: background handoff keeps healthy segments, stopped tasks and overlapping finalization holds"
+        row.phase = .running
+        var observation=BackgroundObservation(rows:[row])
+        guard !observation.result.advanced,observation.result.completed==0 else{throw Problem("No progress was delivered")}
+        row.progress=0.6
+        observation.update([row])
+        guard observation.result.advanced else{throw Problem("Background progress went missing")}
+        row.phase = .finished
+        observation.update([row])
+        observation.update([row])
+        guard observation.result.completed==1,observation.result.total==1 else{throw Problem("Double-counted a callback")}
+        return "PASS: background handoff keeps healthy segments, stopped tasks and overlapping finalization holds, callback counts verified"
     }
 
     private static func pausedFixture()throws->String {
