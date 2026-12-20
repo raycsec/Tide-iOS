@@ -13,6 +13,7 @@ extension Transfers {
         for i in t.plan?.pieces.indices ?? 0..<0 {try? FileManager.default.removeItem(at:t.file("part-\(i)"))}
     }
     func fallback(_ item:Transfer) {
+        DiagnosticLog.record(.recovery,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:item.responseIssueCode)
         stopTasks(item)
         clearParts(item)
         if let url=item.urls.dropFirst(max(0,item.attempt-item.retries)).first {
@@ -45,6 +46,7 @@ extension Transfers {
     }
     func receive(_ original:Transfer,part:Int,response:HTTPURLResponse,path:URL) {
         var t=original
+        t.responseIssueCode=response.statusCode
         let initialProbe=t.plan==nil
         let size=Int64((try? path.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)
         if part==0 && !validMP4(path) {fallback(t);return}
@@ -73,6 +75,7 @@ extension Transfers {
             try FileManager.default.moveItem(at:path,to:dest)
         } catch {fallback(t);return}
         plan.pieces[part].done=true;plan.pieces[part].bytes=size
+        t.responseIssueCode=original.responseIssueCode
         t.plan=plan
         t.observe(bytes:size,expected:size,part:part,partner:false)
         t.message=fmt("并行下载 · %ld 路",plan.lanes)

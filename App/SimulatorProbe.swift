@@ -74,6 +74,10 @@ import WebKit
         let remote=URL(string:"https://raw.githubusercontent.com/github/explore/main/topics/swift/swift.png")!
         let request=Resource(kind:.image,urls:[remote])
         let queue=Transfers.shared
+        let args=ProcessInfo.processInfo.arguments
+        let cleanProbe=args.contains("-TideUITest") && args.contains("-URLProbe")
+            && queue.rows.isEmpty && HistoryItem.load().isEmpty
+        var diagnosticFiles:(Transfer,Transfer)?
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
         var lines=[String]()
         let post=example()
@@ -197,13 +201,82 @@ import WebKit
                 lines.append("PASS: clear cache kept history, JPEG and movie")
             }
             queue.reload()
+            if cleanProbe {diagnosticFiles=(item,movieRecord)}
         } catch {lines.append("Pair error "+String(describing:error))}
         for _ in 0..<40 {
             if let row=queue.rows.first(where:{ids.contains($0.id)}), !row.active {break}
             try? await Task.sleep(nanoseconds:400_000_000)
         }
         if let row=queue.rows.first(where:{ids.contains($0.id)}) {lines.append("Background URLSession "+row.phase.rawValue+" "+row.message)}
+        if let (live,movie)=diagnosticFiles {
+            do {lines.append(try await diagnosticFixture(live:live,movie:movie))}
+            catch let issue as Problem {lines.append("Diagnostic log test failed: "+issue.message)}
+            catch {lines.append("Diagnostic log test I/O error \((error as NSError).code)")}
+        } else if !cleanProbe {
+            lines.append("SKIP: diagnostic log test requires an empty simulator history and queue")
+        }
         try? (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
+    }
+
+    private static func diagnosticFixture(live:Transfer,movie:Transfer)async throws->String {
+        // Only the fresh simulator fixture reaches this helper. Keep an exact
+        // snapshot of generated media and records across the cache purge.
+        let originals=[HistoryItem.path,live.file("task.json"),movie.file("task.json"),
+                       live.primary,live.secondary,live.resultURL,live.file("paired.mov"),movie.resultURL]
+        let before=try originals.map{try Data(contentsOf:$0)}
+        let enabled=DiagnosticLog.isEnabled
+        defer {DiagnosticLog.setEnabled(enabled)}
+        DiagnosticLog.setEnabled(true)
+        let initial=await DiagnosticLog.packages()
+        let existing=Set(initial.map(\.id))
+        await DiagnosticLog.beginTestPackage()
+        DiagnosticLog.record(.firstByte,task:live.id,bytes:4096,elapsedMS:75)
+        DiagnosticLog.record(.failed,task:live.id,bytes:4096,attempt:2,code:-1001,elapsedMS:3025)
+        let firstList=await DiagnosticLog.packages()
+        guard let first=firstList.first(where:{!existing.contains($0.id)}),first.count>=2,
+              first.problems>=1,first.bytes>0,!first.isExtension
+        else {throw Problem("Missing launch package")}
+        let entries=await DiagnosticLog.entries(package:first.id)
+        let shortID=String(live.id.uuidString.prefix(8))
+        guard entries.contains(where:{$0.event == .firstByte && $0.task==shortID && $0.bytes==4096}),
+              let failure=entries.first(where:{$0.event == .failed && $0.task==shortID && $0.code == -1001}),
+              failure.attempt==2,failure.elapsedMS==3025
+        else {throw Problem("Recorded timing or failure code missing")}
+        let text=DiagnosticLog.report(entries)
+        let uuid=#"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"#
+        guard text.contains("-1001"),text.contains("#"+shortID),!text.contains("://"),!text.contains("example.org"),
+              !text.contains(live.title),text.range(of:uuid,options:.regularExpression)==nil
+        else {throw Problem("TXT error code or privacy check failed")}
+        let zip=DiagnosticArchive.zip(name:"Tide.txt",text:text)
+        guard zip.starts(with:[0x50,0x4b,0x03,0x04]),zip.suffix(22).starts(with:[0x50,0x4b,0x05,0x06]),
+              zip.range(of:Data("Tide.txt".utf8)) != nil,zip.range(of:Data(text.utf8)) != nil
+        else {throw Problem("TXT export missing from archive")}
+
+        DiagnosticLog.setEnabled(false)
+        DiagnosticLog.record(.failed,task:live.id,code:-1200)
+        let stopped=await DiagnosticLog.entries(package:first.id)
+        guard !DiagnosticLog.isEnabled,stopped.contains(where:{$0.id==failure.id}),
+              !stopped.contains(where:{$0.code == -1200})
+        else {throw Problem("Disabling logging changed history or allowed a new event")}
+        DiagnosticLog.setEnabled(true)
+        await DiagnosticLog.beginTestPackage()
+        DiagnosticLog.record(.queued,task:movie.id)
+        let known=Set(firstList.map(\.id))
+        let secondList=await DiagnosticLog.packages()
+        guard let second=secondList.first(where:{!known.contains($0.id)}),
+              await DiagnosticLog.removePackage(first.id) else {throw Problem("Package rotation or deletion failed")}
+        let remaining=await DiagnosticLog.packages()
+        let next=await DiagnosticLog.entries(package:second.id)
+        let deleted=await DiagnosticLog.entries(package:first.id)
+        guard !remaining.contains(where:{$0.id==first.id}),remaining.contains(where:{$0.id==second.id}),
+              deleted.isEmpty,next.contains(where:{$0.event == .queued && $0.task==String(movie.id.uuidString.prefix(8))})
+        else {throw Problem("Package deletion affected the wrong run")}
+
+        await LocalStorage.clear()
+        let after=await DiagnosticLog.packages()
+        let preserved=try originals.map{try Data(contentsOf:$0)}
+        guard after.isEmpty,before==preserved else {throw Problem("Cache cleanup left logs or changed downloads or history")}
+        return "PASS: diagnostic log records, opt-out, package deletion, redacted TXT in ZIP and cache cleanup preserving history and media"
     }
     private static func firstByteFixture()throws->String {
         let url=URL(string:"https://example.org/large.mp4")!

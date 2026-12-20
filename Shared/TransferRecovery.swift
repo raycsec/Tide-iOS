@@ -123,6 +123,8 @@ extension Transfers {
             return
         }
         networkInterruptions.remove(t.generation)
+        DiagnosticLog.record(network ? .retry:.recovery,task:t.id,bytes:t.receivedBytes,
+                             attempt:network ? t.attempt:t.handoffs,code:t.responseIssueCode,count:missing.count)
         if t.plan==nil {restartTrack(t)}
         else if missing.count==total {restoreParts(t)}
         else {
@@ -151,8 +153,10 @@ extension Transfers {
         guard let problem=error as? URLError else{return false}
         var item=source
         item.diagnostic=TransferIssue.network(error)
+        item.responseIssueCode=problem.code.rawValue
         switch problem.code {
         case .backgroundSessionInUseByAnotherProcess:
+            noteWaiting(item,code:item.responseIssueCode)
             put(item)
             return true
         case .cancelled,.backgroundSessionWasDisconnected:
@@ -168,6 +172,7 @@ extension Transfers {
         }
         var t=item
         t.message=tr("正在重新连接")
+        noteWaiting(t,code:t.responseIssueCode)
         put(t)
         checkTransfers(in:t.session)
         return true
@@ -180,7 +185,12 @@ extension Transfers {
         let busy=(error as? URLError)?.code == .backgroundSessionInUseByAnotherProcess
         let affected=rows.filter{$0.session==name && $0.canPause}
         if let error {
-            for var t in affected {t.diagnostic=TransferIssue.network(error);put(t)}
+            for var t in affected {
+                t.diagnostic=TransferIssue.network(error)
+                t.responseIssueCode=(error as? URLError)?.code.rawValue
+                noteWaiting(t,code:t.responseIssueCode)
+                put(t)
+            }
         }
         if !busy && error != nil && !affected.isEmpty {
             if sessionResets.insert(name).inserted {

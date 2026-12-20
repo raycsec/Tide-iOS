@@ -57,7 +57,7 @@ shot() {
     for t in $(seq 1 16); do if [ -f "$data/Documents/youtube.txt" ]; then break; fi; sleep 1; done
     if [ -f "$data/Documents/youtube.txt" ]; then cat "$data/Documents/youtube.txt" | tee -a out/Build.txt; fi
     sleep 3
-  elif [ "$flag" = "-LongHistoryProbe" ] || [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ] || [ "$flag" = "-LicenseProbe" ]; then
+  elif [ "$flag" = "-LogsProbe" ] || [ "$flag" = "-LogDetailProbe" ] || [ "$flag" = "-LongHistoryProbe" ] || [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ] || [ "$flag" = "-LicenseProbe" ]; then
     sleep 3
   fi
   if [ "$flag" = "-LongHistoryProbe" ]; then
@@ -182,6 +182,8 @@ touch "$data/Documents/jumpHistory"
 sleep 3
 xcrun simctl io "$PHONE" screenshot out/HistoryTop.png
 shot "$PHONE" zh-Hans light -StorageProbe Storage
+shot "$PHONE" zh-Hans dark -LogsProbe Logs
+shot "$PHONE" zh-Hans light -LogDetailProbe LogDetail
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
 xcrun simctl privacy "$PHONE" reset photos "$bundle"
@@ -213,3 +215,4 @@ grep -q '^PASS: background Live Photo transport,' out/Build.txt
 grep -q '^PASS: background cold start,' out/Build.txt
 grep -q '^PASS: SF Symbol scroll-to-top button appeared' out/Build.txt
 grep -q '^PASS: first byte, unknown length' out/Build.txt
+grep -q '^PASS: diagnostic log' out/Build.txt

@@ -56,10 +56,12 @@ struct BackgroundReport:Codable,Equatable {
     func start(){
         guard observers.isEmpty else{return}
         let notifications=NotificationCenter.default
+        if UIApplication.shared.applicationState != .background {DiagnosticLog.record(.foreground)}
         notifications.publisher(for:UIApplication.didEnterBackgroundNotification).sink { [weak self] _ in
             self?.begin()
         }.store(in:&observers)
         notifications.publisher(for:UIApplication.willEnterForegroundNotification).sink { [weak self] _ in
+            DiagnosticLog.record(.foreground)
             self?.observation=nil
         }.store(in:&observers)
         if UIApplication.shared.applicationState == .background {begin()}
@@ -71,6 +73,7 @@ struct BackgroundReport:Codable,Equatable {
         }.store(in:&observers)
     }
     private func begin(){
+        DiagnosticLog.record(.background,count:Transfers.shared.rows.filter(\.active).count)
         observation=BackgroundObservation(rows:Transfers.shared.rows)
         last=nil
         recordIfNeeded()

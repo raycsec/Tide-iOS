@@ -7,8 +7,9 @@ struct DiskReport:Sendable {
     var downloads:Int64=0
     var previews:Int64=0
     var network:Int64=0
+    var logs:Int64=0
     var other:Int64=0
-    var cache:Int64 {previews+network}
+    var cache:Int64 {previews+network+logs}
     var total:Int64 {bundle+downloads+cache+other}
     var deviceFree:Int64=0
     static func bytes(_ value:Int64)->String {
@@ -45,15 +46,17 @@ enum LocalStorage {
         var r=DiskReport()
         let home=URL(fileURLWithPath:NSHomeDirectory(),isDirectory:true)
         let folder=Space.root.standardizedFileURL.path+"/"
+        let logs=DiagnosticLog.directory.standardizedFileURL.path+"/"
         let pair=URL.cachesDirectory.appendingPathComponent("TidePaired").standardizedFileURL.path+"/"
         let temp=URL.temporaryDirectory.appendingPathComponent("TideMovies").standardizedFileURL.path+"/"
         scan(Bundle.main.bundleURL){_,size,_ in r.bundle+=size}
         scan(home){u,n,_ in
             let path=u.standardizedFileURL.path
-            if path.hasPrefix(folder){return}
+            if path.hasPrefix(folder) || path.hasPrefix(logs){return}
             if path.hasPrefix(pair) || path.hasPrefix(temp){r.previews+=n}
             else {r.other+=n}
         }
+        scan(DiagnosticLog.directory){_,n,_ in r.logs+=n}
         scan(Space.root){u,n,_ in
             if u.lastPathComponent=="thumbnail.png" && media(u) {r.previews+=n}
             else if media(u){r.downloads+=n}
@@ -90,6 +93,7 @@ enum LocalStorage {
         }
     }
     static func clear() async {
+        _=await DiagnosticLog.clear()
         await ImagePipeline.shared.purge()
         await RecordCoverStore.shared.purge()
         await PairCache.shared.purge()
@@ -101,6 +105,7 @@ enum LocalStorage {
         }.value
     }
     static func maintain() async {
+        await DiagnosticLog.maintain()
         await PairCache.shared.trim()
         await Task.detached(priority:.background){trim(all:false)}.value
     }
@@ -131,6 +136,7 @@ struct StorageView:View {
                     amount("本机下载文件","arrow.down.circle",r.downloads)
                     amount("图片与视频缓存","photo.on.rectangle",r.previews)
                     amount("网络缓存","network",r.network)
+                    amount("日志缓存","doc.zipper",r.logs)
                     amount("历史与其他数据","clock",r.other)
                 }header:{Text("应用占用")}
                 gallery
@@ -144,7 +150,7 @@ struct StorageView:View {
                     }.disabled(working)
                     if !result.isEmpty {Text(result).font(.footnote).foregroundStyle(.secondary)}
                 }footer:{
-                    Text("保留相册、下载文件、历史和账号。")
+                    Text("清除缓存和日志包。保留相册、下载文件、历史和账号。")
                 }
             }else{ProgressView("正在统计…")}
         }.navigationTitle("储存空间").navigationBarTitleDisplayMode(.inline)

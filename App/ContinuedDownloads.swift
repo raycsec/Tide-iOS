@@ -79,11 +79,13 @@ import Combine
         guard submission != nil,job==nil else{task.setTaskCompleted(success:false);return}
         submission=nil
         job=task
+        DiagnosticLog.record(.continued,count:ids.count)
         previous = .distantPast
         task.progress.totalUnitCount=1000
         task.expirationHandler={ [weak task] in
             Task { @MainActor in
                 guard let task,self.job===task else{return}
+                DiagnosticLog.record(.expired,count:self.ids.count)
                 let cancel=task.progress.isCancelled
                 let tracked=self.ids
                 self.complete(false)
@@ -154,6 +156,7 @@ import Combine
         let id=UUID()
         generation=id
         token=UIApplication.shared.beginBackgroundTask(withName:"Tide.TransferHandoff"){[weak self] in
+            DiagnosticLog.record(.expired,count:self?.ids.count)
             self?.end(id)
         }
         return token != .invalid

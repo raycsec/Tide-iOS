@@ -42,6 +42,7 @@ enum TransferIssue {
 }
 
 extension Transfer {
+    var elapsedMS:Int? {Int(exactly:max(0,(-created.timeIntervalSinceNow*1000).rounded()))}
     var lengthUnknown:Bool {primaryUnknown==true || secondaryUnknown==true}
     var primaryBytes:Int64 {max(0,(receivedBytes ?? 0)-(secondaryBytes ?? 0))}
 
@@ -121,6 +122,7 @@ extension Transfers {
         for name in Set(candidates.map(\.session)) {
             guard let channel=sessions[name],!recoveryChecks.contains(name) else{continue}
             let ids=Set(candidates.filter{$0.session==name}.map(\.id))
+            for t in candidates where t.session==name {noteWaiting(t)}
             channel.getAllTasks { [weak self] tasks in
                 Task { @MainActor in
                     guard let self,self.sessions[name] === channel else{return}

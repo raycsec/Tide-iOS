@@ -107,6 +107,14 @@ struct Root:View {
             if permissionsReady {open(u.absoluteString)} else {deferredLink=u}
         }
         .task{await LocalStorage.maintain()}
+        .task(id:phase){
+            guard phase == .active else{return}
+            // A long foreground session can span the retention boundary too.
+            while !Task.isCancelled {
+                do {try await Task.sleep(for:.seconds(86400))} catch {return}
+                await DiagnosticLog.maintain()
+            }
+        }
         .onChange(of:phase,initial:true){_,now in
             if now == .active {activate()}
         }
@@ -154,7 +162,7 @@ struct Root:View {
                 tab=2
             }
             else if args.contains("-HistoryProbe") || args.contains("-LongHistoryProbe"){tab=2}
-            else if ["-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe","-LicenseProbe"].contains(where:args.contains){tab=3}
+            else if ["-LogsProbe","-LogDetailProbe","-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe","-LicenseProbe"].contains(where:args.contains){tab=3}
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe") || args.contains("-BatchProbe"){tab=1}
@@ -262,11 +270,17 @@ struct Root:View {
         guard let url=Resolver.link(text) else {hint=tr("没有识别到有效链接");return}
         lookup?.cancel();focused=false;busy=true;tab=0;hint=""
         lookup=Task {
+            DiagnosticLog.record(.resolve)
             defer{if !Task.isCancelled {busy=false}}
             do {
                 let post=try await Resolver.resolve(url,retries:retries)
                 if !Task.isCancelled {selected=post}
-            } catch {if !Task.isCancelled {hint=error.localizedDescription}}
+            } catch {
+                if !Task.isCancelled {
+                    DiagnosticLog.record(.resolveFailed,code:(error as? URLError)?.code.rawValue)
+                    hint=error.localizedDescription
+                }
+            }
         }
     }
     private func activate(){
@@ -283,6 +297,7 @@ struct Root:View {
     }
     private func resumeForeground(){
         WebSessions.shared.begin()
+        Task{await DiagnosticLog.maintain()}
         center.reload()
         history=HistoryItem.load()
         if let url=deferredLink {

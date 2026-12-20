@@ -73,6 +73,24 @@ final class QueueExport:Identifiable,Sendable {
             return result
         }onCancel:{worker.cancel()}
     }
+    #if MAIN_APP
+    static func logPackage(_ data:Data,name:String)async throws->QueueExport {
+        try await Task.detached(priority:.userInitiated){
+            let fm=FileManager.default,id=UUID()
+            let folder=URL.temporaryDirectory.appendingPathComponent("TideExports",isDirectory:true)
+                .appendingPathComponent(id.uuidString,isDirectory:true)
+            try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+            do {
+                let target=folder.appendingPathComponent(URL(fileURLWithPath:name).lastPathComponent)
+                try data.write(to:target,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+                return QueueExport(id:id,folder:folder,files:[target])
+            }catch{
+                try? fm.removeItem(at:folder)
+                throw error
+            }
+        }.value
+    }
+    #endif
     @MainActor func itemProviders()->[NSItemProvider] {
         files.map { url in
             let provider=NSItemProvider()

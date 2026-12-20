@@ -27,7 +27,13 @@ enum IntentResolver {
     }
     static func resolve(_ input:String)async throws->Post {
         let retries=Space.defaults.object(forKey:"retries") as? Int ?? 2
-        let post=try await Resolver.resolve(link(input),retries:retries)
+        DiagnosticLog.record(.resolve)
+        let post:Post
+        do {post=try await Resolver.resolve(link(input),retries:retries)}
+        catch {
+            if !Task.isCancelled {DiagnosticLog.record(.resolveFailed,code:(error as? URLError)?.code.rawValue)}
+            throw error
+        }
         try Task.checkCancellation()
         await MainActor.run {HistoryItem.record(post)}
         return post

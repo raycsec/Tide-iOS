@@ -44,6 +44,7 @@ extension Transfers {
 
     func resume(_ item:Transfer){
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation && $0.canResume}) else{return}
+        DiagnosticLog.record(.resumed,task:t.id,bytes:t.receivedBytes)
         t.handoffs=nil
         batch.insert(t.id)
         #if MAIN_APP
@@ -139,6 +140,7 @@ extension Transfers {
         var t=item
         if t.attempt<t.retries {
             t.attempt+=1
+            DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:t.attempt,code:t.responseIssueCode)
             restoreParts(t)
         } else if t.attempt+1<t.retries+t.urls.count {
             // A different URL may describe a different rendition.

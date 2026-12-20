@@ -145,14 +145,18 @@ def run(device, bundle, *, live=False, cold=False):
             release.set()
             wait(lambda: all(event.is_set() for event in sent.values()), 15 if cold else 5,
                  "completion of loopback responses")
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline and not (folder / "completed-in-background").exists():
+            sent_time = time.monotonic()
+            deadline = sent_time + 35
+            while time.monotonic() < deadline and not (folder / "persisted-in-background").exists():
                 if (folder / "failed").exists() or errors:
                     break
                 time.sleep(0.1)
             if (folder / "foreground").exists():
                 raise RuntimeError("App returned to the foreground before the controlled activation")
             finished_in_background = (folder / "completed-in-background").exists()
+            print("Before activating Tide: {:.1f}s since final bytes, received callback={}, finished={}, persisted={}".format(
+                time.monotonic()-sent_time, (folder / "received-in-background").exists(),
+                finished_in_background, (folder / "persisted-in-background").exists()), flush=True)
             simctl("launch", device, bundle)
             wait(lambda: (folder / "foreground").exists() and (folder / "verified").exists(),
                  18, "foreground verification of the persisted row")

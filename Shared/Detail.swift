@@ -348,6 +348,8 @@ struct Detail:View {
         let toAlbum=album,attempts=retries,format=preference,work=post
         notice=""
         saving=true
+        let start=ProcessInfo.processInfo.systemUptime
+        DiagnosticLog.record(.prepare,count:assets.count)
         if let video=assets.first(where:{$0.kind == .video}){
             Task {await ForegroundPlan.prepare(video,site:work.site)}
         }
@@ -365,6 +367,7 @@ struct Detail:View {
             let waiting=DownloadBatch.available(prepared,post:work,queue:center.rows)
             let batch=await DownloadBatch.checked(waiting,post:work)
             guard !Task.isCancelled else{return}
+            DiagnosticLog.record(.prepared,elapsedMS:Int((ProcessInfo.processInfo.systemUptime-start)*1000),count:waiting.count)
             saving=false
             preparing=nil
             guard !waiting.isEmpty else {

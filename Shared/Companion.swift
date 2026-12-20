@@ -9,6 +9,7 @@ struct CompanionTrack:Codable {
     var saved=false
     var failure:String?
     var networkCode:Int?
+    var responseCode:Int?
     var pending:Bool {!saved && failure==nil}
 }
 
@@ -66,11 +67,13 @@ extension Transfers {
 
     func companionFailed(_ item:Transfer,reason:String,network:URLError?=nil){
         var t=item
+        noteWaiting(t,code:t.responseIssueCode)
         t.diagnostic=tr(reason)
         t.progress=max(0,t.progress-t.companionProgress)
         t.companion?.fraction=0
         t.companion?.failure=reason
         t.companion?.networkCode=network?.code.rawValue
+        t.companion?.responseCode=t.responseIssueCode
         put(t)
     }
 
@@ -101,6 +104,7 @@ extension Transfers {
         t.progress+=partner.fraction*0.4
         t.message=t.asset.kind == .live ? tr("实况视频"):tr("音轨")
         if let reason=partner.failure {
+            t.responseIssueCode=partner.responseCode ?? partner.networkCode
             if let code=partner.networkCode {
                 put(t)
                 if handleInterruption(NSError(domain:NSURLErrorDomain,code:code),item:t) {return}

@@ -37,6 +37,7 @@ struct Settings:View {
                 Section {
                     NavigationLink(value:SettingsPage.guide){Label("Siri 与快捷指令",systemImage:"waveform")}
                     NavigationLink(value:SettingsPage.storage){Label("储存空间",systemImage:"internaldrive")}
+                    NavigationLink(value:SettingsPage.logs){Label("诊断日志",systemImage:"doc.text.magnifyingglass")}
                     NavigationLink(value:SettingsPage.permissions){Label("权限管理",systemImage:"hand.raised")}
                 }
                 Section("常用") {
@@ -96,13 +97,16 @@ struct Settings:View {
             let args=ProcessInfo.processInfo.arguments
             guard args.contains("-TideUITest") else{return}
             let targets:[String:[SettingsPage]]=[
-                "-AccessProbe":[.permissions],"-GuideProbe":[.guide],"-AboutProbe":[.about],
+                "-LogsProbe":[.logs],"-LogDetailProbe":[.logs],"-AccessProbe":[.permissions],"-GuideProbe":[.guide],"-AboutProbe":[.about],
                 "-LicenseProbe":[.about,.license],"-StorageProbe":[.storage],
                 "-YouTubeProbe":[.youtube],"-AccountProbe":[.youtube]
             ]
             guard let selected=targets.first(where:{args.contains($0.key)}) else{return}
             try? await Task.sleep(for:.milliseconds(350))
             path=selected.value
+            if selected.key=="-LogDetailProbe",let recent=await DiagnosticLog.packages().first(where:{$0.count>=4}) {
+                path=[.logs,.logDetail(recent.id)]
+            }
             if selected.key=="-LicenseProbe" {
                 if await SimulatorProbe.awaitSignal("licenseBack") {path=[.about]}
                 if await SimulatorProbe.awaitSignal("settingsBack") {path=[]}

@@ -104,6 +104,8 @@ import UIKit
         let entered = folder.appendingPathComponent("background")
         let returned = folder.appendingPathComponent("foreground")
         let completed = folder.appendingPathComponent("completed-in-background")
+        let received = folder.appendingPathComponent("received-in-background")
+        let persisted = folder.appendingPathComponent("persisted-in-background")
         let notices = NotificationCenter.default
         let off = notices.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             try? Data().write(to: entered, options: .atomic)
@@ -152,10 +154,25 @@ import UIKit
         }
         defer { observation.cancel(); zeroCheck?.cancel() }
         try Data(id.uuidString.utf8).write(to: folder.appendingPathComponent("started"), options: .atomic)
-        for _ in 0..<1100 {
+        for _ in 0..<1800 {
             guard let row = center.rows.first(where: { $0.id == id }) else { throw Problem("Row disappeared") }
             guard row.phase != .failed, row.phase != .cancelled else { throw Problem("Download failed: "+row.message) }
             guard generations.contains(row.generation) else { throw Problem("Transfer restarted") }
+            if app.applicationState == .background,
+               FileManager.default.fileExists(atPath: entered.path),
+               !FileManager.default.fileExists(atPath: returned.path) {
+                if (row.receivedBytes ?? 0)>0 && !FileManager.default.fileExists(atPath: received.path) {
+                    try Data(String(row.receivedBytes ?? 0).utf8).write(to: received,options:.atomic)
+                }
+                if row.phase == .finished,!FileManager.default.fileExists(atPath: persisted.path) {
+                    let saved=try JSONDecoder().decode(Transfer.self,from:Data(contentsOf:row.file("task.json")))
+                    if saved.id==id,saved.phase == .finished,
+                       try Data(contentsOf:saved.primary)==jpeg,
+                       let info=try? saved.resultURL.resourceValues(forKeys:[.fileSizeKey]),(info.fileSize ?? 0)>0 {
+                        try Data().write(to:persisted,options:.atomic)
+                    }
+                }
+            }
             if row.phase == .finished, app.applicationState == .active,
                FileManager.default.fileExists(atPath: returned.path) {
                 let disk = try JSONDecoder().decode(Transfer.self, from: Data(contentsOf: row.file("task.json")))
