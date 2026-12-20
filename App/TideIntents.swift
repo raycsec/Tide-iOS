@@ -1,6 +1,8 @@
 import Foundation
 import AppIntents
 import Photos
+import SwiftUI
+import UIKit
 
 enum TideOutput:String,AppEnum {
     case caption,title,body,source,links,json
@@ -18,7 +20,7 @@ enum TideSelection:String,AppEnum {
     ]
 }
 
-private enum IntentResolver {
+enum IntentResolver {
     static func link(_ input:String)throws->URL {
         guard let url=Resolver.link(input) else {throw Problem("没有识别到有效链接")}
         return url
@@ -32,34 +34,45 @@ private enum IntentResolver {
     }
 }
 
+@AppIntent(.tool)
 struct ImportLink:AppIntent {
+    static let description=IntentDescription("在拾流打开作品预览，由用户选择项目和规格。不会开始下载。")
     static var title:LocalizedStringResource="用拾流打开链接"
     static var supportedModes:IntentModes { .foreground(.immediate) }
-    @Parameter(title:"分享内容") var link:String
+    @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
     @MainActor func perform() async throws -> some IntentResult {
         Incoming.shared.url=try IntentResolver.link(link)
         return .result()
     }
 }
 
+@AppIntent(.tool)
 struct ResolveTideLink:AppIntent {
     static var title:LocalizedStringResource="解析分享链接"
     static var description=IntentDescription("从分享文字识别作品，将选定内容返回给下一个动作。")
-    @Parameter(title:"分享内容") var link:String
-    @Parameter(title:"输出内容",default:.caption) var output:TideOutput
+    @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
+    @Parameter(title:"输出内容",description:"返回标题、正文、两者合并的文案、作品链接、媒体链接或完整 JSON。",default:.caption) var output:TideOutput
     func perform()async throws -> some IntentResult & ReturnsValue<String> {
         let post=try await IntentResolver.resolve(link)
         return .result(value:try ShortcutMedia.text(post,field:output.rawValue))
     }
 }
 
+@AppIntent(.tool)
 struct QueueTideMedia:AppIntent {
     static var title:LocalizedStringResource="下载作品媒体"
     static var description=IntentDescription("按拾流中的偏好加入下载队列，返回新增任务数。")
-    @Parameter(title:"分享内容") var link:String
-    @Parameter(title:"媒体类型",default:.all) var selection:TideSelection
+    @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
+    @Parameter(title:"媒体类型",description:"选择静态图片、实况照片、视频或全部媒体。",default:.all) var selection:TideSelection
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
-        let post=try await IntentResolver.resolve(link)
+        let count=try await IntentResolver.download(link,selection:selection)
+        return .result(value:count)
+    }
+}
+
+extension IntentResolver {
+    @MainActor static func download(_ text:String,selection:TideSelection)async throws->Int {
+        let post=try await resolve(text)
         let config=Space.defaults
         let items=ShortcutMedia.select(post,kind:selection.rawValue,videoLimit:config.integer(forKey:"video"))
         guard !items.isEmpty else {throw Problem("作品中没有所选类型的媒体。")}
@@ -69,8 +82,57 @@ struct QueueTideMedia:AppIntent {
         if toAlbum && PHPhotoLibrary.authorizationStatus(for:.addOnly) == .notDetermined {
             guard await Library.prepare() else{throw Problem("请在设置中允许添加照片，或关闭保存到相册。")}
         }
-        let ids=Transfers.shared.enqueue(prepared,post:post,album:toAlbum,retries:config.object(forKey:"retries") as? Int ?? 2)
-        return .result(value:ids.count)
+        let center=Transfers.shared
+        let waiting=unique(prepared,post:post,active:center.rows)
+        guard !waiting.isEmpty else{return 0}
+        return center.enqueue(waiting,post:post,album:toAlbum,retries:config.object(forKey:"retries") as? Int ?? 2).count
+    }
+    static func unique(_ items:[Resource],post:Post,active:[Transfer])->[Resource] {
+        var seen=Set(active.filter(\.active).map(\.contentIdentity))
+        return items.filter{item in
+            let probe=Transfer(title:post.title,site:post.site,asset:item,album:false,retries:0,source:post.source)
+            return seen.insert(probe.contentIdentity).inserted
+        }
+    }
+}
+
+@AppIntent(.tool)
+struct ClipboardDownload:AppIntent {
+    static let title:LocalizedStringResource="下载剪贴板链接"
+    static let description=IntentDescription("用户要求下载剪贴板中的链接时，打开拾流，读取分享文字并将所选媒体加入队列。返回新增任务数。")
+    static var supportedModes:IntentModes { .foreground(.immediate) }
+    @Parameter(title:"媒体类型",description:"选择静态图片、实况照片、视频或全部媒体。",default:.all) var selection:TideSelection
+    @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
+        let paste=UIPasteboard.general
+        guard let input=paste.string ?? paste.url?.absoluteString else {throw Problem("剪贴板中没有可用文字")}
+        let count=try await IntentResolver.download(input,selection:selection)
+        return .result(value:count)
+    }
+}
+
+@AppIntent(.tool)
+struct DownloadStatus:AppIntent {
+    static let title:LocalizedStringResource="查询下载进度"
+    static let description=IntentDescription("查询当前正在下载、已完成和失败的任务数，不返回链接或文案。")
+    @MainActor func perform()async throws -> some IntentResult & ReturnsValue<String> {
+        let rows=Transfers.shared.rows
+        let result=fmt("进行中 %ld，已完成 %ld，失败 %ld",rows.filter(\.active).count,
+                       rows.filter{$0.phase == .finished}.count,rows.filter{$0.phase == .failed}.count)
+        return .result(value:result)
+    }
+}
+
+@AppIntent(.tool)
+struct RetryLastDownload:AppIntent {
+    static let title:LocalizedStringResource="重试最近失败的下载"
+    static let description=IntentDescription("重试最近一项失败的下载。已有相同任务运行时跳过，返回重试数量。")
+    @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
+        let center=Transfers.shared
+        guard let failure=center.rows.first(where:{$0.phase == .failed}),
+              !center.rows.contains(where:{($0.active || ($0.phase == .finished && $0.created>failure.created)) && $0.contentIdentity==failure.contentIdentity})
+        else {return .result(value:0)}
+        center.retry(failure)
+        return .result(value:1)
     }
 }
 
@@ -79,5 +141,40 @@ struct TideShortcuts:AppShortcutsProvider {
         AppShortcut(intent:ImportLink(),phrases:["用\(.applicationName)预览链接"],shortTitle:"预览链接",systemImageName:"eye")
         AppShortcut(intent:ResolveTideLink(),phrases:["用\(.applicationName)解析链接"],shortTitle:"解析分享链接",systemImageName:"link")
         AppShortcut(intent:QueueTideMedia(),phrases:["用\(.applicationName)下载作品"],shortTitle:"下载作品媒体",systemImageName:"arrow.down.circle")
+
+        AppShortcut(intent:ClipboardDownload(),phrases:["用\(.applicationName)下载剪贴板链接"],shortTitle:"下载剪贴板链接",systemImageName:"doc.on.clipboard")
+        AppShortcut(intent:DownloadStatus(),phrases:["查看\(.applicationName)下载进度"],shortTitle:"查询下载进度",systemImageName:"list.bullet")
+        AppShortcut(intent:RetryLastDownload(),phrases:["用\(.applicationName)重试下载"],shortTitle:"重试最近失败的下载",systemImageName:"arrow.clockwise")
+    }
+}
+
+struct AutomationGuide:View {
+    var body:some View {
+        List {
+            Section("试着对 Siri 说"){
+                Text("用拾流下载剪贴板链接")
+                Text("查看拾流下载进度")
+                Text("用拾流重试下载")
+            }
+            Section("快捷指令动作"){
+                guide("预览链接","eye","打开作品，手动选择项目和规格。")
+                guide("解析分享链接","link","传入分享文字，返回文案、网址、媒体链接或 JSON。")
+                guide("下载作品媒体","arrow.down.circle","按偏好加入队列，返回新增任务数。支持只下载实况。")
+                guide("下载剪贴板链接","doc.on.clipboard","打开拾流读取链接，可能需要允许粘贴。")
+                guide("查询下载进度","list.bullet","返回进行中、已完成和失败的数量。")
+                guide("重试最近失败的下载","arrow.clockwise","仅重试最近一项失败的任务。")
+            }
+            Section {
+                ShortcutsLink()
+            } footer:{
+                Text("首次保存到相册需授权。Siri AI 功能取决于系统版本、设备、语言及地区。")
+            }
+        }.navigationTitle("Siri 与快捷指令").navigationBarTitleDisplayMode(.inline)
+    }
+    private func guide(_ title:LocalizedStringKey,_ symbol:String,_ note:LocalizedStringKey)->some View {
+        Label {VStack(alignment:.leading,spacing:4){
+            Text(title)
+            Text(note).font(.footnote).foregroundStyle(.secondary)
+        }} icon:{Image(systemName:symbol).foregroundStyle(Color.tide)}
     }
 }

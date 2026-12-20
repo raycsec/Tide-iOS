@@ -66,6 +66,12 @@ import WebKit
         let queue=Transfers.shared
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
         var lines=[String]()
+        let post=example()
+        let duplicate=Transfer(title:post.title,site:post.site,asset:post.images[0],album:false,retries:0,source:post.source)
+        let filtered=IntentResolver.unique(post.images,post:post,active:[duplicate])
+        if filtered.isEmpty && IntentResolver.unique(post.images+post.images,post:post,active:[]).count==1 {
+            lines.append("PASS: repeated automation cannot enqueue duplicate active downloads")
+        }
         if await checkPhotos() {lines.append("PASS: ImageIO native versions, AUTO, preferred format, fallback, batch and manual selection")}
         do {lines.append(try await signInFixtures())}
         catch {lines.append("Mainland sign-in test failed: "+String(describing:error))}

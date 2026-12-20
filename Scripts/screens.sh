@@ -2,7 +2,7 @@
 set -euo pipefail
 xcrun simctl list devices available --json > build/devices.json
 pick() {
-  python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; print(next(d["udid"] for rt,rows in sorted(all.items(),key=lambda kv:"iOS-27-1" not in kv[0]) for d in rows if "iOS-27" in rt and d["name"]==sys.argv[1]))' "$1"
+  python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; print(next(d["udid"] for rt,rows in sorted(all.items(),key=lambda kv:"iOS-27-3" not in kv[0]) for d in rows if "iOS-27" in rt and d["name"]==sys.argv[1]))' "$1"
 }
 PHONE=$(pick "iPhone 18 Pro")
 DUO=$(pick "iPhone Duo")
@@ -52,7 +52,8 @@ shot "$PHONE" zh-Hans dark -HistoryProbe HistoryNight
 shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
 shot "$PHONE" zh-Hans light -StorageProbe Storage
-shot "$PHONE" en dark -ConfigProbe Settings
+shot "$PHONE" zh-Hans dark -ConfigProbe Settings
+shot "$PHONE" zh-Hans light -GuideProbe Guide
 shot "$PHONE" zh-Hans light -YouTubeProbe YouTube
 xcrun simctl shutdown "$PHONE" || true
 boot "$DUO"

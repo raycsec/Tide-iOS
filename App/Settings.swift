@@ -34,6 +34,7 @@ struct Settings:View {
                     }
                 }
                 Section {
+                    NavigationLink {AutomationGuide()} label:{Label("Siri 与快捷指令",systemImage:"waveform")}
                     NavigationLink {StorageView()} label:{Label("储存空间",systemImage:"internaldrive")}
                 }
                 Section("常用") {
@@ -91,6 +92,9 @@ struct Settings:View {
                 } else if let s=login {Browser(site:s){sync(s)}}
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
+            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-GuideProbe"))){
+                NavigationStack {AutomationGuide()}
+            }
             .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-StorageProbe"))){
                 NavigationStack {StorageView()}
             }

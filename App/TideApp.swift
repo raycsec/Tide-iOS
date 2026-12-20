@@ -102,7 +102,7 @@ struct Root:View {
                 selected=sample
             }
             else if args.contains("-HistoryProbe"){tab=2}
-            else if args.contains("-ConfigProbe"){tab=3}
+            else if args.contains("-ConfigProbe") || args.contains("-GuideProbe"){tab=3}
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe"){tab=1}

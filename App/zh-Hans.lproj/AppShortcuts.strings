@@ -1,3 +1,6 @@
 "用${applicationName}预览链接" = "用${applicationName}预览链接";
 "用${applicationName}解析链接" = "用${applicationName}解析链接";
 "用${applicationName}下载作品" = "用${applicationName}下载作品";
+"用${applicationName}下载剪贴板链接" = "用${applicationName}下载剪贴板链接";
+"查看${applicationName}下载进度" = "查看${applicationName}下载进度";
+"用${applicationName}重试下载" = "用${applicationName}重试下载";
