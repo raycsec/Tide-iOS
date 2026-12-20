@@ -22,7 +22,7 @@ extension Transfer {
         var copy=asset
         copy.urls=[resultURL]
         copy.preview=asset.kind == .video ? asset.preview:resultURL
-        copy.audio=[];copy.sounds=[]
+        copy.audio=[];copy.sounds=[];copy.stream=nil
         copy.motion=asset.kind == .live ? [file("paired.mov")]:[]
         return copy
     }

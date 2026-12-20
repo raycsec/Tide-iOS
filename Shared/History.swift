@@ -42,11 +42,14 @@ enum HistoryFavorites {
     }
 }
 
-// A work offers a set of photos plus one selectable video track. Alternate
-// encodes of that track and the motion component of a Live Photo are not new items.
+// Independent web clips have separate identities. Renditions of one clip
+// and the two tracks of a Live Photo still describe one logical item.
 extension Resource {
     func historyKey(site:Site)->String {
-        if kind == .video {return "video"}
+        if kind == .video {
+            guard let group=videoGroup else{return "video"}
+            return "clip:"+Data(SHA256.hash(data:Data(group.utf8)).prefix(16)).base64EncodedString()
+        }
         let uri=photoSource ?? urls.first
         let path:String
         if !key.isEmpty {path=key}
@@ -59,7 +62,7 @@ extension Resource {
 extension Post {
     var historyKeys:Set<String> {
         var keys=Set(images.map{$0.historyKey(site:site)})
-        if !videos.isEmpty {keys.insert("video")}
+        keys.formUnion(videos.map{$0.historyKey(site:site)})
         return keys
     }
 }
@@ -81,6 +84,7 @@ extension Transfer {
             media=[String(item.w),String(item.h),item.fpsLabel,item.codec ?? "",item.tag,String(item.rate),sound].joined(separator:"-")
         } else if site == .web && item.key.isEmpty {
             media=base?.absoluteString ?? ""
+            if let stream=item.stream {media+="|"+stream.rendition}
         }
         if item.kind != .video,let format=item.codec {
             media=item.historyKey(site:site)+"|\(format)|\(item.w)x\(item.h)"

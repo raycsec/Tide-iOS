@@ -28,7 +28,7 @@ actor ForegroundPlan {
     }
 
     static func prepare(_ item:Resource,site:Site) async {
-        guard !Task.isCancelled,item.kind == .video,
+        guard !Task.isCancelled,item.kind == .video,item.stream==nil,
               (Space.defaults.object(forKey:"lanes") as? Int ?? 4)>1,
               let url=item.urls.first,canProbe(url),SizeHeader.rangeProof(url)==nil else{return}
         if let length=SizeHeader.declared(url),!SegmentPlan.eligible(length) {return}

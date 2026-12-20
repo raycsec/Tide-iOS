@@ -75,6 +75,7 @@ enum AlbumDuplicates {
             }
             fields += [String(item.w), String(item.h), item.fpsLabel, item.codec ?? "",
                        String(item.rate), item.tag]
+            if let stream=item.stream,!stream.rendition.isEmpty {fields.append(stream.rendition)}
             if let audio = item.audio.first {
                 let sound = item.sounds.first { $0.urls.contains(audio) }
                 let itag = URLComponents(url: audio, resolvingAgainstBaseURL: false)?

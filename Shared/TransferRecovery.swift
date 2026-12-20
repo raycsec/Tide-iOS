@@ -22,7 +22,7 @@ enum TransferRecovery {
         if let track=items.first(where:{$0.ownsCompanion(task)})?.companion {
             return track.generation.uuidString
         }
-        for item in items where item.urls.contains(url) {
+        for item in items where item.urls.contains(url) || item.isStream {
             if let part=item.taskIDs?.first(where:{$0.value==task.taskIdentifier})?.key {
                 return item.generation.uuidString+(part<0 ? "":":\(part)")
             }
@@ -44,6 +44,7 @@ extension Transfers {
         }) else{return nil}
         if item.ownsCompanion(task) {return item}
         let index=segment(task) ?? -1
+        if item.isStream && item.taskIDs?[index] != task.taskIdentifier {return nil}
         if let expected=item.taskIDs?[index],expected != task.taskIdentifier {return nil}
         return item
     }
@@ -94,6 +95,7 @@ extension Transfers {
                       item.taskIDs==old.taskIDs,
                       pendingValidation[item.generation]==nil else{continue}
                 if only != nil && item.lastProgressAt != old.lastProgressAt {continue}
+                if item.isStream {reconcileStream(item,held:held);continue}
                 if let plan=item.plan,plan.remaining.isEmpty {recoverAssembly(item);continue}
                 let missing=TransferRecovery.missing(in:item,held:held)
                 if !missing.isEmpty {repair(item,missing:missing)}
@@ -139,6 +141,7 @@ extension Transfers {
     private func park(_ item:Transfer,message:String){
         var t=item
         if sessions[t.session] != nil {stopTasks(t);cancelCompanion(t)}
+        if t.isStream {dropStream(t,files:false)}
         t.companion=nil
         t.phase = .paused
         t.generation=UUID()

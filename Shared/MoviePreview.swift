@@ -129,13 +129,14 @@ enum MovieFolders {
         loading=true;issue=""
         message=tr(buffer ? "正在缓存预览…":"正在载入视频…")
         let local=resource.urls.first?.isFileURL==true
-        let canBuffer = !buffer && !local
+        let canBuffer = !buffer && !local && resource.stream==nil &&
+            !(site == .web && ["webm","mkv","ts","avi","mpeg","m2ts","ogv"].contains(resource.urls.first?.pathExtension.lowercased() ?? ""))
         func failed() {
             guard self.identity==ticket else{return}
             if canBuffer {self.play(resource,site:site,buffer:true)}
             else {
                 self.stop();self.loading=false
-                self.issue=tr("预览失败，请切换清晰度或重新解析。")
+                self.issue=site == .web ? tr("当前格式无法预览，可下载后用其他播放器打开。"):tr("预览失败，请切换清晰度或重新解析。")
             }
         }
         if canBuffer {
@@ -149,7 +150,15 @@ enum MovieFolders {
                 let source:AVAsset
                 guard let u=resource.urls.first else{throw Problem("视频无法读取。")}
                 if local {source=AVURLAsset(url:u)}
-                else if buffer {
+                else if let stream=resource.stream {
+                    if stream.kind == .hls {
+                        source=AVURLAsset(url:stream.audio==nil ? u:stream.master ?? u)
+                    }else{
+                        let dir=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
+                        MovieFolders.reserve(dir);scratch=dir
+                        source=try await StreamPreview.dash(resource,folder:dir,session:connection)
+                    }
+                }else if buffer {
                     let dir=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
                     MovieFolders.reserve(dir)
                     scratch=dir
@@ -190,6 +199,10 @@ enum MovieFolders {
                 }
                 guard !Task.isCancelled,self.identity==ticket else{return}
                 let item=AVPlayerItem(asset:source)
+                if resource.stream?.kind == .hls {
+                    item.preferredPeakBitRate=Double(max(0,resource.rate))
+                    if resource.w>0,resource.h>0 {item.preferredMaximumResolution=CGSize(width:resource.w,height:resource.h)}
+                }
                 self.observation=item.observe(\.status,options:[.initial,.new]){[weak self] item,_ in
                     let status=item.status
                     Task { @MainActor in

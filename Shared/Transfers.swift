@@ -67,7 +67,10 @@ struct Transfer:Identifiable,Codable {
     var fileExt="jpg"
     var folder:URL {Space.root.appendingPathComponent(id.uuidString,isDirectory:true)}
     func file(_ s:String)->URL {folder.appendingPathComponent(s)}
-    var primary:URL {file(asset.kind == .video ? "video.mp4":"image."+fileExt)}
+    var primary:URL {
+        let videoType=WebLink.movies.contains(fileExt) ? fileExt:"mp4"
+        return file(asset.kind == .video ? "video."+videoType:"image."+fileExt)
+    }
     var secondary:URL {file(asset.kind == .live ? "motion.mp4":"audio.m4a")}
     var resultURL:URL {asset.kind == .live ? file("paired."+fileExt):asset.audio.isEmpty ? primary:file("merged.mov")}
     var urls:[URL] {isSecond ? (asset.kind == .live ? asset.motion:asset.audio) : asset.urls}
@@ -98,6 +101,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     var callbacks=[String:[()->Void]]()
     var processing=Set<UUID>()
     var joining=Set<UUID>()
+    var streamWork=[UUID:StreamWork]()
+    var streamLoaders=[UUID:Task<Void,Never>]()
     var pendingValidation=[UUID:String]()
     var recoveryChecks=Set<String>()
     var checkAgain=Set<String>()
@@ -183,7 +188,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             suspendPausedTasks(in:name)
         }
         for item in rows where item.phase == .processing && !processing.contains(item.id) && !joining.contains(item.id) && (item.session==Space.own || callbacks[item.session] != nil) {
-            if item.plan != nil {recoverAssembly(item)} else {finish(item)}
+            if item.isStream {recoverStream(item)}
+            else if item.plan != nil {recoverAssembly(item)} else {finish(item)}
         }
         #if MAIN_APP
         // The extension owns its session until iOS explicitly hands us its events.
@@ -275,6 +281,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
     }
     func start(_ source:Transfer) {
+        if source.isStream {startStream(source);return}
         var item=source
         let index=max(0,item.attempt-item.retries)
         guard index<item.urls.count else{fail(item,"资源不可用，请重新解析。");return}
@@ -310,6 +317,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
         guard var item=row(downloadTask,in:session) else{return}
+        if item.isStream {
+            streamProgress(item,task:downloadTask,bytes:totalBytesWritten,expected:totalBytesExpectedToWrite)
+            return
+        }
         if let part=segment(downloadTask),item.plan != nil,
            let http=downloadTask.response as? HTTPURLResponse,
            http.statusCode != 206 || totalBytesWritten==bytesWritten,
@@ -324,6 +335,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL) {
         guard var item=row(downloadTask,in:session) else{return}
         sessionResets.remove(item.session)
+        if item.isStream {receiveStream(item,task:downloadTask,file:location);return}
         let http=downloadTask.response as? HTTPURLResponse
         let code=http?.statusCode ?? 0
         let mime=http?.mimeType ?? ""
@@ -352,6 +364,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             invalid(TransferIssue.http(code));return
         }
         if !partner && !item.isSecond && item.asset.kind != .video {
+            if item.site == .web,mime.lowercased()=="image/svg+xml",let prefix=try? StreamFiles.prefix(location),
+               String(decoding:prefix,as:UTF8.self).range(of:#"(?i)<svg[\s>]"#,options:.regularExpression) != nil {
+                item.fileExt="svg";item.asset.codec="SVG"
+            }else{
             guard let img=CGImageSourceCreateWithURL(location as CFURL,nil),CGImageSourceGetCount(img)>0,
                   let type=CGImageSourceGetType(img) as String? else {invalid("图片解码失败。");return}
             let ext=UTType(type)?.preferredFilenameExtension ?? ""
@@ -361,6 +377,13 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 item.asset.w=info[kCGImagePropertyPixelWidth] as? Int ?? item.asset.w
                 item.asset.h=info[kCGImagePropertyPixelHeight] as? Int ?? item.asset.h
             }
+            }
+        } else if item.site == .web && item.asset.kind == .video && !item.dual {
+            guard let data=try? StreamFiles.prefix(location),
+                  let ext=StreamFiles.originalType(data,from:http?.url,mime:mime) else{
+                invalid("平台未返回可保存的媒体文件。");return
+            }
+            item.fileExt=ext
         } else {
             guard let h=try? FileHandle(forReadingFrom:location) else{invalid("视频无法读取。");return}
             let data=(try? h.read(upToCount:128)) ?? Data()
@@ -393,6 +416,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
         guard var item=row(task,in:session) else{return}
         if let e {item.responseIssueCode=(e as? URLError)?.code.rawValue}
+        if item.isStream {
+            if let error=e,let index=segment(task),item.taskIDs?[index]==task.taskIdentifier {
+                streamFailed(item,index:index,reason:TransferIssue.network(error),code:item.responseIssueCode)
+            }
+            return
+        }
         if item.ownsCompanion(task) {
             if let e {companionFailed(item,reason:TransferIssue.network(e),network:e as? URLError)}
             return
@@ -519,6 +548,13 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         ContinuedDownloads.shared.track([t])
         #endif
         beginActivity(t.title)
+        if t.isStream && !FileManager.default.fileExists(atPath:t.primary.path) {
+            if [401,403,404,410].contains(t.responseIssueCode ?? 0) ||
+                t.message==tr(StreamIssue.failed.rawValue) || t.message==tr(StreamIssue.malformed.rawValue){
+                dropStream(t,files:true)
+            }
+            t.attempt=0;startStream(t);return
+        }
         if t.plan != nil && t.phase == .failed {
             if t.attempt<=t.retries {t.attempt=0}
             restoreParts(t)
@@ -536,6 +572,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
               t.canPause || t.canResume || t.phase == .waiting else{return}
         stopTasks(t)
+        if t.isStream {dropStream(t,files:true)}
         cancelCompanion(t)
         clearParts(t)
         t.plan=nil;t.companion=nil;t.phase = .cancelled;t.message=tr("已停止");put(t)
@@ -545,6 +582,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             $0.id==item.id && $0.generation==item.generation && !$0.active
         }) else{return}
         if item.canResume {stopTasks(item);cancelCompanion(item)}
+        if item.isStream {dropStream(item,files:false)}
         PhotoIndex.preserveBeforeRemoval(item)
         try? FileManager.default.removeItem(at:item.folder)
         rows.removeAll{$0.id==item.id}

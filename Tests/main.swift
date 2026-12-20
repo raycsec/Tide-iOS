@@ -179,3 +179,5 @@ let odd:Object=["fps":"47.952 fps"]
 precondition(ratio.frames==faster.fps && odd.frames==47.952)
 precondition(RetryPolicy.count(16)==9 && RetryPolicy.count(-1)==0 && RetryPolicy.count(2)==2)
 print("PASS: AUTO, 16K, portrait fallback, fractional frame rates and up to nine retries")
+
+try WebTest.run()

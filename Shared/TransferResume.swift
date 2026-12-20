@@ -14,6 +14,12 @@ extension Transfers {
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation && $0.canPause}) else{return}
         t.phase = .paused
         t.message=tr("已暂停")
+        if t.isStream {
+            stopTasks(t)
+            dropStream(t,files:false)
+            t.generation=UUID();t.taskIDs=nil
+            put(t);return
+        }
         if t.plan != nil {
             // Invalidating the generation discards late completions from old parts.
             stopTasks(t)
@@ -51,6 +57,7 @@ extension Transfers {
         ContinuedDownloads.shared.track([t])
         #endif
         beginActivity(t.title)
+        if t.isStream {t.session=Space.own;startStream(t);return}
         if t.plan != nil {
             t.session=Space.own
             restoreParts(t)

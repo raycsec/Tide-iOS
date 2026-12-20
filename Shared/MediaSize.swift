@@ -3,7 +3,7 @@ import SwiftUI
 
 extension Resource {
     var fileComponents:[URL] {
-        [urls.first,audio.first,motion.first].compactMap{$0}
+        stream == nil ? [urls.first,audio.first,motion.first].compactMap{$0}:[]
     }
 }
 actor MediaSize {

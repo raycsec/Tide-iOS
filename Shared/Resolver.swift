@@ -52,6 +52,9 @@ struct Resource: Codable, Identifiable, Hashable {
     var tag:String=""
     var key:String=""
     var photoSource:URL?=nil
+    var origin:WebOrigin?
+    var videoGroup:String?
+    var stream:StreamRef?
     var resolution:String {w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? tr("源文件") : tr(tag)}
     var quality:String {
         let extra=[tag==resolution ? "" : tr(tag), fpsLabel,codec ?? "",rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000):""].filter{!$0.isEmpty}.joined(separator:" · ")
@@ -75,9 +78,10 @@ struct Post:Identifiable,Codable {
     var videos:[Resource]=[]
     var warning:String?=nil
     var avatar:URL?=nil
+    var webScan:WebSummary?
     var caption:String {(!text.isEmpty && text.hasPrefix(title)) ? text : [title,text].filter{!$0.isEmpty}.joined(separator:"\n\n")}
     var cover:URL? {images.first?.thumb ?? videos.first?.thumb}
-    var summary:String { [images.isEmpty ? "" : fmt("%ld 张图片",images.count),videos.isEmpty ? "" : tr("视频"),text.isEmpty ? "" : tr("文案")].filter{!$0.isEmpty}.joined(separator:" · ") }
+    var summary:String { [images.isEmpty ? "" : fmt("%ld 张图片",images.count),videos.isEmpty ? "" : clipGroups.count>1 ? fmt("%ld 段视频",clipGroups.count):tr("视频"),text.isEmpty ? "" : tr("文案")].filter{!$0.isEmpty}.joined(separator:" · ") }
 }
 extension String {
     func hits(_ regex:String,group:Int=1)->[String] {
@@ -150,7 +154,7 @@ enum Resolver {
     static let desktop="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
     static func link(_ text:String)->URL? {
         let input=String(text.prefix(65536)).replacingOccurrences(of:#"(?i)(?<![a-z0-9_./:@-])((?:(?:www|m)\.)?(?:youtube\.com|youtu\.be|xhslink\.com|xiaohongshu\.com|rednote\.com|bilibili\.com|b23\.tv|douyin\.com|v\.douyin\.com|weibo\.com)/)"#,with:"https://$1",options:.regularExpression)
-        let links=input.hits(#"(?i)(https?://[a-z0-9._~-]+(?::\d+)?(?:/[a-z0-9_./?%&=+#~:@!$*'()-]*)?)"#)
+        let links=input.hits(#"(?i)(https?://[a-z0-9._~-]+(?::\d+)?(?:[/?][a-z0-9_./?%&=+#~:@!$*'(),;\[\]\p{L}\p{M}-]*)?)"#)
             .compactMap{$0.trimmingCharacters(in:CharacterSet(charactersIn:".!')")).address}
         return links.first{Site.detect($0) != .web} ?? links.first
     }
@@ -194,7 +198,8 @@ enum Resolver {
             do {
                 var post=try await load(u)
                 post.images=post.images.filter{!$0.urls.isEmpty}
-                post.videos=post.videos.filter{!$0.urls.isEmpty}.sorted(by:VideoProfile.higher)
+                post.videos=post.videos.filter{!$0.urls.isEmpty}
+                if post.site != .web {post.videos.sort(by:VideoProfile.higher)}
                 guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty || post.warning != nil else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
                 if post.title.isEmpty {post.title=String(post.text.prefix(36))}
                 if post.title.isEmpty {post.title=post.site.label+tr("作品")}
@@ -208,19 +213,21 @@ enum Resolver {
     }
     static func load(_ u:URL) async throws -> Post {
         let site=Site.detect(u)
-        switch u.pathExtension.lowercased(){
-        case "mp4","m4v","mov":return Post(source:u,site:site,title:u.lastPathComponent,videos:[Resource(kind:.video,urls:[u])])
-        case "jpeg","jpg","png","heic","webp","gif","avif":return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[u])])
-        default:break
-        }
+        let suffix=WebLink.suffix(u)
+        if WebLink.movies.contains(suffix) {return Post(source:u,site:site,title:u.lastPathComponent,videos:[Resource(kind:.video,urls:[u],tag:suffix.uppercased())])}
+        if WebLink.photos.contains(suffix) {return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[u])])}
         if site == .youtube {return try await YouTubeSource.resolve(u)}
         let page:Page
-        do {page=try await fetch(u,site:site)}
+        do {
+            if site == .web {page=try await WebNetwork.read(u,limit:6*1024*1024,timeout:15)}
+            else {page=try await fetch(u,site:site)}
+        }
         catch {
             if site == .bili && u.path.contains("/video/") {return try await bilibili(Page(url:u,body:""))}
             if site == .douyin && (u.path.contains("/video/") || u.path.contains("/note/")) {page=Page(url:u,body:"")}
             else {throw error}
         }
+        if site == .web,WebLink.stream(page.url,type:page.mime) != nil {return try await ExpandedWeb.resolve(page)}
         if page.mime.hasPrefix("video/"){return Post(source:u,site:site,title:u.lastPathComponent,videos:[Resource(kind:.video,urls:[page.url])])}
         if page.mime.hasPrefix("image/"){return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[page.url])])}
         let dest=Site.detect(page.url)
@@ -247,9 +254,10 @@ enum Resolver {
                let a=URL(string:"https://m.weibo.cn/statuses/show?id="+code),
                let reply=try? await fetch(a,site:.weibo),let post=weibo(reply.json.obj("data"),url:page.url){return post}
         case .youtube:return try YouTubeSource.extract(page)
-        case .web:break
+        case .web:return try await ExpandedWeb.resolve(page)
         }
-        return ExpandedWeb.extract(page,site:platform)
+        // Site-specific login walls must not become a gallery of site chrome.
+        return generic(page,site:platform)
     }
     static func state(_ s:String,_ marker:String)->Object {
         guard let rg=s.range(of:marker),let start=s[rg.upperBound...].firstIndex(of:"{") else{return [:]}

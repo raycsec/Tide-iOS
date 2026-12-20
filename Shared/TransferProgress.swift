@@ -129,7 +129,9 @@ extension Transfers {
                     for case let task as URLSessionDownloadTask in tasks where task.state == .running {
                         guard let item=self.row(task,in:channel),ids.contains(item.id),
                               task.response is HTTPURLResponse else{continue}
-                        self.reportBytes(item,task:task,written:task.countOfBytesReceived,expected:task.countOfBytesExpectedToReceive)
+                        if item.isStream {
+                            self.streamProgress(item,task:task,bytes:task.countOfBytesReceived,expected:task.countOfBytesExpectedToReceive)
+                        }else{self.reportBytes(item,task:task,written:task.countOfBytesReceived,expected:task.countOfBytesExpectedToReceive)}
                     }
                 }
             }

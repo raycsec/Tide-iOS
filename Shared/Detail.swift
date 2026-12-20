@@ -4,8 +4,25 @@ import AVKit
 import ImageIO
 
 struct Detail:View {
-    let post:Post
+    private let original:Post
     let center:Transfers
+    @State private var updated:Post?
+    @State private var imageSource:WebOrigin?
+    @State private var webBusy=false
+    @State private var webClips=ClipSelection()
+    @State private var gallery=[Resource]()
+    var post:Post {updated ?? original}
+    private var usesWebClips:Bool {post.site == .web && (post.videos.first?.videoGroup != nil || post.videos.first?.stream != nil)}
+    private var visiblePhotos:[Resource] {
+        guard let imageSource else{return post.images}
+        return post.images.filter{$0.origin==imageSource}
+    }
+    init(post:Post,center:Transfers,shareClose:(()->Void)?=nil,history:HistoryEntry?=nil,
+         historyPending:Bool=false,historyError:String="",onSubmit:@escaping([UUID])->Void){
+        self.original=post;self.center=center;self.shareClose=shareClose
+        self.history=history;self.historyPending=historyPending;self.historyError=historyError
+        self.onSubmit=onSubmit
+    }
     var shareClose:(()->Void)?=nil
     var history:HistoryEntry?=nil
     var historyPending=false
@@ -65,7 +82,8 @@ struct Detail:View {
             if !v.motion.isEmpty {item.kind = .live}
             return item
         }
-        if movie,var video=current {
+        if usesWebClips {list+=webClips.items(post.clipGroups)}
+        else if movie,var video=current {
             if video.sounds.indices.contains(audioIndex){video.audio=video.sounds[audioIndex].urls}
             list.append(video)
         }
@@ -119,6 +137,10 @@ struct Detail:View {
                     if !historyError.isEmpty {Text(historyError).font(.footnote).foregroundStyle(.secondary)}
                 }
                 #endif
+                if let summary=post.webScan {
+                    WebTools(post:post,info:summary,busy:$webBusy,apply:acceptWebUpdate,automatic:history==nil)
+                        .disabled(saving || historyPending)
+                }
                 if let warning=post.warning {
                     Label(warning,systemImage:"info.circle").font(.footnote).foregroundStyle(.secondary)
                     if post.site == .youtube {
@@ -137,6 +159,23 @@ struct Detail:View {
                 dock.padding(.bottom,viewport.safeAreaInsets.bottom>0 ? 0:8)
             }
         }
+    }
+    private func acceptWebUpdate(_ value:Post){
+        let ids=Set(value.images.map(\.id))
+        picked.formIntersection(ids)
+        if let imageSource,!value.images.contains(where:{$0.origin==imageSource}) {self.imageSource=nil}
+        webClips.selected.formIntersection(value.clipGroups.map(\.id))
+        if !usesWebClips && movie,let video=current,let group=video.videoGroup {
+            webClips.selected.insert(group)
+        }
+        for item in value.images {
+            if let list=versions[item.id],!list.isEmpty {
+                versions[item.id]=list.filter{item.urls.contains($0.url)}
+            }
+            if let chosen=overrides[item.id],!item.urls.contains(chosen){overrides[item.id]=nil}
+        }
+        updated=value
+        (history?.record ?? HistoryItem(value)).updateSnapshot(value)
     }
     var body:some View {
         GeometryReader {viewport in content(in:viewport)}
@@ -189,8 +228,11 @@ struct Detail:View {
             videoIndex=VideoProfile.index(post.videos,limit:maxEdge) ?? 0
         }
         .fullScreenCover(isPresented:$viewer) {
-            PhotoViewer(items:post.images.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options)
-                .task(id:position){if post.images.indices.contains(position){await measure(post.images[position])}}
+            let snapshot=gallery.isEmpty ? post.images:gallery
+            if !snapshot.isEmpty {
+                PhotoViewer(items:snapshot.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options)
+                    .task(id:position){if snapshot.indices.contains(position){await measure(snapshot[position])}}
+            }
         }
         .sheet(item:$specifying){item in options(item)}
         .sheet(isPresented:$tracks){trackSheet}
@@ -200,17 +242,40 @@ struct Detail:View {
         .sheet(item:$playing){resource in MoviePreview(resource:resource,site:post.site).presentationSizing(.page)}
     }
     var imagesSection:some View {
-        VStack(alignment:.leading,spacing:12){
+        let photos=visiblePhotos
+        let ids=Set(photos.map(\.id))
+        let marked=picked.intersection(ids).count
+        return VStack(alignment:.leading,spacing:12){
             HStack{
                 Text("图片").font(.headline)
-                Text("\(picked.count) / \(post.images.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text("\(marked) / \(photos.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
-                if post.images.count==1,let pic=post.images.first,
+                if post.webScan != nil && post.images.count>1 {
+                    Menu {
+                        Button {imageSource=nil} label:{
+                            Label("全部图片",systemImage:imageSource==nil ? "checkmark":"photo.on.rectangle")
+                        }
+                        ForEach(WebOrigin.allCases,id:\.self){group in
+                            let count=post.images.lazy.filter{$0.origin==group}.count
+                            if count>0 {
+                                Button {imageSource=group} label:{
+                                    Label(group.label+" · \(count)",systemImage:imageSource==group ? "checkmark":"photo")
+                                }
+                            }
+                        }
+                    } label:{
+                        Label(imageSource?.label ?? tr("筛选"),systemImage:"line.3.horizontal.decrease.circle")
+                            .font(.subheadline).lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                }
+                if post.images.count==1,let pic=photos.first,
                    let u=adjusted(pic).urls.first {CopyLinkButton(url:u)}
-                Button(picked.count==post.images.count ? tr("取消全选"):tr("全选")){picked=picked.count==post.images.count ? []:Set(post.images.map(\.id))}
-            }
-            LazyVGrid(columns:post.images.count==1 ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum:142,maximum:320),spacing:12)],spacing:12){
-                ForEach(Array(post.images.enumerated()),id:\.element.id){i,pic in
+                Button(marked==photos.count ? tr("取消全选"):tr("全选")){
+                    if marked==photos.count {picked.subtract(ids)}else{picked.formUnion(ids)}
+                }
+            }.frame(minHeight:36)
+            LazyVGrid(columns:photos.count==1 ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum:142,maximum:320),spacing:12)],spacing:12){
+                ForEach(photos.enumerated(),id:\.element.id){i,pic in
                     imageCell(pic,number:i)
                 }
             }
@@ -228,7 +293,7 @@ struct Detail:View {
                     Text(chosen.resolution)
                 }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom)).allowsHitTesting(false)
             }
-            .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{position=i;viewer=true}
+            .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{gallery=visiblePhotos;position=i;viewer=true}
             .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.accessibilityLabel("选择图片 \(i+1)")}
             .task{await measure(pic)}
         HStack(spacing:3){
@@ -253,7 +318,16 @@ struct Detail:View {
         Image(systemName:on ? "checkmark.circle.fill":"circle").font(.system(size:27,weight:.medium)).symbolRenderingMode(.palette).foregroundStyle(.white,on ? Color.tide:Color.clear).background(.black.opacity(0.25),in:.circle).frame(width:46,height:46)
     }
     func toggle(_ item:Resource) {if picked.contains(item.id){picked.remove(item.id)}else{picked.insert(item.id)}}
-    func videoSection(_ v:Resource)->some View {
+    @ViewBuilder private func videoSection(_ v:Resource)->some View {
+        if usesWebClips {
+            WebMovies(groups:post.clipGroups,selection:$webClips){video in
+                let key=Transfer(title:post.title,site:post.site,asset:video,album:false,retries:0,source:post.source).contentIdentity
+                let local=center.rows.first{$0.phase == .finished && $0.contentIdentity==key && FileManager.default.fileExists(atPath:$0.resultURL.path)}
+                playing=local?.localPreview ?? video
+            }
+        }else{platformVideo(v)}
+    }
+    private func platformVideo(_ v:Resource)->some View {
         VStack(alignment:.leading,spacing:12) {
             HStack{Text("视频").font(.headline);Spacer();if let u=v.urls.first {CopyLinkButton(url:u)};Button(movie ? tr("取消选择"):tr("选择视频")){movie.toggle()}}
             Color.clear.aspectRatio(1.65,contentMode:.fit)
@@ -299,7 +373,7 @@ struct Detail:View {
         }.frame(maxWidth:.infinity,alignment:.leading).panel()
     }
     func copy(_ s:String){UIPasteboard.general.string=s;notice=tr("文案已复制")}
-    var selectionCount:Int {picked.count+(movie ? 1:0)}
+    var selectionCount:Int {picked.count+(usesWebClips ? webClips.selected.count:(movie ? 1:0))}
     var dock:some View {
         let layout=typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing:8)):AnyLayout(HStackLayout(spacing:12))
         return VStack(spacing:4){
@@ -309,16 +383,19 @@ struct Detail:View {
             }
             layout {
                 Button {
-                    picked=Set(post.images.map(\.id));movie=current != nil;submit()
+                    picked=Set(visiblePhotos.map(\.id))
+                    if usesWebClips {webClips.selected=imageSource==nil ? Set(post.clipGroups.map(\.id)):[]}
+                    else {movie=current != nil && imageSource==nil}
+                    submit()
                 } label:{
-                    Text("全部下载").frame(maxWidth:.infinity)
+                    Text(imageSource==nil ? tr("全部下载"):tr("下载此类")).frame(maxWidth:.infinity)
                 }.buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
                 Button {submit()} label:{
                     HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && withText ? "doc.on.doc":"arrow.down.to.line")}
                         Text(selectionCount==0 ? (withText ? tr("复制文案"):tr("请选择内容")):fmt("下载 %ld 项",selectionCount)).bold()}
                         .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
                 }.buttonStyle(.glassProminent).tint(.action).disabled(selectionCount==0 && !withText)
-            }.controlSize(.large).disabled(saving)
+            }.controlSize(.large).disabled(saving || webBusy)
         }.padding(.top,4).padding(.horizontal,16).frame(maxWidth:620)
         .confirmationDialog(
             Text(pending?.needsLocalConsent == true ? tr("没有相册写入权限") : fmt("相册中已有 %ld 项",pending?.batch.duplicateCount ?? 0)),

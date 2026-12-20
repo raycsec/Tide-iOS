@@ -11,8 +11,8 @@ enum ShortcutMedia {
                 (kind=="live" && image.kind == .live) {picked.append(image)}
         }
         if kind=="video" || kind=="all" {
-            if let index=VideoProfile.index(post.videos,limit:videoLimit) {
-                var video=post.videos[index]
+            for clip in post.clipGroups {
+                guard var video=clip.preferred(limit:videoLimit) else{continue}
                 if let sound=video.sounds.first {video.audio=sound.urls}
                 picked.append(video)
             }
