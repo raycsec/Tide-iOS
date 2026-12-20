@@ -10,12 +10,41 @@ extension Color {
         })
     }
     static let tide=adaptive(0x37677F,0xACCDDC)
+    // Accent text sits on a card, while the switch track sits under a white thumb.
+    static let switchTrack=adaptive(0x007DBA,0x008FC5)
+    static let strongSwitchTrack=adaptive(0x006899,0x007DBA)
     static let canvas=adaptive(0xF4F6F9,0x0F131A)
     static let surface=adaptive(0xFFFFFF,0x1C232C)
     static let well=adaptive(0xF0F4F7,0x29323D)
     static let action=adaptive(0xDDEBF2,0x354957)
     static let onAction=adaptive(0x21495F,0xD4EFFA)
     static let downloadComplete=adaptive(0x1D684F,0x8ADCB7)
+}
+struct TideToggle:View {
+    let title:LocalizedStringKey
+    @Binding var isOn:Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
+
+    init(_ title:LocalizedStringKey,isOn:Binding<Bool>){
+        self.title=title
+        self._isOn=isOn
+    }
+    var body:some View {
+        Toggle(isOn:$isOn) {
+            HStack(spacing:8) {
+                Text(title)
+                if differentiate || contrast == .increased {
+                    Spacer(minLength:0)
+                    Text(isOn ? tr("已开启"):tr("已关闭"))
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .toggleStyle(.switch)
+        .tint(contrast == .increased ? Color.strongSwitchTrack:Color.switchTrack)
+    }
 }
 struct TideBackground:View {
     var body:some View { Color.canvas.ignoresSafeArea() }

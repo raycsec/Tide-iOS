@@ -253,7 +253,7 @@ struct Detail:View {
                 if !post.text.isEmpty {Button("仅正文"){copy(post.text)}}
             }label:{Label("复制",systemImage:"doc.on.doc")}}
             if !post.text.isEmpty {Text(post.text).font(.subheadline).lineSpacing(4).textSelection(.enabled)}
-            Toggle("下载时复制文案",isOn:$withText).font(.subheadline)
+            TideToggle("下载时复制文案",isOn:$withText).font(.subheadline)
         }.frame(maxWidth:.infinity,alignment:.leading).panel()
     }
     func copy(_ s:String){UIPasteboard.general.string=s;notice=tr("文案已复制")}

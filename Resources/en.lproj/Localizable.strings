@@ -71,6 +71,8 @@
 "当前签名未配置 App 群组，请保持窗口打开。" = "App Groups unavailable. Keep this window open.";
 "正在读取分享内容…" = "Reading shared content…";
 "关闭" = "Close";
+"已开启" = "On";
+"已关闭" = "Off";
 "分享内容里没有可识别的链接。" = "No link found in shared content.";
 "预览" = "Preview";
 "取消全选" = "Deselect all";

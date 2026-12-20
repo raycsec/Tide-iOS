@@ -11,7 +11,7 @@ concurrency:
 jobs:
   ios:
     runs-on: xcode-27
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     steps:
@@ -36,7 +36,7 @@ jobs:
           path: out/Tide.ipa
           retention-days: 14
       - name: Check simulator, Live Photo and URLSession
-        timeout-minutes: 13
+        timeout-minutes: 24
         run: bash Scripts/screens.sh
       - uses: actions/upload-artifact@v6
         if: always() && hashFiles('out/Tide.ipa') != ''

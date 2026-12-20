@@ -53,18 +53,20 @@ shot "$PHONE" zh-Hans light -URLProbe Tide
 data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
-shot "$PHONE" zh-Hans dark -HomeProbe Night
-shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
-shot "$PHONE" zh-Hans light -PreviewProbe Preview
-shot "$PHONE" zh-Hans dark -FormatsProbe Formats
-shot "$PHONE" zh-Hans light -PhotoProbe PhotoOptions
-shot "$PHONE" zh-Hans light -HistoryProbe History
-shot "$PHONE" zh-Hans dark -HistoryProbe HistoryNight
-shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
-shot "$PHONE" zh-Hans dark -DetailProbe Detail
-shot "$PHONE" zh-Hans light -StorageProbe Storage
 shot "$PHONE" zh-Hans dark -ConfigProbe Settings
-shot "$PHONE" zh-Hans dark -AccessProbe Permissions
+# Keep the same selection while the OS switches display and contrast modes.
+if xcrun simctl ui "$PHONE" increase_contrast enabled; then
+  sleep 2
+  xcrun simctl io "$PHONE" screenshot out/SettingsContrast.png
+  xcrun simctl ui "$PHONE" appearance light
+  sleep 2
+  xcrun simctl io "$PHONE" screenshot out/SettingsLightContrast.png
+  xcrun simctl ui "$PHONE" increase_contrast disabled
+fi
+xcrun simctl ui "$PHONE" appearance light
+sleep 2
+xcrun simctl io "$PHONE" screenshot out/SettingsLight.png
+shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans dark -PrefsProbe Preferences
 shot "$PHONE" zh-Hans dark -AboutProbe About
 shot "$PHONE" zh-Hans light -GuideProbe Guide
@@ -72,6 +74,16 @@ shot "$PHONE" zh-Hans dark -GuideProbe GuideNight
 shot "$PHONE" zh-Hans dark -DuplicateProbe Duplicates
 shot "$PHONE" zh-Hans dark -AccountProbe Account
 shot "$PHONE" zh-Hans light -YouTubeProbe YouTube
+shot "$PHONE" zh-Hans dark -AccessProbe Permissions
+shot "$PHONE" zh-Hans dark -HomeProbe Night
+shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
+shot "$PHONE" zh-Hans light -PreviewProbe Preview
+shot "$PHONE" zh-Hans dark -FormatsProbe Formats
+shot "$PHONE" zh-Hans light -PhotoProbe PhotoOptions
+shot "$PHONE" zh-Hans light -HistoryProbe History
+shot "$PHONE" zh-Hans dark -HistoryProbe HistoryNight
+shot "$PHONE" zh-Hans dark -DetailProbe Detail
+shot "$PHONE" zh-Hans light -StorageProbe Storage
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
 xcrun simctl privacy "$PHONE" reset photos "$bundle"

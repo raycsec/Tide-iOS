@@ -39,10 +39,10 @@ struct Settings:View {
                     NavigationLink {PermissionsView()} label:{Label("权限管理",systemImage:"hand.raised")}
                 }
                 Section("常用") {
-                    Toggle("剪贴板识别",isOn:$clip)
-                    Toggle("保存到相册",isOn:$album)
-                    Toggle("实时活动",isOn:$activity)
-                    Toggle("默认勾选文案",isOn:$copy)
+                    TideToggle("剪贴板识别",isOn:$clip)
+                    TideToggle("保存到相册",isOn:$album)
+                    TideToggle("实时活动",isOn:$activity)
+                    TideToggle("默认勾选文案",isOn:$copy)
                 }
                 downloadPreferences
                 Section {
