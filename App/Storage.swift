@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Photos
 
 struct DiskReport:Sendable {
     var bundle:Int64=0
@@ -93,6 +94,9 @@ enum LocalStorage {
     }
 }
 struct StorageView:View {
+    @State private var library:PhotoIndex.Totals?
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
     @State private var snapshot:DiskReport?
     @State private var confirm=false
     @State private var working=false
@@ -110,11 +114,12 @@ struct StorageView:View {
                         Text(fmt("设备可用空间 %@",DiskReport.bytes(r.deviceFree))).font(.footnote).foregroundStyle(.secondary)
                     }.padding(.vertical,6)
                     amount("应用程序","app",r.bundle)
-                    amount("下载文件","arrow.down.circle",r.downloads)
+                    amount("本机下载文件","arrow.down.circle",r.downloads)
                     amount("图片与视频缓存","photo.on.rectangle",r.previews)
                     amount("网络缓存","network",r.network)
                     amount("历史与其他数据","clock",r.other)
                 }header:{Text("应用占用")}
+                gallery
                 Section{
                     Button(role:.destructive){confirm=true}label:{
                         HStack{
@@ -130,6 +135,7 @@ struct StorageView:View {
             }else{ProgressView("正在统计…")}
         }.navigationTitle("储存空间").navigationBarTitleDisplayMode(.inline)
         .task{await reload()}
+        .onChange(of:phase){_,next in if next == .active {Task{await reload()}}}
         .refreshable{await reload()}
         .confirmationDialog("清除缓存？",isPresented:$confirm,titleVisibility:.visible){
             Button("清除缓存",role:.destructive){
@@ -143,7 +149,35 @@ struct StorageView:View {
             }
         }
     }
-    func reload()async {snapshot=await Task.detached(priority:.utility){LocalStorage.report()}.value}
+    @ViewBuilder var gallery:some View {
+        Section {
+            if let library=library {
+                if library.access == .authorized || library.access == .limited {
+                    LabeledContent("图库中仍存在",value:fmt("%ld 项",library.visible))
+                    LabeledContent("已核实的文件大小",value:library.unknownSize>0 && library.bytes==0 ? tr("未知"):DiskReport.bytes(library.bytes))
+                    let unavailable=library.uncertain+library.old
+                    if unavailable>0 {LabeledContent("无法核实",value:fmt("%ld 项",unavailable))}
+                    if library.unknownSize>0 {LabeledContent("大小未知",value:fmt("%ld 项",library.unknownSize))}
+                }else{
+                    LabeledContent("相册下载内容",value:tr("无法核实"))
+                    Button("允许核对相册"){
+                        Task{
+                            if library.access == .notDetermined {_ = await PHPhotoLibrary.requestAuthorization(for:.readWrite);await reload()}
+                            else if let u=URL(string:UIApplication.openSettingsURLString){openURL(u)}
+                        }
+                    }
+                }
+            }else{ProgressView()}
+        }header:{Text("系统相册")}footer:{
+            Text("仅核对由拾流存入且仍可访问的相册资源，不计入 App 占用。旧记录或权限受限的项目可能无法核实。")
+        }
+    }
+    func reload()async {
+        async let files=Task.detached(priority:.utility){LocalStorage.report()}.value
+        async let photos=Task.detached(priority:.utility){PhotoIndex.inspect()}.value
+        snapshot=await files
+        library=await photos
+    }
     func amount(_ title:LocalizedStringKey,_ symbol:String,_ size:Int64)->some View {
         LabeledContent{Text(DiskReport.bytes(size)).monospacedDigit()}label:{Label(title,systemImage:symbol)}
     }

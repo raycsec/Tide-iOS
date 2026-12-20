@@ -1,2 +1,3 @@
 "CFBundleDisplayName" = "Tide";
 "NSPhotoLibraryAddUsageDescription" = "Add selected images and videos to Photos.";
+"NSPhotoLibraryUsageDescription" = "Check which photos and videos saved by Tide are still in Photos and report their size.";

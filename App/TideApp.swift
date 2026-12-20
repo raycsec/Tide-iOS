@@ -265,11 +265,23 @@ struct Root:View {
         }
     }
 }
+private struct ShareFiles:Identifiable {
+    let id=UUID()
+    let files:[URL]
+}
+private struct SystemShare:UIViewControllerRepresentable {
+    let files:[URL]
+    func makeUIViewController(context:Context)->UIActivityViewController {
+        UIActivityViewController(activityItems:files,applicationActivities:nil)
+    }
+    func updateUIViewController(_ controller:UIActivityViewController,context:Context){}
+}
 struct QueueView:View {
     @ObservedObject var center:Transfers
     @State private var remove:Transfer?
     @State private var completed=[Transfer]()
     @State private var current:Transfer?
+    @State private var sharing:ShareFiles?
     private var recordStamp:[String] {
         center.rows.filter{!$0.active}.map{$0.generation.uuidString+$0.phase.rawValue}
     }
@@ -288,6 +300,7 @@ struct QueueView:View {
                 completed=Transfer.deduplicated(center.rows.filter{!$0.active})
             }
             .sheet(item:$current){ t in NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})} }
+            .sheet(item:$sharing){selection in SystemShare(files:selection.files)}
             .refreshable{center.reload()}
             .confirmationDialog("删除本地文件和下载记录？相册不受影响。",isPresented:Binding(get:{remove != nil},set:{if !$0 {remove=nil}}),titleVisibility:.visible){
                 Button("删除",role:.destructive){if let t=remove{center.remove(t)}}
@@ -318,5 +331,29 @@ struct QueueView:View {
                 }
             } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:34,height:42)}.disabled(item.phase == .processing)
         }.padding(.vertical,6)
+        .swipeActions(edge:.leading,allowsFullSwipe:true){
+            Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.tide)
+        }
+        .swipeActions(edge:.trailing,allowsFullSwipe:false) {
+            if item.active {
+                if item.phase == .running {Button("取消下载",systemImage:"xmark.circle",role:.destructive){center.cancel(item)}}
+            } else {
+                Button("删除",systemImage:"trash",role:.destructive){remove=item}
+                Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.tide)
+            }
+        }
+    }
+    private func share(_ t:Transfer){
+        var files=[URL]()
+        if !t.active {
+            if FileManager.default.fileExists(atPath:t.resultURL.path) {
+                files.append(t.resultURL)
+                if t.asset.kind == .live && FileManager.default.fileExists(atPath:t.file("paired.mov").path) {
+                    files.append(t.file("paired.mov"))
+                }
+            }else{files=t.exportFiles}
+        }
+        if files.isEmpty,let link=t.source ?? t.asset.urls.first {files=[link]}
+        if !files.isEmpty {sharing=ShareFiles(files:files)}
     }
 }

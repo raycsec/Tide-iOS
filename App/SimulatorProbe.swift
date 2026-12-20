@@ -60,6 +60,8 @@ import CoreImage
             lines.append("Live Photo JPEG + MOV timed metadata OK")
             try await Library.add(item)
             lines.append("PhotoKit accepted paired resource")
+            let verified=PhotoIndex.inspect()
+            lines.append("PhotoKit library entries \(verified.visible) bytes \(verified.bytes), unknown \(verified.uncertain+verified.unknownSize)")
             do {lines.append(try await StreamProbe.run(movie:item.secondary))}
             catch {lines.append("Playback test: "+String(describing:error))}
             item.phase = .finished;item.saved=true;item.progress=1;item.message=tr("实况已存入相册");item.write()

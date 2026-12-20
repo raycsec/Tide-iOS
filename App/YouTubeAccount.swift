@@ -161,18 +161,26 @@ struct YouTubeAccountView:View {
     @State private var clientID=YouTubeAccount.shared.client
     var body:some View {
         Form{
-            Section("YouTube"){
-                LabeledContent("账号状态",value:account.state.text)
-                if !account.channel.isEmpty {Text(account.channel)}
-                if !account.status.isEmpty {Text(account.status).font(.footnote).foregroundStyle(.secondary)}
-                if account.state != .offline {Button("退出登录",role:.destructive){account.signOut()}}
+            Section {
+                Link(destination:URL(string:"https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F")!){
+                    Label("登录 YouTube",systemImage:"person.crop.circle")
+                }
                 Link("YouTube Studio",destination:URL(string:"https://studio.youtube.com/")!)
+            } footer:{Text("在官方网页登录，无需配置。网页登录状态仅供浏览器使用。")}
+            Section {
+                if account.state != .offline {
+                    LabeledContent("账号状态",value:account.state.text)
+                    if !account.channel.isEmpty {Text(account.channel)}
+                    Button("退出登录",role:.destructive){account.signOut()}
+                }
+                DisclosureGroup("授权拾流读取频道"){
+                    TextField("iOS OAuth Client ID",text:$clientID).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    LabeledContent("Bundle ID",value:Bundle.main.bundleIdentifier ?? "").textSelection(.enabled)
+                    Button("使用 Google 账号登录"){account.signIn(clientID)}.disabled(account.busy || clientID.isEmpty)
+                    if !account.status.isEmpty {Text(account.status).font(.footnote).foregroundStyle(.secondary)}
+                    Text("使用与当前包名匹配的 iOS 客户端 ID，并启用 YouTube Data API。授权仅用于读取频道，不会解除下载限制。").font(.footnote).foregroundStyle(.secondary)
+                }
             }
-            Section{
-                TextField("iOS OAuth Client ID",text:$clientID).textInputAutocapitalization(.never).autocorrectionDisabled()
-                LabeledContent("Bundle ID",value:Bundle.main.bundleIdentifier ?? "").textSelection(.enabled)
-                Button("使用 Google 账号登录"){account.signIn(clientID)}.disabled(account.busy || clientID.isEmpty)
-            }footer:{Text("使用与当前包名匹配的 iOS 客户端 ID，并启用 YouTube Data API。授权仅用于读取频道，不会解除下载限制。")}
         }.navigationTitle("YouTube").navigationBarTitleDisplayMode(.inline)
     }
 }

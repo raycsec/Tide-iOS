@@ -13,13 +13,16 @@ enum Library {
     static func add(_ item:Transfer) async throws {
         guard await prepare() else {throw Problem("请允许添加到相册，文件仍保留在下载中。")}
         let main=item.resultURL
+        let marker=PhotoIndex.Pending()
         try await PHPhotoLibrary.shared().performChanges {
             let create=PHAssetCreationRequest.forAsset()
             create.addResource(with:item.asset.kind == .video ? .video:.photo,fileURL:main,options:nil)
             if item.asset.kind == .live {
                 create.addResource(with:.pairedVideo,fileURL:item.file("paired.mov"),options:nil)
             }
+            marker.id=create.placeholderForCreatedAsset?.localIdentifier
         }
+        if let id=marker.id {PhotoIndex.append(id,transfer:item.id)}
     }
     static func merge(_ input:URL,audio:URL,out:URL) async throws {
         let c=AVMutableComposition()

@@ -1,2 +1,3 @@
 "CFBundleDisplayName" = "拾流";
 "NSPhotoLibraryAddUsageDescription" = "将你选中的图片和视频添加到系统相册。";
+"NSPhotoLibraryUsageDescription" = "核对拾流保存的照片与视频是否仍在相册，统计现存资源的大小。";

@@ -244,3 +244,17 @@
 "退出登录" = "Sign out";
 "使用 Google 账号登录" = "Sign in with Google";
 "使用与当前包名匹配的 iOS 客户端 ID，并启用 YouTube Data API。授权仅用于读取频道，不会解除下载限制。" = "Use the iOS client ID for this bundle and enable the YouTube Data API. Channel access does not unlock downloads.";
+"分享" = "Share";
+"本机下载文件" = "Local downloads";
+"图库中仍存在" = "Present in Photos";
+"%ld 项" = "%ld items";
+"已核实的文件大小" = "Verified file size";
+"无法核实" = "Unverified";
+"大小未知" = "Unknown size";
+"相册下载内容" = "Saved to Photos";
+"允许核对相册" = "Allow Photos access";
+"系统相册" = "Photo library";
+"仅核对由拾流存入且仍可访问的相册资源，不计入 App 占用。旧记录或权限受限的项目可能无法核实。" = "Only accessible items saved by Tide are counted. Photos storage is separate from app storage. Older or restricted items may be unverified.";
+"登录 YouTube" = "Sign in to YouTube";
+"在官方网页登录，无需配置。网页登录状态仅供浏览器使用。" = "Sign in on the official site. No setup required. The session stays in your browser.";
+"授权拾流读取频道" = "Connect a channel to Tide";
