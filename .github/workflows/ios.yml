@@ -24,7 +24,7 @@ jobs:
           xcrun simctl list devices available | head -30 || true
       - name: Parser tests
         run: |
-          swiftc -swift-version 5 Shared/Language.swift Shared/Sources.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/LiveImport.swift Shared/Ranges.swift Shared/LiveJPEG.swift Tests/JPEGTest.swift Tests/main.swift -o /tmp/parse-test
+          swiftc -swift-version 5 Shared/Language.swift Shared/Sources.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/LiveImport.swift Shared/Ranges.swift Shared/LiveJPEG.swift App/AccountCheck.swift Tests/JPEGTest.swift Tests/main.swift -o /tmp/parse-test
           /tmp/parse-test
       - name: Build for iPhone
         run: bash Scripts/build.sh

@@ -37,10 +37,10 @@ import CoreImage
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
         var lines=[String]()
         do {
-            var item=Transfer(title:"实况测试",site:.web,asset:Resource(kind:.live,urls:[]),album:true,retries:0)
+            let address=URL(string:"https://example.org/photo")!
+            var item=Transfer(title:"Sunset · 01",site:.web,asset:Resource(kind:.live,urls:[address],w:640,h:480),album:true,retries:0,source:address)
             item.fileExt="jpg"
             item.write()
-            defer {try? FileManager.default.removeItem(at:item.folder)}
             let format=UIGraphicsImageRendererFormat()
             format.scale=1
             let jpg=UIGraphicsImageRenderer(size:CGSize(width:640,height:480),format:format).jpegData(withCompressionQuality:0.97){c in
@@ -60,6 +60,16 @@ import CoreImage
             lines.append("Live Photo JPEG + MOV timed metadata OK")
             try await Library.add(item)
             lines.append("PhotoKit accepted paired resource")
+            item.phase = .finished;item.saved=true;item.progress=1;item.message=tr("实况已存入相册");item.write()
+            let pair=PreviewPair(still:item.resultURL,clip:item.file("paired.mov"))
+            if await pair.load(pixels:700) != nil {lines.append("PHLivePhoto preview loaded")}
+            var movieRecord=Transfer(title:"视频预览测试",site:.web,asset:Resource(kind:.video,urls:[address],w:640,h:480,fps:30),album:false,retries:0,source:address)
+            movieRecord.phase = .finished;movieRecord.message=tr("已保存在下载中");movieRecord.write()
+            try FileManager.default.copyItem(at:item.secondary,to:movieRecord.primary)
+            if await RecordCoverStore.shared.image(for:movieRecord) != nil {lines.append("Local video thumbnail ready")}
+            let joined=HistoryEntry.joined(records:[HistoryItem(example())],transfers:[item,item,movieRecord])
+            if joined.count==1 && joined[0].files.count==2 {lines.append("PASS: history and downloads joined, duplicate hidden")}
+            queue.reload()
         } catch {lines.append("Pair error "+String(describing:error))}
         for _ in 0..<40 {
             if let row=queue.rows.first(where:{ids.contains($0.id)}), !row.active {break}

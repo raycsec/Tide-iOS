@@ -3,7 +3,6 @@ import UIKit
 import ActivityKit
 import AppIntents
 import Combine
-import QuickLook
 
 final class Lifecycle:NSObject,UIApplicationDelegate {
     func application(_ application:UIApplication,didFinishLaunchingWithOptions launchOptions:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool {
@@ -46,11 +45,7 @@ struct Root:View {
     @AppStorage("autoClip",store:Space.defaults) private var autoClip=true
     @AppStorage("retries",store:Space.defaults) private var retries=2
     @State private var tab=0
-    private var downloads:[Transfer] {center.rows.filter{$0.phase == .finished}}
     @State private var history=HistoryItem.load()
-    @State private var historyTab=0
-    @State private var previewFile:URL?
-    @State private var deleting:Transfer?
     @State private var value=""
     @State private var hint=""
     @State private var parsedInput:URL?
@@ -70,15 +65,15 @@ struct Root:View {
             Tab("提取",systemImage:"link",value:0){home}
             Tab("下载",systemImage:"arrow.down.circle",value:1){QueueView(center:center)}
                 .badge(badgeCount)
-            Tab("历史",systemImage:"clock",value:2){historyPage}
+            Tab("历史",systemImage:"clock",value:2){
+                Timeline(records:$history,finished:completedIDs,center:center){
+                    history=HistoryItem.load();tab=1
+                }
+            }
             Tab("设置",systemImage:"gearshape",value:3){Settings()}
         }
         .onReceive(center.$rows.map{$0.filter(\.active).count}.removeDuplicates()){badgeCount=$0}
         .onReceive(center.$rows.map{$0.filter{$0.phase == .finished}.map(\.id)}.removeDuplicates()){completedIDs=$0}
-        .quickLookPreview($previewFile)
-        .confirmationDialog("删除此下载记录和本地文件？相册内容会保留。",isPresented:Binding(get:{deleting != nil},set:{if !$0 {deleting=nil}}),titleVisibility:.visible){
-            Button("删除",role:.destructive){if let t=deleting {center.remove(t)}}
-        }
         .sheet(item:$selected,onDismiss:{history=HistoryItem.load()}){post in
             NavigationStack {
                 Detail(post:post,center:center){ _ in selected=nil;tab=1 }
@@ -166,8 +161,8 @@ struct Root:View {
             }.padding(.bottom,6)
             Button {
                 if let post=card {selected=post} else {open(u.absoluteString)}
-            } label:{Label("直接预览",systemImage:"eye")}
-            .buttonStyle(ActionStyle(primary:true)).disabled(busy)
+            } label:{Label("直接预览",systemImage:"eye").frame(maxWidth:.infinity)}
+            .buttonStyle(.glassProminent).controlSize(.large).disabled(busy)
         }.panel()
     }
     var inputCard:some View {
@@ -199,70 +194,16 @@ struct Root:View {
                     let pb=UIPasteboard.general
                     let content=pb.string ?? pb.url?.absoluteString ?? ""
                     if content.isEmpty {hint=tr("剪贴板中没有可用文字")}else{value=content;hint=""}
-                } label:{Label("粘贴",systemImage:"doc.on.clipboard")}
-                .buttonStyle(ActionStyle())
+                } label:{Label("粘贴",systemImage:"doc.on.clipboard").frame(maxWidth:.infinity)}
+                .buttonStyle(.glass).controlSize(.large)
                 Button {
                     if busy {lookup?.cancel();busy=false} else {open(value)}
                 } label:{
-                    if busy {Label("取消解析",systemImage:"xmark")}
-                    else {Label("解析链接",systemImage:"arrow.right")}
-                }.buttonStyle(ActionStyle(primary:true))
+                    if busy {Label("取消解析",systemImage:"xmark").frame(maxWidth:.infinity)}
+                    else {Label("解析链接",systemImage:"arrow.right").frame(maxWidth:.infinity)}
+                }.buttonStyle(.glassProminent).controlSize(.large)
             }
         }.panel()
-    }
-    var historyPage:some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing:20) {
-                    Picker("类别",selection:$historyTab){
-                        Text("解析过").tag(0);Text("下载过").tag(1)
-                    }.pickerStyle(.segmented).frame(maxWidth:510)
-                    let grid=[GridItem(.adaptive(minimum:300,maximum:560),spacing:14)]
-                    if historyTab==0 {
-                        if history.isEmpty {ContentUnavailableView("暂无解析记录",systemImage:"clock")}
-                        LazyVGrid(columns:grid,spacing:14){
-                            ForEach(history){item in
-                                historyCard(item,subtitle:tr("重新预览")){open(item.url.absoluteString)}
-                                    .contextMenu{
-                                        Button("复制链接",systemImage:"link"){UIPasteboard.general.string=item.url.absoluteString}
-                                        Button("删除记录",systemImage:"trash",role:.destructive){HistoryItem.remove(item);history=HistoryItem.load()}
-                                    }
-                            }
-                        }
-                    } else {
-                        if completedIDs.isEmpty {ContentUnavailableView("暂无已完成的下载",systemImage:"arrow.down.circle")}
-                        LazyVGrid(columns:grid,spacing:14){
-                            ForEach(downloads){t in
-                                historyCard(HistoryItem(t),subtitle:tr("本地预览")){
-                                    previewFile=t.asset.kind == .live ? t.file("paired.mov"):t.resultURL
-                                }.contextMenu{
-                                    if let u=t.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
-                                    if t.asset.kind == .live {Button("查看实况封面",systemImage:"photo"){previewFile=t.resultURL}}
-                                    ForEach(t.exportFiles,id:\.self){file in ShareLink(item:file){Label(tr("导出 ")+file.lastPathComponent,systemImage:"square.and.arrow.up")}}
-                                    Button("删除本地文件",systemImage:"trash",role:.destructive){deleting=t}
-                                }
-                            }
-                        }
-                    }
-                }.frame(maxWidth:1150).padding(18).frame(maxWidth:.infinity)
-            }.navigationTitle("历史").background(TideBackground())
-            .onAppear{if history.isEmpty && !downloads.isEmpty {historyTab=1}}
-        }
-    }
-    func historyCard(_ item:HistoryItem,subtitle:String,action:@escaping ()->Void)->some View{
-        Button(action:action){
-            HStack(spacing:13){
-                Color.clear.frame(width:80,height:96)
-                    .overlay{Thumb(url:item.thumb,site:item.site)}
-                    .clipShape(.rect(cornerRadius:16))
-                VStack(alignment:.leading,spacing:6){
-                    HStack{Text(item.site.label).foregroundStyle(Color.tide);Spacer();Text(item.date,style:.relative).foregroundStyle(.secondary)}.font(.caption)
-                    Text(item.title).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
-                    Text(item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    Label(subtitle,systemImage:"eye").font(.caption.bold()).foregroundStyle(Color.tide)
-                }.frame(maxWidth:.infinity,alignment:.leading)
-            }.contentShape(.rect).padding(13).background(Color.surface,in:.rect(cornerRadius:23))
-        }.buttonStyle(.plain)
     }
     func route(_ url:URL){
         let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
@@ -323,17 +264,23 @@ struct Root:View {
 struct QueueView:View {
     @ObservedObject var center:Transfers
     @State private var remove:Transfer?
+    @State private var completed=[Transfer]()
+    @State private var current:Transfer?
     var body:some View {
         NavigationStack {
             List {
                 if !center.rows.filter(\.active).isEmpty {
                     Section("进行中"){ForEach(center.rows.filter(\.active)){row($0)}}
                 }
-                if !center.rows.filter({!$0.active}).isEmpty {
-                    Section("记录"){ForEach(center.rows.filter{!$0.active}){row($0)}}
+                if !completed.isEmpty {
+                    Section("记录"){ForEach(completed){row($0)}}
                 }
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("下载")
             .overlay{if center.rows.isEmpty {ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))}}
+            .onReceive(center.$rows.map{$0.filter{!$0.active}}.removeDuplicates(by:{$0.map(\.generation)==$1.map(\.generation) && $0.map(\.phase)==$1.map(\.phase)})){
+                completed=Transfer.deduplicated($0)
+            }
+            .sheet(item:$current){ t in NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})} }
             .refreshable{center.reload()}
             .confirmationDialog("删除本地文件和下载记录？相册不受影响。",isPresented:Binding(get:{remove != nil},set:{if !$0 {remove=nil}}),titleVisibility:.visible){
                 Button("删除",role:.destructive){if let t=remove{center.remove(t)}}
@@ -342,10 +289,11 @@ struct QueueView:View {
     }
     func row(_ item:Transfer)->some View {
         HStack(spacing:12) {
-            SiteBadge(site:item.site)
+            TransferPreview(item:item).frame(width:72,height:82).clipShape(.rect(cornerRadius:14))
+                .onTapGesture {if item.phase == .finished {current=item}}
             VStack(alignment:.leading,spacing:5){
                 Text(item.title).font(.headline).lineLimit(1)
-                Text([tr(item.asset.kind == .live ? "实况":item.asset.kind == .video ? "视频":"图片"),item.asset.quality,tr(item.phase.rawValue)].joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)
+                Text(item.asset.quality).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 if item.active {
                     ProgressView(value:item.progress)
                     Text("\(Int(item.progress*100))%  "+item.message).monospacedDigit().font(.caption)

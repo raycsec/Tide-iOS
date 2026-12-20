@@ -34,8 +34,8 @@ struct PhotoViewer:View {
     let site:Site
     @Binding var index:Int
     @Binding var picked:Set<UUID>
+    var readOnly=false
     @Environment(\.dismiss) private var dismiss
-    @State private var playing:URL?
     @State private var fill=false
     @State private var chrome=true
     private var current:Resource {items[index]}
@@ -56,12 +56,12 @@ struct PhotoViewer:View {
                     .ignoresSafeArea().allowsHitTesting(false)
                 VStack(spacing:8) {
                     HStack {
-                        Button {
+                        if !readOnly {Button {
                             if chosen {picked.remove(current.id)}else{picked.insert(current.id)}
                         } label:{
                             Label(chosen ? tr("已选"):tr("选择"),systemImage:chosen ? "checkmark.circle.fill":"circle")
                                 .font(.subheadline.weight(.semibold)).padding(.horizontal,12).frame(minHeight:44)
-                        }.background(chosen ? Color.action.opacity(0.65):Color.black.opacity(0.45),in:.capsule)
+                        }.background(chosen ? Color.action.opacity(0.65):Color.black.opacity(0.45),in:.capsule)}
                         Spacer()
                         Button {dismiss()}label:{Image(systemName:"xmark").font(.headline).frame(width:44,height:44)}
                             .background(.black.opacity(0.45),in:.circle).accessibilityLabel("关闭")
@@ -72,12 +72,13 @@ struct PhotoViewer:View {
                         Button {fill.toggle()}label:{
                             Image(systemName:fill ? "arrow.down.right.and.arrow.up.left":"arrow.up.left.and.arrow.down.right").frame(width:44,height:44)
                         }.accessibilityLabel(fill ? tr("完整显示"):tr("铺满屏幕"))
-                        if let motion=current.motion.first {
-                            Button {playing=motion} label:{
-                                Label("实况预览",systemImage:"livephoto").font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
-                            }
+                        if !current.motion.isEmpty {
+                            Label("长按播放",systemImage:"livephoto").font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
                         }
-                        if let u=current.urls.first {CopyLinkButton(url:u,compact:current.motion.first != nil,plain:true)}
+                        if let u=current.urls.first {
+                            if u.isFileURL {ShareLink(item:u){Image(systemName:"square.and.arrow.up").frame(width:44,height:44)}}
+                            else {CopyLinkButton(url:u,compact:current.motion.first != nil,plain:true)}
+                        }
                     }.padding(.horizontal,10).padding(.vertical,3).background(.black.opacity(0.48),in:.capsule)
                 }.buttonStyle(.plain).foregroundStyle(.white).padding(.horizontal,16).padding(.vertical,9)
             }
@@ -85,9 +86,6 @@ struct PhotoViewer:View {
         .background(.black,ignoresSafeAreaEdges:.all)
         .statusBarHidden(!chrome).preferredColorScheme(.dark)
         .onChange(of:index){_,_ in fill=false}
-        .sheet(isPresented:Binding(get:{playing != nil},set:{if !$0{playing=nil}})){
-            if let playing=playing {MoviePreview(url:playing)}
-        }
     }
 }
 private struct ZoomPage:View {
@@ -107,6 +105,12 @@ private struct ZoomPage:View {
                         .frame(width:geo.size.width,height:geo.size.height).clipped()
                         .scaleEffect(1.18).blur(radius:28,opaque:true).brightness(-0.13)
                     ZoomImage(image:photo ?? low,fill:fill){withAnimation(.easeInOut(duration:0.16)){chrome.toggle()}}
+                        .overlay{
+                            if !resource.motion.isEmpty {
+                                LiveLayer(item:resource,site:site,fill:fill,full:true)
+                                    .simultaneousGesture(TapGesture().onEnded{withAnimation{chrome.toggle()}})
+                            }
+                        }
                 }
                 if failed {
                     Button("重新加载",systemImage:"arrow.clockwise"){revision+=1}.buttonStyle(.glass)

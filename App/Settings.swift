@@ -13,7 +13,9 @@ struct Settings:View {
     @AppStorage("copy",store:Space.defaults) var copy=false
     @AppStorage("video",store:Space.defaults) var video=0
     @State private var login:Site?
-    @State private var synced=Set<Site>()
+    @Environment(\.scenePhase) var phase
+    @State private var accounts:[Site:AccountState]=[:]
+    @State private var checkID=0
     var body:some View {
         NavigationStack {
             Form {
@@ -47,9 +49,9 @@ struct Settings:View {
                     Text("支持分段的大视频会并行下载。实际并发由系统和服务器决定。").font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
-                    ForEach(Site.allCases.filter{$0 != .web && $0 != .youtube},id:\.self){site in
+                    ForEach(AccountCheck.sites,id:\.self){site in
                         Button {login=site} label:{
-                            HStack{SiteBadge(site:site);Text(site.label).foregroundStyle(.primary);Spacer();Text(synced.contains(site) ? tr("已有会话"):tr("网页登录")).font(.subheadline);Image(systemName:"chevron.right").font(.caption)}
+                            HStack{SiteBadge(site:site);Text(site.label).foregroundStyle(.primary);Spacer();Text((accounts[site] ?? .checking).text).font(.subheadline).foregroundStyle(accounts[site] == .signedIn ? Color.green:accounts[site] == .expired ? Color.orange:Color.secondary);Image(systemName:"chevron.right").font(.caption)}
                         }.contextMenu{Button("清除此平台登录状态",role:.destructive){clear(site)}}
                     }
                 } header:{Text("平台账号")} footer:{Text("在平台官方网页完成登录，点「完成」同步到主应用。长按平台可清除会话。登录状态不代表拥有所有画质权限。分享扩展独立运行。")}
@@ -57,14 +59,19 @@ struct Settings:View {
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("设置")
             .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {login=nil}})){
                 if let s=login {Browser(site:s){sync(s)}}
-            }.onAppear{refresh()}
+            }.task(id:checkID){await validate()}
+            .onChange(of:phase){_,new in if new == .active && login==nil {refresh()}}
+            .refreshable{await validate()}
         }
     }
-    func refresh(){
-        synced=Set((HTTPCookieStorage.shared.cookies ?? []).compactMap{cookie in
-            guard ["SESSDATA","web_session","sessionid","sessionid_ss","SUB"].contains(cookie.name) else{return nil}
-            return Self.site(cookie)
-        })
+    func refresh(){checkID+=1}
+    func validate() async {
+        let pass=checkID
+        for site in AccountCheck.sites {accounts[site] = .checking}
+        await withTaskGroup(of:(Site,AccountState).self) { group in
+            for s in AccountCheck.sites {group.addTask{(s,await AccountCheck.state(s))}}
+            for await (s,result) in group where !Task.isCancelled && pass==checkID {accounts[s]=result}
+        }
     }
     static func site(_ cookie:HTTPCookie)->Site? {
         let domain=cookie.domain.trimmingCharacters(in:CharacterSet(charactersIn:"."))

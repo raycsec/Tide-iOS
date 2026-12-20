@@ -62,7 +62,7 @@ struct Resource: Codable, Identifiable, Hashable {
     }
     var thumb:URL? {preview ?? (kind == .image ? urls.first : nil)}
 }
-struct Post:Identifiable {
+struct Post:Identifiable,Codable {
     var id=UUID()
     var source:URL
     var site:Site
@@ -72,6 +72,7 @@ struct Post:Identifiable {
     var images:[Resource]=[]
     var videos:[Resource]=[]
     var warning:String?=nil
+    var avatar:URL?=nil
     var caption:String {(!text.isEmpty && text.hasPrefix(title)) ? text : [title,text].filter{!$0.isEmpty}.joined(separator:"\n\n")}
     var cover:URL? {images.first?.thumb ?? videos.first?.thumb}
     var summary:String { [images.isEmpty ? "" : fmt("%ld 张图片",images.count),videos.isEmpty ? "" : tr("视频"),text.isEmpty ? "" : tr("文案")].filter{!$0.isEmpty}.joined(separator:" · ") }
@@ -254,6 +255,7 @@ enum Resolver {
         guard !n.isEmpty else{return nil}
         var p=Post(source:page.url,site:.red,title:n.str("title"),author:n.obj("user").str("nickname"),text:n.str("desc").replacingOccurrences(of:"[话题]#",with:"#"))
         if p.author.isEmpty {p.author=n.obj("user").str("nickName")}
+        p.avatar=n.obj("user").str("avatar").address ?? n.obj("user").str("image").address
         for photo in n.rows("imageList") {
             let raw=[photo.str("url"),photo.str("urlDefault")]+photo.rows("infoList").map{$0.str("url")}
             let original=raw.compactMap{$0.address}.first
@@ -305,6 +307,7 @@ enum Resolver {
         guard let item=find(root,check:{($0["aweme_id"] != nil || $0["desc"] != nil) && ($0["video"] != nil || $0["images"] != nil)}) else{return nil}
         let desc=item.str("desc")
         var p=Post(source:page.url,site:.douyin,title:String(desc.prefix(36)),author:item.obj("author").str("nickname"),text:desc)
+        p.avatar=item.obj("author").obj("avatar_thumb").urls().first ?? item.obj("author").obj("avatar_medium").urls().first
         for pic in item.rows("images") {
             let urls=pic.urls()
             if !urls.isEmpty {p.images.append(Resource(kind:.image,urls:urls,preview:pic.obj("thumbnail").urls().first,w:pic.num("width"),h:pic.num("height")))}
@@ -342,6 +345,7 @@ enum Resolver {
         guard !d.isEmpty else{return nil}
         let text=d.str("text").replacingOccurrences(of:"<[^>]+>",with:"",options:.regularExpression).cleaned
         var p=Post(source:url,site:.weibo,title:String(text.prefix(36)),author:d.obj("user").str("screen_name"),text:text)
+        p.avatar=d.obj("user").str("profile_image_url").address ?? d.obj("user").str("avatar_large").address
         for pic in d.rows("pics"){
             let large=pic.obj("large"),size=large.obj("geo")
             let urls=[large.str("url").address,pic.str("url").address].compactMap{$0}
@@ -387,6 +391,7 @@ enum Resolver {
     }
     static func biliPost(url:URL,info:Object,play:Object)->Post {
         var p=Post(source:url,site:.bili,title:info.str("title"),author:info.obj("owner").str("name"),text:info.str("desc"))
+        p.avatar=info.obj("owner").str("face").address
         let cover=info.str("pic").address
         if let c=cover {p.images=[Resource(kind:.image,urls:[c],tag:"封面")]}
         func sources(_ item:Object)->[URL] {

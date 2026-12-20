@@ -25,22 +25,6 @@ extension View {
         padding(18).background(Color.surface,in:.rect(cornerRadius:24))
     }
 }
-struct ActionStyle:ButtonStyle {
-    var primary:Bool=false
-    @Environment(\.isEnabled) private var enabled
-    func makeBody(configuration:Configuration)->some View {
-        configuration.label
-            .font(.body.weight(.semibold))
-            .symbolRenderingMode(.monochrome)
-            .lineLimit(1).minimumScaleFactor(0.72)
-            .padding(.horizontal,9)
-            .frame(maxWidth:.infinity,minHeight:52)
-            .foregroundStyle(primary ? Color.onAction:Color.tide)
-            .background(primary ? Color.action:Color.soft,in:.rect(cornerRadius:16))
-            .contentShape(.rect(cornerRadius:16))
-            .opacity(!enabled ? 0.5:configuration.isPressed ? 0.72:1)
-    }
-}
 struct SiteBadge:View {
     let site:Site
     var glyph:String {
@@ -74,6 +58,9 @@ actor ImagePipeline {
         config.httpMaximumConnectionsPerHost=4
         config.timeoutIntervalForRequest=12
         network=URLSession(configuration:config)
+    }
+    func cached(_ url:URL,pixels:Int)->UIImage? {
+        cache.object(forKey:(url.absoluteString+"#"+String(pixels)) as NSString)
     }
     func load(_ url:URL,site:Site,pixels:Int)async->UIImage? {
         let key=url.absoluteString+"#"+String(pixels)
@@ -135,6 +122,32 @@ struct Thumb:View {
             let img=await ImagePipeline.shared.fetch([url,fallback].compactMap{$0},site:site,full:false)
             guard !Task.isCancelled else{return}
             image=img;failed=img==nil
+        }
+    }
+}
+struct AuthorAvatar:View {
+    let post:Post
+    @State private var image:UIImage?
+    var body:some View {
+        ZStack {
+            Circle().fill(Color.secondary.opacity(0.12))
+            if let image=image {Image(uiImage:image).resizable().scaledToFill()}
+            else {Image(systemName:"person.fill").foregroundStyle(.secondary)}
+        }
+        .frame(width:40,height:40).clipShape(.circle).accessibilityHidden(true)
+        .task(id:post.id){
+            image=nil
+            var icons=[URL]()
+            if let u=post.avatar {icons.append(u)}
+            if let siteURL=post.site.ref?.address ?? post.source.absoluteString.address,
+               let icon=URL(string:"/favicon.ico",relativeTo:siteURL)?.absoluteURL {icons.append(icon)}
+            for u in icons {
+                guard !Task.isCancelled else{return}
+                if let result=await ImagePipeline.shared.load(u,site:post.site,pixels:120){
+                    if !Task.isCancelled {image=result}
+                    break
+                }
+            }
         }
     }
 }

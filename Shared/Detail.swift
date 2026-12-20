@@ -19,7 +19,7 @@ struct Detail:View {
     @State var audioIndex=0
     @State var position=0
     @State var viewer=false
-    @State var playing:URL?
+    @State var playing:Resource?
     @State var notice=""
     @State var saving=false
     @State var ready=false
@@ -63,7 +63,7 @@ struct Detail:View {
         ScrollView {
             VStack(alignment:.leading,spacing:20){
                 VStack(alignment:.leading,spacing:10){
-                    HStack{SiteBadge(site:post.site);Text(post.author.isEmpty ? post.site.label:post.author).font(.subheadline.bold());Spacer();Text(post.summary).font(.caption).foregroundStyle(.secondary)}
+                    HStack{AuthorAvatar(post:post);Text(post.author.isEmpty ? post.site.label:post.author).font(.subheadline.bold());Spacer();Text(post.summary).font(.caption).foregroundStyle(.secondary)}
                     Text(post.title).font(.title2.bold()).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
                 }
                 if let warning=post.warning {
@@ -98,9 +98,7 @@ struct Detail:View {
             PhotoViewer(items:post.images.map{adjusted($0)},site:post.site,index:$position,picked:$picked)
         }
         .sheet(isPresented:$tracks){trackSheet}
-        .sheet(isPresented:Binding(get:{playing != nil && !viewer},set:{if !$0 && !viewer {playing=nil}})){
-            if let u=playing {MoviePreview(url:u)}
-        }
+        .sheet(item:$playing){resource in MoviePreview(resource:resource,site:post.site)}
     }
     var imagesSection:some View {
         VStack(alignment:.leading,spacing:12){
@@ -116,13 +114,13 @@ struct Detail:View {
                 ForEach(Array(post.images.enumerated()),id:\.element.id){i,pic in
                     VStack(alignment:.leading,spacing:6){
                     Color.clear.aspectRatio(post.images.count==1 ? 1.22:0.85,contentMode:.fit)
-                        .overlay{Thumb(url:pic.thumb,site:post.site,fallback:pic.urls.first).allowsHitTesting(false)}
+                        .overlay{PhotoTile(item:pic,site:post.site)}
                         .overlay(alignment:.bottomLeading){
                             HStack(spacing:3){
                                 if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):tr("实况"))}
                                 Spacer(minLength:1)
                                 Text(adjusted(pic).resolution)
-                            }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom))
+                            }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom)).allowsHitTesting(false)
                         }
                         .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{position=i;viewer=true}
                         .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.accessibilityLabel("选择图片 \(i+1)")}
@@ -149,7 +147,14 @@ struct Detail:View {
             Color.clear.aspectRatio(1.65,contentMode:.fit)
                 .overlay{Thumb(url:v.preview,site:post.site)}
                 .clipShape(.rect(cornerRadius:21))
-                .overlay{Button("播放",systemImage:"play.fill"){playing=v.urls.first}.labelStyle(.iconOnly).controlSize(.large).buttonStyle(.glass)}
+                .overlay{
+                    Button("播放",systemImage:"play.fill"){
+                        let requested=withAudio(v)
+                        let key=Transfer(title:post.title,site:post.site,asset:requested,album:false,retries:0,source:post.source).contentIdentity
+                        let local=center.rows.first{$0.phase == .finished && $0.contentIdentity==key && FileManager.default.fileExists(atPath:$0.resultURL.path)}
+                        playing=local?.localPreview ?? requested
+                    }.labelStyle(.iconOnly).controlSize(.large).buttonStyle(.glass)
+                }
                 .overlay(alignment:.topTrailing){Button{movie.toggle()}label:{mark(movie)}}
             Button {tracks=true} label:{
                 HStack(spacing:12) {
@@ -165,7 +170,7 @@ struct Detail:View {
                     Image(systemName:"chevron.right").font(.caption)
                 }.multilineTextAlignment(.leading).padding(15).background(Color.surface,in:.rect(cornerRadius:17))
             }.buttonStyle(.plain)
-            if !v.audio.isEmpty {Text("分轨视频预览不含声音，保存时合并音轨。").font(.caption).foregroundStyle(.secondary)}
+
         }
     }
     var caption:some View {
@@ -187,12 +192,12 @@ struct Detail:View {
             HStack {
                 Button("全部下载"){
                     picked=Set(post.images.map(\.id));movie=current != nil;submit()
-                }.buttonStyle(ActionStyle()).disabled(post.images.isEmpty && current==nil)
+                }.frame(maxWidth:.infinity).buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
                 Button {submit()} label:{
                     HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && withText ? "doc.on.doc":"arrow.down.to.line")}
                         Text(selectionCount==0 ? (withText ? tr("复制文案"):tr("请选择内容")):fmt("下载 %ld 项",selectionCount)).bold()}
                         .frame(maxWidth:.infinity)
-                }.buttonStyle(ActionStyle(primary:true)).disabled(selectionCount==0 && !withText)
+                }.buttonStyle(.glassProminent).disabled(selectionCount==0 && !withText)
             }.controlSize(.large).disabled(saving)
         }.padding(.vertical,12).padding(.horizontal,18).frame(maxWidth:760).frame(maxWidth:.infinity).background(.ultraThinMaterial)
     }
@@ -254,15 +259,4 @@ struct Detail:View {
         }.presentationDetents([.medium,.large])
     }
 
-}
-struct MoviePreview:View {
-    let url:URL
-    @State private var player=AVPlayer()
-    @Environment(\.dismiss) var dismiss
-    var body:some View {
-        VideoPlayer(player:player).background(.black)
-            .onAppear{player.replaceCurrentItem(with:AVPlayerItem(url:url));player.play()}
-            .onDisappear{player.pause();player.replaceCurrentItem(with:nil)}
-            .overlay(alignment:.topTrailing){Button("关闭",systemImage:"xmark"){dismiss()}.labelStyle(.iconOnly).buttonStyle(.glass).padding()}
-    }
 }
