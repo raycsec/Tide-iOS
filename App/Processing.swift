@@ -1,61 +1,168 @@
 import UIKit
 import BackgroundTasks
 
-/// URLSession owns the actual transfers. This covers local file and PhotoKit work only.
+enum ProcessingPolicy {
+    /// Re-signing may change CFBundleIdentifier without rewriting the scheduler
+    /// allowlist. Never submit an invented identifier or another feature's wildcard.
+    static func identifier(bundleID:String?,permitted:[String])->String? {
+        let candidates=permitted.filter {
+            $0.hasSuffix(".finalize") && $0.count > ".finalize".count &&
+            !$0.contains("*") && !$0.contains("$")
+        }
+        if let bundleID,candidates.contains(bundleID+".finalize") {return bundleID+".finalize"}
+        return candidates.first
+    }
+}
+
+/// A segment join can hand off to a merge or a save before its defer runs.
+/// One owner releasing its hold must not tear down a concurrent operation.
+struct ProcessingWorkload {
+    private var holds=[UUID:Int]()
+    var isEmpty:Bool {holds.isEmpty}
+
+    mutating func begin(_ id:UUID) {holds[id,default:0]+=1}
+
+    mutating func end(_ id:UUID)->Bool {
+        guard let count=holds[id] else{return false}
+        if count==1 {holds.removeValue(forKey:id)}
+        else {holds[id]=count-1}
+        return holds.isEmpty
+    }
+}
+
+/// An expiration callback may arrive on another queue while reload() is
+/// reading the disk. Acknowledge the exact job immediately, at most once.
+private final class FinalizationJob:@unchecked Sendable {
+    private let lock=NSLock()
+    private var task:BGProcessingTask?
+
+    init(_ task:BGProcessingTask) {self.task=task}
+
+    @discardableResult
+    func complete(success:Bool)->Bool {
+        lock.lock()
+        let active=task
+        task=nil
+        lock.unlock()
+        guard let active else{return false}
+        active.setTaskCompleted(success:success)
+        return true
+    }
+}
+
+/// URLSession owns all transfers. These assertions only cover local assembly,
+/// media export and PhotoKit saves. Losing an assertion never fails a transfer.
 @MainActor final class ProcessingWindow {
     static let shared=ProcessingWindow()
-    let identifier=(Bundle.main.bundleIdentifier ?? "app.raysec.tide")+".finalize"
-    private var token:UIBackgroundTaskIdentifier = .invalid
-    private var pending=Set<UUID>()
-    private var background:BGProcessingTask?
-    private var registered=false
+    private var workload=ProcessingWorkload()
+    private var assertion:(generation:UUID,token:UIBackgroundTaskIdentifier)?
+    private var jobs=[UUID:FinalizationJob]()
+    private var registeredID:String?
+    private var attemptedRegistration=false
+    private var requestID:UUID?
+    private var activationObserver:NSObjectProtocol?
+
     func register(){
-        guard !registered else{return}
-        registered=BGTaskScheduler.shared.register(forTaskWithIdentifier:identifier,using:.main){ task in
-            Task { @MainActor in
-                guard let job=task as? BGProcessingTask else{task.setTaskCompleted(success:false);return}
-                self.background=job
-                job.expirationHandler={Task { @MainActor in self.expire() }}
-                Transfers.shared.reload()
-                if self.pending.isEmpty {self.finish()}
+        guard !attemptedRegistration else{return}
+        attemptedRegistration=true
+        activationObserver=NotificationCenter.default.addObserver(
+            forName:UIApplication.didBecomeActiveNotification,object:nil,queue:.main
+        ){[weak self] _ in
+            MainActor.assumeIsolated {
+                self?.protectLocalWork()
+                self?.schedule()
             }
         }
-    }
-    func begin(_ id:UUID){
-        pending.insert(id)
-        guard token == .invalid,background==nil else{return}
-        token=UIApplication.shared.beginBackgroundTask(withName:"Tide.Export"){
-            Task { @MainActor in self.expire() }
+        let bundle=Bundle.main
+        let allowed=bundle.object(forInfoDictionaryKey:"BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
+        guard let id=ProcessingPolicy.identifier(bundleID:bundle.bundleIdentifier,permitted:allowed) else{return}
+        let accepted=BGTaskScheduler.shared.register(forTaskWithIdentifier:id,using:.main){task in
+            guard let job=task as? BGProcessingTask else{task.setTaskCompleted(success:false);return}
+            MainActor.assumeIsolated {self.receive(job)}
         }
+        if accepted {registeredID=id;schedule()}
+    }
+
+    func begin(_ id:UUID){
+        let first=workload.isEmpty
+        workload.begin(id)
+        if first || UIApplication.shared.applicationState == .active {protectLocalWork()}
         schedule()
     }
+
+    func end(_ id:UUID){
+        if workload.end(id) {finish()}
+    }
+
+    private func protectLocalWork(){
+        guard !workload.isEmpty,assertion==nil,jobs.isEmpty else{return}
+        let generation=UUID()
+        let token=UIApplication.shared.beginBackgroundTask(withName:"Tide.Export"){[weak self] in
+            // UIKit calls this synchronously on the main thread. Deferring
+            // endBackgroundTask to a new Task risks suspension before it runs.
+            guard let self,self.assertion?.generation==generation else{return}
+            self.stopAssertion()
+        }
+        if token != .invalid {assertion=(generation,token)}
+    }
+
+    private func stopAssertion(){
+        guard let current=assertion else{return}
+        assertion=nil
+        UIApplication.shared.endBackgroundTask(current.token)
+    }
+
+    private func receive(_ task:BGProcessingTask){
+        requestID=nil
+        let generation=UUID()
+        let job=FinalizationJob(task)
+        jobs[generation]=job
+        task.expirationHandler={ @Sendable [weak self,weak job] in
+            guard let job,job.complete(success:false) else{return}
+            Task { @MainActor in self?.expired(generation) }
+        }
+        stopAssertion()
+        // Re-enter the persisted .processing stages through the same guards
+        // used by URLSession restoration. Do not create a second export.
+        Transfers.shared.reload()
+        if workload.isEmpty {finish()} else {schedule()}
+    }
+
+    private func expired(_ generation:UUID){
+        guard jobs.removeValue(forKey:generation) != nil,!workload.isEmpty else{return}
+        if UIApplication.shared.applicationState == .active {protectLocalWork()}
+        schedule()
+    }
+
     private func schedule(){
-        guard registered else{return}
-        let request=BGProcessingTaskRequest(identifier:identifier)
+        guard let id=registeredID,!workload.isEmpty,requestID==nil else{return}
+        let generation=UUID()
+        requestID=generation
+        let request=BGProcessingTaskRequest(identifier:id)
         request.requiresExternalPower=false
         request.requiresNetworkConnectivity=false
         request.earliestBeginDate=Date(timeIntervalSinceNow:60)
-        try? BGTaskScheduler.shared.submit(request)
+        BGTaskScheduler.shared.submitTaskRequest(request){[weak self] error in
+            let accepted=error==nil
+            Task { @MainActor in
+                guard let self else{return}
+                if self.requestID==generation {
+                    // Retry a rejected request on the next real transition.
+                    if !accepted {self.requestID=nil}
+                }else if accepted && self.workload.isEmpty && self.requestID==nil {
+                    // An asynchronous submission can land after finish().
+                    BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:id)
+                }
+            }
+        }
     }
-    private func stopToken(){
-        guard token != .invalid else{return}
-        UIApplication.shared.endBackgroundTask(token)
-        token = .invalid
-    }
-    private func expire(){
-        stopToken()
-        background?.setTaskCompleted(success:false)
-        background=nil
-        if !pending.isEmpty {schedule()}
-    }
-    func end(_ id:UUID){
-        pending.remove(id)
-        if pending.isEmpty {finish()}
-    }
+
     private func finish(){
-        stopToken()
-        background?.setTaskCompleted(success:true)
-        background=nil
-        if registered {BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:identifier)}
+        stopAssertion()
+        let active=jobs
+        jobs.removeAll()
+        for job in active.values {job.complete(success:true)}
+        requestID=nil
+        if let id=registeredID {BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:id)}
     }
 }

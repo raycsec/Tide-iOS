@@ -342,7 +342,13 @@ struct Detail:View {
         let toAlbum=album,attempts=retries,format=preference,work=post
         notice=""
         saving=true
+        #if MAIN_APP
+        let handoff=DownloadHandoff()
+        #endif
         preparing=Task { @MainActor in
+            #if MAIN_APP
+            defer {handoff.end()}
+            #endif
             let canAdd=toAlbum ? await Library.prepare():false
             guard !Task.isCancelled else{return}
             let prepared=await PhotoInspector.prepared(assets,site:work.site,preference:format)

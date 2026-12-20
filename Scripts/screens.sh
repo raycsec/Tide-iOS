@@ -75,7 +75,26 @@ shot() {
     done
   fi
 }
+# Only this simulator build needs HTTP to the loopback test server. Preserve
+# the generated plist even if xcodebuild fails. The release IPA is untouched.
+if [ "$mode" = "phone" ]; then
+  cp Generated/Info.plist build/BeforeLoopbackProbe.plist
+  trap 'cp build/BeforeLoopbackProbe.plist Generated/Info.plist' EXIT
+  python3 - <<'PY'
+import plistlib
+from pathlib import Path
+path = Path("Generated/Info.plist")
+info = plistlib.loads(path.read_bytes())
+ats = info.setdefault("NSAppTransportSecurity", {})
+ats.setdefault("NSExceptionDomains", {})["127.0.0.1"] = {"NSExceptionAllowsInsecureHTTPLoads": True}
+path.write_bytes(plistlib.dumps(info))
+PY
+fi
 xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$deviceID" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -quiet build
+if [ "$mode" = "phone" ]; then
+  cp build/BeforeLoopbackProbe.plist Generated/Info.plist
+  trap - EXIT
+fi
 boot "$deviceID"
 install "$deviceID"
 if [ "$mode" = "pad" ]; then
@@ -92,6 +111,9 @@ data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
 grep -q 'PASS: QueueBatch export native PHLivePhoto' out/Build.txt
+# Keep collecting the remaining screenshots even if this regression fails.
+background_status=0
+python3 -u Scripts/background_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
 shot "$PHONE" zh-Hans dark -MixedProbe Mixed
 # Inspect the pushed pages and the same stack after popping. No modal test sheets.
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
@@ -162,6 +184,9 @@ grep -q 'PASS: re-save paired media' out/Build.txt
 grep -q 'PASS: active movie preview' out/Build.txt
 grep -q 'PASS: first foreground requested Photos access' out/Build.txt
 grep -q 'PASS: QueueBatch album' out/Build.txt
+grep -q 'PASS: background handoff keeps healthy segments' out/Build.txt
 grep -q 'PASS: paused transfers' out/Build.txt
 grep -q 'PASS: history filters' out/Build.txt
 grep -q 'PASS: favorite retention' out/Build.txt
+test "$background_status" -eq 0
+grep -q '^PASS: background transport,' out/Build.txt

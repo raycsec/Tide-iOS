@@ -7,6 +7,7 @@ import Combine
 final class Lifecycle:NSObject,UIApplicationDelegate {
     func application(_ application:UIApplication,didFinishLaunchingWithOptions launchOptions:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool {
         ProcessingWindow.shared.register()
+        ContinuedDownloads.shared.register()
         WebSessions.shared.begin()
         return true
     }
@@ -118,6 +119,7 @@ struct Root:View {
         .task {
             let args=ProcessInfo.processInfo.arguments
             guard args.contains("-TideUITest") else{return}
+            if args.contains("-BackgroundProbe"){await BackgroundProbe.run();return}
             var sample=SimulatorProbe.example()
             card=sample;link=sample.source
             if args.contains("-PadHistoryProbe"){
@@ -156,13 +158,14 @@ struct Root:View {
             else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe") || args.contains("-BatchProbe"){tab=1}
             else if args.contains("-QueuePauseProbe"){
+                tab=1
+                try? await Task.sleep(for:.milliseconds(750))
                 if var paused=center.rows.first(where:{$0.phase == .finished}){
                     paused.id=UUID();paused.generation=UUID()
                     paused.phase = .paused;paused.progress=0.43;paused.message=tr("已暂停")
                     paused.saved=false
                     center.put(paused,persist:false)
                 }
-                tab=1
             }
             else if args.contains("-DetailProbe"){tab=2}
             else if args.contains("-URLProbe"){await SimulatorProbe.run()}

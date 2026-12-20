@@ -82,6 +82,8 @@ import WebKit
         if filtered.isEmpty && IntentResolver.unique(post.images+post.images,post:post,active:[]).count==1 {
             lines.append("PASS: repeated automation cannot enqueue duplicate active downloads")
         }
+        do {lines.append(try backgroundHandoffFixture())}
+        catch {lines.append("Background handoff test failed: "+String(describing:error))}
         do {lines.append(try pausedFixture())}
         catch {lines.append("Paused transfer test failed: "+String(describing:error))}
         do {lines.append(try favoriteFixture())}
@@ -201,6 +203,35 @@ import WebKit
         if let row=queue.rows.first(where:{ids.contains($0.id)}) {lines.append("Background URLSession "+row.phase.rawValue+" "+row.message)}
         try? (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
     }
+    private static func backgroundHandoffFixture() throws->String {
+        let permitted=["app.test.downloadBatch.*","app.test.finalize"]
+        var workload=ProcessingWorkload()
+        let first=UUID(),second=UUID()
+        workload.begin(first);workload.begin(second);workload.begin(first)
+        guard !workload.end(first),!workload.end(second),workload.end(first),!workload.end(first),
+              ProcessingPolicy.identifier(bundleID:"app.other",permitted:permitted)=="app.test.finalize",
+              ContinuedDownloads.permittedID(bundleID:"app.other",permitted:permitted)==nil,
+              ContinuedDownloads.permittedID(bundleID:"app.test",permitted:permitted)=="app.test.downloadBatch.current"
+        else{throw Problem("Invalid background registration or overlapping completion")}
+        let url=URL(string:"https://example.org/probe.mp4")!
+        var row=Transfer(title:"Probe",site:.web,asset:Resource(kind:.video,urls:[url]),album:false,retries:1,source:url)
+        row.phase = .running
+        let id=row.generation.uuidString
+        guard TransferRecovery.missing(in:row,held:[id]).isEmpty,
+              TransferRecovery.missing(in:row,held:[id+":0"]).isEmpty,
+              TransferRecovery.missing(in:row,held:[]) == [-1],
+              let plan=SegmentPlan.layout(16*SegmentPlan.first,lanes:3,validator:"fixture")
+        else{throw Problem("Invalid background request inventory")}
+        row.plan=plan
+        guard TransferRecovery.missing(in:row,held:[id+":1",id+":3"]) == [2]
+        else{throw Problem("Healthy segments would be restarted")}
+        for phase in [Transfer.Phase.paused,.cancelled,.finished,.failed] {
+            row.phase=phase
+            if !TransferRecovery.missing(in:row,held:[]).isEmpty {throw Problem("Stopped transfer would restart")}
+        }
+        return "PASS: background handoff keeps healthy segments, stopped tasks and overlapping finalization holds"
+    }
+
     private static func pausedFixture()throws->String {
         var work=historyExample()
         work.site = .bili

@@ -1,0 +1,179 @@
+import Foundation
+
+/// A task may already be held by the system, including while suspended,
+/// waiting for connectivity or delivering its completion delegate messages.
+enum TransferRecovery {
+    static let requestTimeout:TimeInterval=120
+    static let maxHandoffs=2
+    static func missing(in item:Transfer,held:Set<String>)->[Int] {
+        guard item.phase == .running || item.phase == .waiting else{return []}
+        let prefix=item.generation.uuidString
+        if let plan=item.plan {
+            return plan.remaining.filter{!held.contains(prefix+":\($0)")}
+        }
+        return held.contains(prefix) || held.contains(prefix+":0") ? []:[-1]
+    }
+
+    static func tag(for task:URLSessionTask,among items:[Transfer])->String? {
+        if let tag=task.taskDescription,!tag.isEmpty {return tag}
+        // Recover only from the session's own persisted task IDs. A URL by
+        // itself cannot distinguish two versions or two explicit downloads.
+        guard let url=task.originalRequest?.url else{return nil}
+        for item in items where item.urls.contains(url) {
+            if let part=item.taskIDs?.first(where:{$0.value==task.taskIdentifier})?.key {
+                return item.generation.uuidString+(part<0 ? "":":\(part)")
+            }
+        }
+        return nil
+    }
+}
+
+extension Transfers {
+    func row(_ task:URLSessionTask,in session:URLSession)->Transfer? {
+        let name=session.configuration.identifier ?? Space.own
+        guard sessions[name] === session else{return nil}
+        if task.taskDescription?.isEmpty != false {
+            task.taskDescription=TransferRecovery.tag(for:task,among:rows.filter{$0.session==name && $0.phase == .running})
+        }
+        guard let ref=task.taskDescription,let item=rows.first(where:{
+            $0.session==name && $0.generation.uuidString==String(ref.prefix(36)) && $0.phase == .running
+        }) else{return nil}
+        let index=segment(task) ?? -1
+        if let expected=item.taskIDs?[index],expected != task.taskIdentifier {return nil}
+        return item
+    }
+
+    private func inventory(_ channel:URLSession,items:[Transfer])async->Set<String>? {
+        await withCheckedContinuation { continuation in
+            channel.getAllTasks { tasks in
+                var held=Set<String>()
+                for task in tasks where task.state != .completed {
+                    guard let tag=TransferRecovery.tag(for:task,among:items) else{
+                        // An unknown system task could still belong to this batch.
+                        continuation.resume(returning:nil)
+                        return
+                    }
+                    held.insert(tag)
+                }
+                continuation.resume(returning:held)
+            }
+        }
+    }
+
+    func checkTransfers(in name:String,afterLaunch:Bool=false,verifyDrift:Bool=true) {
+        guard let channel=sessions[name] else{return}
+        let snapshot=rows.filter{$0.session==name && ($0.phase == .running || $0.phase == .waiting)}
+        guard !snapshot.isEmpty else{return}
+        guard recoveryChecks.insert(name).inserted else{
+            if !afterLaunch {checkAgain.insert(name)}
+            return
+        }
+        Task {
+            var drift=false
+            defer {
+                recoveryChecks.remove(name)
+                if checkAgain.remove(name) != nil {checkTransfers(in:name)}
+                else if drift && verifyDrift {checkTransfers(in:name,verifyDrift:false)}
+                release(name)
+            }
+            // Let cold-start delegate delivery catch up. Never infer an orphan
+            // from a single list or a temporary change in task state.
+            try? await Task.sleep(for:.milliseconds(afterLaunch ? 1600:120))
+            guard sessions[name] === channel,let first=await inventory(channel,items:snapshot) else{return}
+            try? await Task.sleep(for:.milliseconds(afterLaunch ? 600:240))
+            guard let second=await inventory(channel,items:snapshot),sessions[name] === channel else{return}
+            let held=first.union(second)
+            for old in snapshot {
+                guard let item=rows.first(where:{$0.id==old.id && $0.generation==old.generation && $0.session==name}),
+                      item.phase == .running || item.phase == .waiting,
+                      pendingValidation[item.generation]==nil else{continue}
+                if let plan=item.plan,plan.remaining.isEmpty {recoverAssembly(item);continue}
+                let missing=TransferRecovery.missing(in:item,held:held)
+                if !missing.isEmpty {repair(item,missing:missing)}
+                else if !TransferRecovery.missing(in:item,held:second).isEmpty {drift=true}
+            }
+        }
+    }
+
+    private func repair(_ item:Transfer,missing:[Int]){
+        var t=item
+        let network=networkInterruptions.contains(t.generation)
+        let total=t.plan?.remaining.count ?? 1
+        if network && t.attempt<t.retries {
+            t.attempt+=1
+        }else if !network && (t.handoffs ?? 0)<TransferRecovery.maxHandoffs {
+            t.handoffs=(t.handoffs ?? 0)+1
+        }else{
+            // Allow healthy siblings to finish before surfacing an interruption.
+            if missing.count<total {return}
+            networkInterruptions.remove(t.generation)
+            if network && t.attempt+1<t.retries+t.urls.count {
+                clearParts(t);t.plan=nil
+                error(t,tr("网络连接中断"))
+            } else {
+                park(t,message:"传输中断，点继续重试。")
+            }
+            return
+        }
+        networkInterruptions.remove(t.generation)
+        if t.plan==nil {restartTrack(t)}
+        else if missing.count==total {restoreParts(t)}
+        else {
+            for i in missing {t.plan?.pieces[i].bytes=0}
+            t.phase = .running
+            t.message=tr("恢复分段下载")
+            requestRemaining(t,only:Set(missing))
+        }
+    }
+
+    private func park(_ item:Transfer,message:String){
+        var t=item
+        if sessions[t.session] != nil {stopTasks(t)}
+        t.phase = .paused
+        t.generation=UUID()
+        t.taskIDs=nil
+        t.progress=t.savedProgress
+        t.message=tr(message)
+        put(t)
+    }
+
+    func handleInterruption(_ error:Error,item:Transfer)->Bool {
+        guard let problem=error as? URLError else{return false}
+        switch problem.code {
+        case .backgroundSessionInUseByAnotherProcess:
+            return true
+        case .cancelled,.backgroundSessionWasDisconnected:
+            // A user's explicit cancel/pause no longer satisfies row(_:in:).
+            if problem.backgroundTaskCancelledReason == .userForceQuitApplication ||
+                problem.backgroundTaskCancelledReason == .backgroundUpdatesDisabled {
+                park(item,message:"后台传输已停止，点继续下载。")
+                return true
+            }
+        case .timedOut,.networkConnectionLost,.notConnectedToInternet,.cannotConnectToHost:
+            networkInterruptions.insert(item.generation)
+        default:return false
+        }
+        var t=item
+        t.message=tr("正在重新连接")
+        put(t)
+        checkTransfers(in:t.session)
+        return true
+    }
+
+    func urlSession(_ channel:URLSession,didBecomeInvalidWithError error:Error?) {
+        let name=channel.configuration.identifier ?? Space.own
+        guard sessions[name] === channel else{return}
+        sessions[name]=nil
+        let busy=(error as? URLError)?.code == .backgroundSessionInUseByAnotherProcess
+        let affected=rows.filter{$0.session==name && $0.canPause}
+        if !busy && error != nil && !affected.isEmpty {
+            if sessionResets.insert(name).inserted {
+                _=session(name)
+                checkTransfers(in:name)
+            } else {
+                for item in affected {park(item,message:"后台传输已停止，点继续下载。")}
+            }
+        }
+        if callbacks[name] != nil {flushed.insert(name);release(name)}
+    }
+}

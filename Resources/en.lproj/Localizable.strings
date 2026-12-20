@@ -412,3 +412,8 @@
 "暂停下载" = "Pause Download";
 "分享实况照片" = "Share Live Photo";
 "回到顶部" = "Back to Top";
+"网络连接中断" = "Connection interrupted";
+"传输中断，点继续重试。" = "Transfer interrupted. Tap Resume to try again.";
+"恢复分段下载" = "Resuming download segments";
+"后台传输已停止，点继续下载。" = "Background transfer stopped. Tap Resume to continue.";
+"正在重新连接" = "Reconnecting";

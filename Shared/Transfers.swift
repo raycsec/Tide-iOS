@@ -44,6 +44,9 @@ struct Transfer:Identifiable,Codable {
     var expectedCount:Int?=nil
     var plan:SegmentPlan?
     var plain:Bool?=nil
+    // Optional to keep previously saved task records readable.
+    var handoffs:Int?=nil
+    var taskIDs:[Int:Int]?=nil
     var session=Space.own
     var phase:Phase = .waiting
     var message=""
@@ -84,11 +87,14 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     static let shared=Transfers()
     @Published private(set) var rows:[Transfer]=[]
     var sessions:[String:URLSession]=[:]
-    var callbacks:[String:()->Void]=[:]
+    var callbacks=[String:[()->Void]]()
     var processing=Set<UUID>()
     var joining=Set<UUID>()
     var pendingValidation=[UUID:String]()
-    private var reconnectCheck:Task<Void,Never>?
+    var recoveryChecks=Set<String>()
+    var checkAgain=Set<String>()
+    var networkInterruptions=Set<UUID>()
+    var sessionResets=Set<String>()
     var lanes:Int {min(8,max(1,Space.defaults.object(forKey:"lanes") as? Int ?? 4))}
     var batch=Set<UUID>()
     var previous=Date.distantPast
@@ -96,7 +102,6 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     private override init(){
         super.init()
         rows=Transfer.readAll()
-        _=session(Space.own)
     }
     func session(_ name:String)->URLSession {
         if let s=sessions[name]{return s}
@@ -111,29 +116,35 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         // A background session outlives Settings. Each new segment plan reads
         // its own lane count, so a previous low limit must not cap later jobs.
         config.httpMaximumConnectionsPerHost=8
-        config.timeoutIntervalForRequest=45
-        config.timeoutIntervalForResource=86400
+        config.timeoutIntervalForRequest=TransferRecovery.requestTimeout
+        config.timeoutIntervalForResource=3*86400
         config.waitsForConnectivity=true
         let s=URLSession(configuration:config,delegate:self,delegateQueue:OperationQueue.main)
         sessions[name]=s
         return s
     }
     func reconnect(_ name:String,completion:@escaping ()->Void) {
-        callbacks[name]=completion
-        reload();_=session(name)
+        guard name==Space.own || (name==Space.shareID && Space.shared != nil) else{completion();return}
+        // UIKit can deliver a second completion while local work is in flight.
+        // Register it before creating the session that starts delegate delivery.
+        callbacks[name,default:[]].append(completion)
+        _=session(name)
+        reload()
+        if flushed.contains(name) {checkTransfers(in:name);release(name)}
     }
     func reload(){
         let disk=Transfer.readAll()
         let own=Dictionary(uniqueKeysWithValues:rows.filter{$0.session==Space.own && $0.active}.map{($0.id,$0)})
-        rows=disk.map{own[$0.id] ?? $0}
-        for name in Set(rows.filter{$0.canResume && $0.plan==nil}.map(\.session)) {
+        let ids=Set(disk.map(\.id))
+        rows=disk.map{own[$0.id] ?? $0}+own.values.filter{!ids.contains($0.id)}
+        for name in Set(rows.filter{$0.canResume && $0.plan==nil && ($0.session==Space.own || callbacks[$0.session] != nil)}.map(\.session)) {
             suspendPausedTasks(in:name)
         }
         for item in rows where item.phase == .processing && !processing.contains(item.id) && !joining.contains(item.id) && (item.session==Space.own || callbacks[item.session] != nil) {
-            if item.plan != nil {assemble(item)} else {finish(item)}
+            if item.plan != nil {recoverAssembly(item)} else {finish(item)}
         }
         #if MAIN_APP
-        for item in rows where item.active && item.session==Space.shareID { _=session(item.session) }
+        // The extension owns its session until iOS explicitly hands us its events.
         let enabled=ActivityAuthorizationInfo().areActivitiesEnabled && (Space.defaults.object(forKey:"activity") as? Bool ?? true)
         if !enabled {activity=nil;batch.removeAll()}
         for a in Activity<TransferAttributes>.activities where activity?.id != a.id {
@@ -147,41 +158,18 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 beginActivity(active.first?.title ?? tr("拾流"))
                 updateActivity(force:true)
             }
-            reconcileAfterLaunch()
+            if active.contains(where:{$0.session==Space.own}),callbacks[Space.own]==nil {
+                _=session(Space.own)
+                checkTransfers(in:Space.own,afterLaunch:true)
+            }
         }
         #endif
     }
-    #if MAIN_APP
-    // Let restored delegate callbacks finish before looking for orphaned transfers.
-    private func reconcileAfterLaunch(){
-        reconnectCheck?.cancel()
-        let snapshot=Set(rows.filter{$0.session==Space.own && ($0.phase == .running || $0.phase == .waiting)}.map(\.generation))
-        guard !snapshot.isEmpty else{return}
-        reconnectCheck=Task { [weak self] in
-            do {try await Task.sleep(for:.seconds(3))}catch{return}
-            guard let self=self,UIApplication.shared.applicationState == .active else{return}
-            let present:Set<String> = await withCheckedContinuation { c in
-                self.session(Space.own).getAllTasks { tasks in
-                    c.resume(returning:Set(tasks.filter{$0.state == .running}.compactMap(\.taskDescription)))
-                }
-            }
-            guard !Task.isCancelled else{return}
-            for t in self.rows where snapshot.contains(t.generation) {
-                guard t.phase == .running || t.phase == .waiting else{continue}
-                let prefix=t.generation.uuidString
-                if let plan=t.plan {
-                    let absent=plan.remaining.contains{!present.contains(prefix+":\($0)")}
-                    if absent || plan.remaining.isEmpty {self.restoreParts(t)}
-                } else if !present.contains(prefix) && !present.contains(prefix+":0") {
-                    self.stopTasks(t)
-                    self.restartTrack(t)
-                }
-            }
-        }
-    }
-    #endif
     func put(_ t:Transfer,persist:Bool=true){
-        if let i=rows.firstIndex(where:{$0.id==t.id}) {rows[i]=t}
+        if let i=rows.firstIndex(where:{$0.id==t.id}) {
+            if rows[i].generation != t.generation || !t.active {networkInterruptions.remove(rows[i].generation)}
+            rows[i]=t
+        }
         else {rows.insert(t,at:0)}
         if persist {t.write()}
         updateActivity(force:!t.active)
@@ -190,6 +178,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard !assets.isEmpty else{return []}
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
         let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total)}
+        #if MAIN_APP
+        ContinuedDownloads.shared.track(new)
+        #endif
         for item in new {batch.insert(item.id);put(item)}
         beginActivity(post.title)
         for item in new {start(item)}
@@ -201,7 +192,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard index<item.urls.count else{fail(item,"资源不可用，请重新解析。");return}
         let url=item.urls[index]
         var req=Resolver.request(url,site:item.site)
-        req.timeoutInterval=60
+        req.timeoutInterval=TransferRecovery.requestTimeout
         if index>0 {item.usedBackup=true}
         item.generation=UUID()
         item.phase = .running
@@ -213,15 +204,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
         let task=session(item.session).downloadTask(with:req)
         task.taskDescription=item.generation.uuidString+(probe ? ":0":"")
+        item.taskIDs=[(probe ? 0:-1):task.taskIdentifier]
         if item.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,item.attempt)))}
         put(item);task.resume()
     }
-    func row(_ task:URLSessionTask)->Transfer? {
-        guard let ref=task.taskDescription else{return nil}
-        return rows.first{$0.generation.uuidString==String(ref.prefix(36)) && $0.phase == .running}
-    }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
-        guard var item=row(downloadTask),totalBytesExpectedToWrite>0 else{return}
+        guard var item=row(downloadTask,in:session),totalBytesExpectedToWrite>0 else{return}
         if let index=segment(downloadTask) {
             if var plan=item.plan,plan.pieces.indices.contains(index) {
                 plan.pieces[index].bytes=min(plan.pieces[index].count,totalBytesWritten)
@@ -239,7 +227,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         if percent-item.progress>=0.01 {item.progress=percent;put(item,persist:false)}
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL) {
-        guard var item=row(downloadTask) else{return}
+        guard var item=row(downloadTask,in:session) else{return}
+        sessionResets.remove(item.session)
         let http=downloadTask.response as? HTTPURLResponse
         let code=http?.statusCode ?? 0
         let mime=http?.mimeType ?? ""
@@ -284,12 +273,20 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func advance(_ original:Transfer) {
         var item=original
+        item.handoffs=nil;item.taskIDs=nil
         if item.dual && !item.isSecond {
             item.isSecond=true;item.attempt=0;item.progress=0.55;start(item)
         } else {finish(item)}
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
-        guard let e=e,let item=row(task) else{return}
+        guard let item=row(task,in:session) else{return}
+        guard let e else{
+            if networkInterruptions.contains(item.generation) || (item.handoffs ?? 0)>=TransferRecovery.maxHandoffs {
+                checkTransfers(in:item.session)
+            }
+            return
+        }
+        if handleInterruption(e,item:item) {return}
         if segment(task) != nil {
             if item.plan != nil {segmentInterrupted(item,reason:e.localizedDescription)}
             else {fallback(item)}
@@ -382,6 +379,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
               t.phase == .failed || t.phase == .cancelled else{return}
         t.session=Space.own
+        t.handoffs=nil
         batch.insert(t.id)
         beginActivity(t.title)
         if t.plan != nil && t.phase == .failed {
@@ -415,14 +413,17 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     var flushed=Set<String>()
     func urlSessionDidFinishEvents(forBackgroundURLSession session:URLSession) {
-        guard let name=session.configuration.identifier else{return}
-        flushed.insert(name);release(name)
+        guard let name=session.configuration.identifier,sessions[name] === session else{return}
+        flushed.insert(name)
+        checkTransfers(in:name)
+        release(name)
     }
     func release(_ name:String){
-        guard flushed.contains(name),!pendingValidation.values.contains(name),
+        guard flushed.contains(name),!recoveryChecks.contains(name),!pendingValidation.values.contains(name),
               !rows.contains(where:{$0.session==name && (processing.contains($0.id) || joining.contains($0.id))}) else{return}
+        guard let handlers=callbacks.removeValue(forKey:name) else{return}
         flushed.remove(name)
-        callbacks.removeValue(forKey:name)?()
+        handlers.forEach{$0()}
     }
     #if MAIN_APP
     func activityPreferenceChanged(_ enabled:Bool){
@@ -443,6 +444,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     #endif
     func beginActivity(_ title:String) {
         #if MAIN_APP
+        guard !ContinuedDownloads.shared.isManaging else{return}
         guard activity==nil,UIApplication.shared.applicationState == .active,ActivityAuthorizationInfo().areActivitiesEnabled,Space.defaults.object(forKey:"activity") as? Bool != false else{return}
         let state=TransferAttributes.ContentState(progress:0,detail:tr("正在下载"),total:batch.count,ended:false)
         activity=try? Activity.request(attributes:TransferAttributes(title:String(title.prefix(52))),content:ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:1800)),pushType:nil)

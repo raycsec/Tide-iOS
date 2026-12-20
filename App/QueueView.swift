@@ -170,8 +170,9 @@ struct QueueView:View {
         HStack(spacing:16) {
             Button("分享",systemImage:"square.and.arrow.up"){shareBatch(QueueBatch(items:chosen))}
                 .labelStyle(.iconOnly)
-            Button("存入相册",systemImage:"photo.badge.plus"){checkAlbum(QueueBatch(items:chosen))}
-                .buttonStyle(.glassProminent).tint(.action)
+            Button {checkAlbum(QueueBatch(items:chosen))} label:{
+                Label("存入相册",systemImage:"photo.badge.plus").foregroundStyle(Color.onAction)
+            }.buttonStyle(.glassProminent).tint(.action)
             Button("删除",systemImage:"trash",role:.destructive){decision = .remove(chosen)}
                 .labelStyle(.iconOnly)
         }
@@ -218,7 +219,7 @@ struct QueueView:View {
                 Text(item.asset.quality).font(.caption).foregroundStyle(.secondary).lineLimit(textSize.isAccessibilitySize ? nil:2)
                 if item.active || item.canResume {
                     ProgressView(value:item.progress)
-                    Text("\(Int(item.progress*100))%  "+(item.canResume ? tr("已暂停"):item.message))
+                    Text("\(Int(item.progress*100))%  "+(item.canResume && item.message.isEmpty ? tr("已暂停"):item.message))
                         .monospacedDigit().font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text(item.message).font(.caption).foregroundStyle(item.phase == .failed ? Color.orange:Color.secondary)

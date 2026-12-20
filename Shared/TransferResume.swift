@@ -40,6 +40,7 @@ extension Transfers {
 
     func resume(_ item:Transfer){
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation && $0.canResume}) else{return}
+        t.handoffs=nil
         batch.insert(t.id)
         beginActivity(t.title)
         if t.plan != nil {
@@ -54,10 +55,10 @@ extension Transfers {
         session(t.session).getAllTasks { [weak self] tasks in
             Task { @MainActor in
                 guard let self,var latest=self.rows.first(where:{$0.id==id && $0.generation==generation && $0.phase == .waiting}) else{return}
-                if let task=tasks.first(where:{$0.taskDescription?.hasPrefix(generation.uuidString)==true && $0.state == .suspended}) {
+                if let task=tasks.first(where:{$0.taskDescription?.hasPrefix(generation.uuidString)==true && ($0.state == .suspended || $0.state == .running)}) {
                     latest.phase = .running
                     self.put(latest)
-                    task.resume()
+                    if task.state == .suspended {task.resume()}
                 } else {
                     // iOS may discard an old task. Only restart its current track.
                     self.stopTasks(latest)
@@ -70,8 +71,13 @@ extension Transfers {
 
     func restartTrack(_ item:Transfer){
         var t=item
+        let local=FileManager.default.fileExists(atPath:t.primary.path)
+        if local && (!t.dual || FileManager.default.fileExists(atPath:t.secondary.path)){
+            finish(t)
+            return
+        }
         if t.dual {
-            let second=FileManager.default.fileExists(atPath:t.primary.path)
+            let second=local
             if second != t.isSecond {t.attempt=0}
             t.isSecond=second
         }
@@ -84,6 +90,7 @@ extension Transfers {
         stopTasks(item)
         var pending=item
         pending.generation=UUID()
+        pending.taskIDs=nil
         pending.phase = .waiting
         pending.progress=pending.savedProgress
         pending.message=tr("校验分段")

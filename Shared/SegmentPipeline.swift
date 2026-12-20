@@ -53,20 +53,36 @@ extension Transfers {
         if part==0 {requestRemaining(t)}
         else if plan.pieces.allSatisfy(\.done) {assemble(t)}
     }
-    func requestRemaining(_ t:Transfer) {
+    func requestRemaining(_ t:Transfer,only:Set<Int>?=nil) {
         guard let plan=t.plan,let u=t.urls.dropFirst(max(0,t.attempt-t.retries)).first else{fallback(t);return}
         let indices=plan.remaining
         if indices.isEmpty {assemble(t);return}
-        for i in indices {
+        var updated=t,tasks=[URLSessionDownloadTask]()
+        var identifiers=t.taskIDs ?? [:]
+        for i in indices where only?.contains(i) != false {
             var request=Resolver.request(u,site:t.site)
+            request.timeoutInterval=TransferRecovery.requestTimeout
             request.setValue(plan.pieces[i].header,forHTTPHeaderField:"Range")
             request.setValue(plan.validator,forHTTPHeaderField:"If-Range")
             request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
             let task=session(t.session).downloadTask(with:request)
             task.taskDescription=t.generation.uuidString+":\(i)"
             if t.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,t.attempt)))}
-            task.resume()
+            identifiers[i]=task.taskIdentifier
+            tasks.append(task)
         }
+        updated.taskIDs=identifiers
+        put(updated)
+        tasks.forEach{$0.resume()}
+    }
+    // A kill between the atomic rename and the next task.json write can
+    // leave the completed file in place even though its pieces are gone.
+    func recoverAssembly(_ item:Transfer){
+        guard let plan=item.plan,let length=try? item.primary.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+              Int64(length)==plan.total,validMP4(item.primary) else{assemble(item);return}
+        var t=item
+        clearParts(t);t.plan=nil
+        advance(t)
     }
     func validMP4(_ u:URL)->Bool {
         guard let f=try? FileHandle(forReadingFrom:u) else{return false}

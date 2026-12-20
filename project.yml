@@ -8,8 +8,8 @@ settings:
     SDKROOT: iphoneos
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "1.6.0"
-    CURRENT_PROJECT_VERSION: "27"
+    MARKETING_VERSION: "1.6.1"
+    CURRENT_PROJECT_VERSION: "28"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -43,7 +43,7 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortraitUpsideDown]
         "UISupportedInterfaceOrientations~ipad": [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortraitUpsideDown]
         UIBackgroundModes: [processing]
-        BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).finalize"]
+        BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).finalize", "$(PRODUCT_BUNDLE_IDENTIFIER).downloadBatch.*"]
         CFBundleLocalizations: [zh-Hans, zh-Hant, en]
         NSPhotoLibraryAddUsageDescription: 将你选中的图片和视频添加到系统相册。
         NSSupportsLiveActivities: true
