@@ -1,4 +1,4 @@
-"""Exercise warm and cold image transfers plus a dual-resource Live Photo."""
+"""Three independent loopback servers, one long-lived simulator app process."""
 
 import hashlib
 import http.server
@@ -18,13 +18,48 @@ def simctl(*args):
     return result.stdout.strip()
 
 
-def run(device, bundle, *, live=False, cold=False):
-    case = "cold" if cold else "live" if live else "still"
+class Series:
+    def __init__(self, device, bundle):
+        self.device, self.bundle = device, bundle
+        data = Path(simctl("get_app_container", device, bundle, "data"))
+        if not data.is_absolute() or not (data / "Documents").is_dir():
+            raise RuntimeError("Simulator data container unavailable")
+        self.token = str(uuid.uuid4()).upper()
+        self.root = data / "Documents" / ("BackgroundSeries-" + self.token)
+        self.root.mkdir(mode=0o700)
+        self.pid = None
+        self.ready = True
+
+    def start(self, case, port, nonce):
+        if not self.ready:
+            raise RuntimeError("Previous round did not finish cleanup")
+        self.ready = False
+        if case == "cold":
+            simctl("launch", "--terminate-running-process", self.device, self.bundle, "-TideUITest",
+                   "-BackgroundProbe", str(port), nonce, self.token)
+        else:
+            # Publish the entire command atomically. No URL, path or mode
+            # originates in the file; Swift fixes the order and host itself.
+            tmp = self.root / (case + ".tmp")
+            tmp.write_text(f"{port} {nonce}", encoding="ascii")
+            tmp.replace(self.root / (case + ".request"))
+
+    def verify_process(self, folder):
+        accepted = (folder / "accepted").read_text()
+        cleaned = (folder / "cleaned").read_text()
+        if not accepted.isdecimal() or accepted != cleaned:
+            raise RuntimeError("Invalid simulator round acknowledgement")
+        if self.pid is not None and self.pid != accepted:
+            raise RuntimeError("The simulator app restarted during the series")
+        self.pid = accepted
+        self.ready = True
+
+
+def run(series, case):
+    device, bundle = series.device, series.bundle
+    cold, live = case == "cold", case == "live"
     nonce = str(uuid.uuid4()).upper()
-    data = Path(simctl("get_app_container", device, bundle, "data"))
-    if not data.is_absolute() or not (data / "Documents").is_dir():
-        raise RuntimeError("Simulator data container unavailable")
-    folder = data / "Documents" / ("Background-" + nonce)
+    folder = series.root / nonce
     routes = {f"/{nonce}.jpg": "source.jpg"}
     if live:
         routes[f"/{nonce}.mp4"] = "motion.mp4"
@@ -90,9 +125,9 @@ def run(device, bundle, *, live=False, cold=False):
     def wait(predicate, seconds, description, *, until=None):
         deadline = time.monotonic() + seconds
         while True:
-            if (folder / "failed").is_file():
-                message = (folder / "failed").read_text()[:180].replace("\n", " ")
-                raise RuntimeError(message)
+            for marker in (series.root / "failed", folder / "failed"):
+                if marker.is_file():
+                    raise RuntimeError(marker.read_text()[:180].replace("\n", " "))
             if errors:
                 raise RuntimeError(errors[0])
             if until is not None:
@@ -102,6 +137,14 @@ def run(device, bundle, *, live=False, cold=False):
             if time.monotonic() >= deadline:
                 raise RuntimeError("Timed out waiting for " + description)
             time.sleep(0.1)
+
+    def preparing():
+        for marker in ("accepted", "enqueued", "started"):
+            if marker not in stamps and (folder / marker).is_file():
+                stamp(marker)
+        if time.monotonic() - origin >= 15 and "warmup" not in stamps:
+            stamp("warmup")
+            diagnostics("waiting for enqueue or GET")
 
     class Response(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -133,7 +176,7 @@ def run(device, bundle, *, live=False, cold=False):
                 if cold:
                     # Leave even the HTTP headers unsent until the app reports
                     # that the exact row was at zero when Safari took over.
-                    if not release.wait(timeout=60):
+                    if not release.wait(timeout=120):
                         raise TimeoutError()
                     if diagnostic_only.is_set() or not zero_confirmed():
                         errors.append("Cold response released without a zero-progress background transition")
@@ -150,7 +193,7 @@ def run(device, bundle, *, live=False, cold=False):
                     self.wfile.write(payload[:cut])
                     self.wfile.flush()
                     prefix[name].set()
-                    if not release.wait(timeout=60):
+                    if not release.wait(timeout=120):
                         raise TimeoutError()
                 # Let the still finish first to exercise the transfer's handoff
                 # to a motion task that was already started in the foreground.
@@ -172,16 +215,16 @@ def run(device, bundle, *, live=False, cold=False):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            options = ["-LiveBackgroundProbe"] if live else ["-ColdBackgroundProbe"] if cold else []
-            simctl("launch", "--terminate-running-process", device, bundle, "-TideUITest",
-                   "-BackgroundProbe", str(server.server_port), nonce, *options)
+            stamp("launch" if cold else "command")
+            series.start(case, server.server_port, nonce)
             if cold:
                 # Switch immediately after enqueue. The request itself may still
                 # be waiting to connect, so never gate this launch on a GET.
-                wait(lambda: (folder / "started").exists(), 30, "enqueue of the cold transfer")
+                wait(lambda: (folder / "started").exists(), 60, "enqueue of the cold transfer")
+                stamp("started")
             else:
                 wait(lambda: all(event.is_set() for event in prefix.values()) and (folder / "started").exists(),
-                     30, "foreground requests for " + ", ".join(prefix))
+                     60, "foreground requests for " + ", ".join(prefix), until=preparing)
             if (folder / "background").exists():
                 raise RuntimeError("The app left the foreground before all requests started")
             stamp("ready")
@@ -229,8 +272,9 @@ def run(device, bundle, *, live=False, cold=False):
             diagnostics("before foreground")
             stamp("return")
             simctl("launch", device, bundle)
-            wait(lambda: (folder / "foreground").exists() and (folder / "verified").exists(),
-                 18, "foreground verification of the persisted row")
+            wait(lambda: (folder / "foreground").exists() and (folder / "verified").exists()
+                 and (folder / "cleaned").exists(), 30, "foreground verification and cleanup")
+            series.verify_process(folder)
             payloads = [(folder / name).read_bytes() for name in routes.values()]
             hashes = [hashlib.sha256(payload).hexdigest() for payload in payloads]
             if any(n != 1 for n in counts.values()) or (folder / "verified").read_text().splitlines() != hashes:
@@ -249,21 +293,49 @@ def run(device, bundle, *, live=False, cold=False):
                 print(f"DEFERRED: {subject} confirmed after foreground activation only")
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             diagnostics("failure")
+            diagnostic_only.set()
+            if folder.is_dir() and not (folder / "cleaned").exists():
+                (folder / "abort").touch()
+            if in_background():
+                simctl("launch", device, bundle)
+            if folder.is_dir():
+                deadline = time.monotonic() + 12
+                while not (folder / "cleaned").exists() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                if (folder / "cleaned").exists():
+                    series.verify_process(folder)
             raise
         finally:
             release.set()
             server.shutdown()
             thread.join(timeout=1)
-            if folder.is_dir() and not folder.is_symlink():
+            if series.ready and folder.is_dir() and not folder.is_symlink():
                 shutil.rmtree(folder)
 
 
-if __name__ == "__main__":
+def run_series(device, bundle):
+    series = Series(device, bundle)
     failed = False
-    for name, flags in (("cold", {"cold": True}), ("still", {}), ("live", {"live": True})):
-        try:
-            run(*sys.argv[1:], **flags)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            print(f"FAIL: background transport ({name}): {exc}", flush=True)
-            failed = True
-    sys.exit(1 if failed else 0)
+    try:
+        for name in ("cold", "still", "live"):
+            try:
+                run(series, name)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                print(f"FAIL: background transport ({name}): {exc}", flush=True)
+                failed = True
+                if not series.ready or (series.root / "failed").is_file():
+                    break
+        if not failed:
+            print("PASS: one app process verified all three background rounds", flush=True)
+        return 1 if failed else 0
+    finally:
+        if series.root.is_dir() and not series.root.is_symlink():
+            shutil.rmtree(series.root)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run_series(*sys.argv[1:]))
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"FAIL: background series: {exc}", flush=True)
+        sys.exit(1)

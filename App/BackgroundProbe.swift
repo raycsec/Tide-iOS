@@ -8,21 +8,76 @@ import UIKit
 /// The runner holds each response (including headers for a cold start) until
 /// the app enters the background. The probe holds no background assertion.
 @MainActor enum BackgroundProbe {
+    private static var running = false
+
+    /// The app is launched once. Each subsequent request belongs to this
+    /// series and carries only a loopback port and a fresh fixture UUID.
+    private static func command(_ file: URL) async throws -> (UInt16, String) {
+        let deadline = ProcessInfo.processInfo.systemUptime + 90
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            guard FileManager.default.fileExists(atPath: file.deletingLastPathComponent().path) else {
+                throw CancellationError()
+            }
+            if FileManager.default.fileExists(atPath: file.path) {
+                let info = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? 0) <= 48
+                else { throw Problem("Invalid simulator control file") }
+                let fields = try String(contentsOf: file, encoding: .utf8).split(separator: " ", omittingEmptySubsequences: false)
+                guard fields.count == 2, let port = UInt16(fields[0]), port > 1023,
+                      let nonce = UUID(uuidString: String(fields[1]))?.uuidString
+                else { throw Problem("Invalid loopback port or fixture UUID") }
+                try FileManager.default.removeItem(at: file)
+                return (port, nonce)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw Problem("No next simulator command within 90 seconds")
+    }
+
     static func run() async {
         let args = ProcessInfo.processInfo.arguments
-        guard let i = args.firstIndex(of: "-BackgroundProbe"), args.count > i + 2,
-              let port = UInt16(args[i + 1]), port > 1023,
-              let nonce = UUID(uuidString: args[i + 2])?.uuidString,
-              let address = URL(string: "http://127.0.0.1:\(port)/\(nonce).jpg") else { return }
-        let folder = URL.documentsDirectory.appendingPathComponent("Background-\(nonce)", isDirectory: true)
+        guard !running, let i = args.firstIndex(of: "-BackgroundProbe"), args.count > i + 3,
+              let firstPort = UInt16(args[i + 1]), firstPort > 1023,
+              let firstID = UUID(uuidString: args[i + 2])?.uuidString,
+              let seriesID = UUID(uuidString: args[i + 3])?.uuidString else { return }
+        let series = URL.documentsDirectory.appendingPathComponent("BackgroundSeries-\(seriesID)", isDirectory: true)
+        guard let info = try? series.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              info.isDirectory == true, info.isSymbolicLink != true else { return }
+        running = true
+        defer { running = false }
         let fm = FileManager.default
+        let pid = Data(String(ProcessInfo.processInfo.processIdentifier).utf8)
+        var used = Set<String>()
         do {
-            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-            try await check(folder: folder, address: address, live: args.contains("-LiveBackgroundProbe"),
-                            cold: args.contains("-ColdBackgroundProbe"))
+            for name in ["cold", "still", "live"] {
+                let port: UInt16, nonce: String
+                if name == "cold" {
+                    (port, nonce) = (firstPort, firstID)
+                } else {
+                    (port, nonce) = try await command(series.appendingPathComponent(name + ".request"))
+                }
+                guard used.insert(nonce).inserted,
+                      let url = URL(string: "http://127.0.0.1:\(port)/\(nonce).jpg")
+                else { throw Problem("Repeated or invalid simulator request") }
+                let folder = series.appendingPathComponent(nonce, isDirectory: true)
+                try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+                try pid.write(to: folder.appendingPathComponent("accepted"), options: .atomic)
+                do {
+                    try await check(folder: folder, address: url, live: name == "live", cold: name == "cold")
+                } catch {
+                    let reason = (error as? Problem)?.message ?? "fixture error \((error as NSError).code)"
+                    try Data(reason.utf8).write(to: folder.appendingPathComponent("failed"), options: .atomic)
+                }
+                // check() has returned through all of its defers: the per-round
+                // observers, fixture transfer and private local files are gone.
+                guard !Transfers.shared.rows.contains(where: { $0.source == url }) else {
+                    throw Problem("Previous simulator transfer still present after cleanup")
+                }
+                try pid.write(to: folder.appendingPathComponent("cleaned"), options: .atomic)
+            }
         } catch {
-            let reason = (error as? Problem)?.message ?? "fixture error \((error as NSError).code)"
-            try? Data(reason.utf8).write(to: folder.appendingPathComponent("failed"), options: .atomic)
+            let reason = (error as? Problem)?.message ?? "series error \((error as NSError).code)"
+            try? Data(reason.utf8).write(to: series.appendingPathComponent("failed"), options: .atomic)
         }
     }
 
@@ -50,7 +105,7 @@ import UIKit
         let generations = Set([row.generation, companion.generation])
         // Verify both task IDs in this exact session. The handoff may promote
         // the motion component's tag to be the transfer's current generation.
-        for _ in 0..<30 {
+        for _ in 0..<100 {
             let tags: [URL: UUID] = await withCheckedContinuation { continuation in
                 session.getAllTasks { tasks in
                     var result = [URL: UUID]()
@@ -121,7 +176,7 @@ import UIKit
 
     private static func check(folder: URL, address: URL, live: Bool, cold: Bool) async throws {
         let app = UIApplication.shared
-        for _ in 0..<80 {
+        for _ in 0..<200 {
             if app.applicationState == .active { break }
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -159,6 +214,7 @@ import UIKit
         }
         let generations: Set<UUID>
         if live {
+            try Data().write(to: folder.appendingPathComponent("enqueued"), options: .atomic)
             generations = try await scheduled(initial, in: session)
         } else {
             generations = [initial.generation]
@@ -198,7 +254,9 @@ import UIKit
         var enteredAt: TimeInterval?
         var checkpoints = [2, 10, 25, 50]
         var observedReturn = false
-        for _ in 0..<1800 {
+        let abort = folder.appendingPathComponent("abort")
+        for _ in 0..<2400 {
+            if FileManager.default.fileExists(atPath: abort.path) { throw CancellationError() }
             guard let row = center.rows.first(where: { $0.id == id }) else { throw Problem("Row disappeared") }
             if !observedReturn, FileManager.default.fileExists(atPath: returned.path) {
                 observedReturn = true
