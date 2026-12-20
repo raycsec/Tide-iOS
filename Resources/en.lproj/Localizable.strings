@@ -258,3 +258,11 @@
 "登录 YouTube" = "Sign in to YouTube";
 "在官方网页登录，无需配置。网页登录状态仅供浏览器使用。" = "Sign in on the official site. No setup required. The session stays in your browser.";
 "授权拾流读取频道" = "Connect a channel to Tide";
+"已部分下载" = "Partially downloaded";
+"未登录" = "Signed out";
+"请完成网页验证" = "Verify on site";
+"网络异常" = "Connection error";
+"请打开网页确认" = "Check on site";
+"请返回国内站" = "Open mainland site";
+"请重新同步" = "Sync again";
+"中国大陆 +86" = "Mainland China +86";

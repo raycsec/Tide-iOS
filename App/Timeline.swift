@@ -1,5 +1,6 @@
 import SwiftUI
 import QuickLook
+import Combine
 
 struct Timeline:View {
     @Binding var records:[HistoryItem]
@@ -44,7 +45,7 @@ struct Timeline:View {
                 else if visible.isEmpty {ContentUnavailableView.search(text:search)}
             }
             .refreshable{records=HistoryItem.load();refresh()}
-            .onAppear{refresh()}
+            .onAppear{records=HistoryItem.load();refresh()}
             .onChange(of:finished){_,_ in refresh()}
             .onChange(of:records.map(\.date)){_,_ in refresh()}
             #if DEBUG && targetEnvironment(simulator)
@@ -57,9 +58,22 @@ struct Timeline:View {
         }
     }
 }
+private struct DownloadBadge:View {
+    let progress:DownloadCoverage
+    var body:some View {
+        HStack(spacing:6) {
+            Label(progress.label,systemImage:progress.partial ? "circle.lefthalf.filled":"checkmark.circle.fill")
+            if progress.partial {
+                Text("\(progress.completed)/\(progress.total)").monospacedDigit()
+            }
+        }.foregroundStyle(progress.partial ? Color.tide:Color.green)
+            .accessibilityElement(children:.combine)
+    }
+}
 private struct HistoryRow:View {
     let entry:HistoryEntry
     @State private var first:Resource?
+    @State private var oldKeys:Set<String>?
     var body:some View {
         HStack(spacing:13) {
             ZStack {
@@ -70,8 +84,13 @@ private struct HistoryRow:View {
                 else {Thumb(url:entry.record.thumb,site:entry.record.site)}
             }
             .frame(width:76,height:88).clipShape(.rect(cornerRadius:12))
-            .task(id:entry.id){
-                if entry.files.isEmpty {first=await entry.record.snapshot()?.images.first}
+            .task(id:entry.record.date){
+                if entry.files.isEmpty || entry.record.mediaKeys==nil {
+                    let post=await entry.record.snapshot()
+                    guard !Task.isCancelled else{return}
+                    first=post?.images.first
+                    oldKeys=post?.historyKeys
+                }
             }
             VStack(alignment:.leading,spacing:5) {
                 HStack{
@@ -81,7 +100,7 @@ private struct HistoryRow:View {
                 }.font(.caption)
                 Text(entry.record.title).font(.headline).lineLimit(2)
                 if !entry.files.isEmpty {
-                    Label("已下载",systemImage:"checkmark.circle.fill").foregroundStyle(.green).font(.subheadline)
+                    DownloadBadge(progress:entry.coverage(keys:entry.record.mediaKeys ?? oldKeys)).font(.subheadline)
                 }else{Text(entry.record.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)}
             }
         }.padding(.vertical,6)
@@ -95,8 +114,12 @@ struct HistoryDetail:View {
     @State private var pending=false
     @State private var error=""
     @State private var request=0
+    @State private var refreshedFiles:[Transfer]?
     @Environment(\.dismiss) private var dismiss
     private var record:HistoryItem {entry.record}
+    private var current:HistoryEntry {
+        HistoryEntry(record:record,files:refreshedFiles ?? entry.files)
+    }
     private var canLoad:Bool {
         guard record.url.scheme=="https",record.url.absoluteString.address != nil else{return false}
         return record.url.path.count>1 || record.url.query != nil
@@ -104,7 +127,7 @@ struct HistoryDetail:View {
     var body:some View {
         Group {
             if let post=stored {
-                Detail(post:post,center:center,history:entry,historyPending:pending,historyError:error){_ in
+                Detail(post:post,center:center,history:current,historyPending:pending,historyError:error){_ in
                     dismiss();onSubmit()
                 }
                 .id(post.id)
@@ -112,7 +135,7 @@ struct HistoryDetail:View {
                 ScrollView {
                     VStack(alignment:.leading,spacing:18){
                         Text(record.title).font(.title2.bold()).textSelection(.enabled)
-                        if !entry.files.isEmpty {LocalShelf(entry:entry)}
+                        if !current.files.isEmpty {LocalShelf(entry:current)}
                         if pending {ProgressView("正在解析…")}
                         if !error.isEmpty {Text(error).font(.footnote).foregroundStyle(.secondary)}
                         if !pending && canLoad {Button("重新解析",systemImage:"arrow.clockwise"){request+=1}}
@@ -121,6 +144,10 @@ struct HistoryDetail:View {
             }
         }
         .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
+        .onReceive(center.$rows.map{rows in rows.filter{$0.phase == .finished}}
+            .removeDuplicates(by:{$0.map(\.id)==$1.map(\.id)})){files in
+            refreshedFiles=Transfer.deduplicated(files.filter{HistoryItem($0).id==record.id})
+        }
         .refreshable{request+=1}
         .task(id:request){await load()}
     }
@@ -137,9 +164,7 @@ struct HistoryDetail:View {
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-DetailProbe") && record.url.host=="example.org" {
                 try await Task.sleep(for:.milliseconds(220))
-                var updated=SimulatorProbe.example()
-                updated.text="自动解析测试"
-                stored=updated
+                stored=SimulatorProbe.historyExample()
                 return
             }
             #endif
@@ -158,6 +183,7 @@ struct HistoryDetail:View {
 }
 struct LocalShelf:View {
     let entry:HistoryEntry
+    var keys:Set<String>?=nil
     @State private var viewer=false
     @State private var index=0
     @State private var movie:Resource?
@@ -165,7 +191,7 @@ struct LocalShelf:View {
     private var photos:[Resource]{entry.files.filter{$0.asset.kind != .video}.map(\.localPreview)}
     var body:some View {
         VStack(alignment:.leading,spacing:12){
-            Label("已下载",systemImage:"checkmark.circle.fill").font(.headline).foregroundStyle(.green)
+            DownloadBadge(progress:entry.coverage(keys:keys)).font(.headline)
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:126,maximum:270),spacing:12)],spacing:16){
                         ForEach(entry.files){item in
                             VStack(alignment:.leading,spacing:6) {

@@ -71,7 +71,7 @@ struct Detail:View {
                 }
                 #if MAIN_APP
                 if let entry=history {
-                    if !entry.files.isEmpty {LocalShelf(entry:entry)}
+                    if !entry.files.isEmpty {LocalShelf(entry:entry,keys:post.historyKeys)}
                     Divider()
                     HStack {
                         Text("解析结果").font(.headline)

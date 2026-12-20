@@ -3,6 +3,7 @@ import Security
 import CryptoKit
 import SwiftUI
 import Combine
+import SafariServices
 
 private struct GoogleGrant:Codable {
     let client:String
@@ -156,13 +157,32 @@ private struct GoogleGrant:Codable {
     }
 }
 
+private struct YouTubeLoginSheet:UIViewControllerRepresentable {
+    @Binding var presented:Bool
+    final class Coordinator:NSObject,SFSafariViewControllerDelegate {
+        let presented:Binding<Bool>
+        init(_ presented:Binding<Bool>){self.presented=presented}
+        func safariViewControllerDidFinish(_ controller:SFSafariViewController){presented.wrappedValue=false}
+    }
+    func makeCoordinator()->Coordinator {Coordinator($presented)}
+    func makeUIViewController(context:Context)->SFSafariViewController {
+        let url=URL(string:"https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F")!
+        let browser=SFSafariViewController(url:url)
+        browser.dismissButtonStyle = .done
+        browser.delegate=context.coordinator
+        return browser
+    }
+    func updateUIViewController(_ controller:SFSafariViewController,context:Context){}
+}
+
 struct YouTubeAccountView:View {
     @ObservedObject private var account=YouTubeAccount.shared
     @State private var clientID=YouTubeAccount.shared.client
+    @State private var showLogin=false
     var body:some View {
         Form{
             Section {
-                Link(destination:URL(string:"https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F")!){
+                Button {showLogin=true} label:{
                     Label("登录 YouTube",systemImage:"person.crop.circle")
                 }
                 Link("YouTube Studio",destination:URL(string:"https://studio.youtube.com/")!)
@@ -182,5 +202,17 @@ struct YouTubeAccountView:View {
                 }
             }
         }.navigationTitle("YouTube").navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented:$showLogin){
+            YouTubeLoginSheet(presented:$showLogin).ignoresSafeArea()
+                .presentationDetents([.large]).presentationDragIndicator(.visible)
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        .task {
+            if ProcessInfo.processInfo.arguments.contains("-YouTubeProbe"){
+                try? await Task.sleep(for:.milliseconds(650))
+                showLogin=true
+            }
+        }
+        #endif
     }
 }

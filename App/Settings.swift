@@ -54,8 +54,20 @@ struct Settings:View {
                 }
                 Section {
                     ForEach(AccountCheck.sites,id:\.self){site in
-                        Button {WebSessions.shared.pause(site);login=site} label:{
-                            HStack{SiteBadge(site:site);Text(site.label).foregroundStyle(.primary);Spacer();Text((accounts[site] ?? .checking).text).font(.subheadline).foregroundStyle(accounts[site] == .signedIn ? Color.green:accounts[site] == .expired ? Color.orange:Color.secondary);Image(systemName:"chevron.right").font(.caption)}
+                        Button {
+                            if site == .red {MainlandPage.invalidate()}
+                            WebSessions.shared.pause(site);login=site
+                        } label:{
+                            HStack{
+                                SiteBadge(site:site)
+                                VStack(alignment:.leading,spacing:2){
+                                    Text(site.label).foregroundStyle(.primary)
+                                    if site == .red {Text("中国大陆 +86").font(.caption).foregroundStyle(.secondary)}
+                                }
+                                Spacer()
+                                Text((accounts[site] ?? .checking).text).font(.subheadline).foregroundStyle(accounts[site] == .signedIn ? Color.green:accounts[site] == .expired ? Color.orange:Color.secondary)
+                                Image(systemName:"chevron.right").font(.caption)
+                            }
                         }.contextMenu{Button("清除此平台登录状态",role:.destructive){clear(site)}}
                     }
                     NavigationLink {
@@ -68,28 +80,33 @@ struct Settings:View {
                     Text("登录后点「完成」同步，长按平台可清除登录状态。").font(.footnote).foregroundStyle(.secondary).padding(.vertical,4)
                 }
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("设置")
-            .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {if let s=login {WebSessions.shared.resume(s)};login=nil}})){
-                if let s=login {Browser(site:s){sync(s)}}
+            .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {if let s=login {WebSessions.shared.resume(s)};login=nil;refresh()}})){
+                if login == .red {
+                    MainlandLoginView {accounts[.red] = .signedIn;login=nil;refresh()}
+                } else if let s=login {Browser(site:s){sync(s)}}
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
             .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-StorageProbe"))){
                 NavigationStack {StorageView()}
             }
+            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-YouTubeProbe"))){
+                NavigationStack {YouTubeAccountView()}
+            }
             #endif
             .onChange(of:phase){_,new in if new == .active && login==nil {refresh()}}
-            .refreshable{await validate()}
+            .refreshable{await validate(force:true)}
         }
     }
     func refresh(){checkID+=1}
-    func validate() async {
+    func validate(force:Bool=false) async {
         let pass=checkID
         await WebSessions.shared.synchronize()
         guard !Task.isCancelled && pass==checkID else{return}
         Task{await google.check()}
         for site in AccountCheck.sites {accounts[site] = .checking}
         await withTaskGroup(of:(Site,AccountState).self) { group in
-            for s in AccountCheck.sites {group.addTask{(s,await AccountCheck.state(s))}}
-            for await (s,result) in group where !Task.isCancelled && pass==checkID {accounts[s]=result}
+            for s in AccountCheck.sites {group.addTask{(s,await AccountCheck.state(s,force:force))}}
+            for await (s,result) in group where !Task.isCancelled && pass==checkID && login != s {accounts[s]=result}
         }
     }
     func sync(_ site:Site){
@@ -100,6 +117,7 @@ struct Settings:View {
         }
     }
     func clear(_ site:Site){
+        if site == .red {MainlandPage.invalidate()}
         Task{await WebSessions.shared.signOut(site);refresh()}
     }
 }
@@ -134,8 +152,8 @@ struct Browser:View {
             let v=WKWebView()
             v.navigationDelegate=context.coordinator
             v.allowsBackForwardNavigationGestures=true
-            let links:[Site:String]=[.bili:"https://passport.bilibili.com/h5-app/passport/login",.red:"https://www.xiaohongshu.com/explore",.weibo:"https://passport.weibo.cn/signin/login",.douyin:"https://www.douyin.com/"]
-            if site == .red || site == .douyin {v.customUserAgent=Resolver.desktop}
+            let links:[Site:String]=[.bili:"https://passport.bilibili.com/h5-app/passport/login",.weibo:"https://passport.weibo.cn/signin/login",.douyin:"https://www.douyin.com/"]
+            if site == .douyin {v.customUserAgent=Resolver.desktop}
             if let u=links[site]?.address {v.load(URLRequest(url:u))}
             return v
         }

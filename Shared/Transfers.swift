@@ -41,6 +41,7 @@ struct Transfer:Identifiable,Codable {
     var album:Bool
     var retries:Int
     var source:URL?=nil
+    var expectedCount:Int?=nil
     var plan:SegmentPlan?
     var plain:Bool?=nil
     var session=Space.own
@@ -172,7 +173,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         updateActivity(force:!t.active)
     }
     func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int)->[UUID] {
-        let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:retries,source:post.source)}
+        let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
+        let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:retries,source:post.source,expectedCount:total)}
         for item in new {batch.insert(item.id);put(item)}
         beginActivity(post.title)
         for item in new {start(item)}

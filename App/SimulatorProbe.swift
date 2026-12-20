@@ -4,6 +4,7 @@ import AVFoundation
 import Photos
 import UIKit
 import CoreImage
+import WebKit
 
 @MainActor enum SimulatorProbe {
     static func example() -> Post {
@@ -36,6 +37,8 @@ import CoreImage
         let queue=Transfers.shared
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
         var lines=[String]()
+        do {lines.append(try await signInFixtures())}
+        catch {lines.append("Mainland sign-in test failed: "+String(describing:error))}
         do {
             let address=URL(string:"https://example.org/photo")!
             var item=Transfer(title:"Sunset · 01",site:.web,asset:Resource(kind:.live,urls:[address],w:640,h:480),album:true,retries:0,source:address)
@@ -71,9 +74,20 @@ import CoreImage
             movieRecord.phase = .finished;movieRecord.message=tr("已保存在下载中");movieRecord.write()
             try FileManager.default.copyItem(at:item.secondary,to:movieRecord.primary)
             if await RecordCoverStore.shared.image(for:movieRecord) != nil {lines.append("Local video thumbnail ready")}
-            let joined=HistoryEntry.joined(records:[HistoryItem(example())],transfers:[item,item,movieRecord])
+            let sample=historyExample()
+            let joined=HistoryEntry.joined(records:[HistoryItem(sample)],transfers:[item,item,movieRecord])
             if joined.count==1 && joined[0].files.count==2 {lines.append("PASS: history and downloads joined, duplicate hidden")}
-            HistoryItem.record(example())
+            let partial=joined.first?.coverage()
+            var extra=item
+            extra.asset=sample.images[1]
+            let complete=HistoryEntry(record:HistoryItem(sample),files:[item,movieRecord,extra]).coverage()
+            extra.phase = .failed
+            let failed=HistoryEntry(record:HistoryItem(sample),files:[item,item,movieRecord,extra]).coverage()
+            if partial == DownloadCoverage(completed:2,total:3),failed==partial,
+               complete==DownloadCoverage(completed:3,total:3),!complete.partial {
+                lines.append("PASS: partial 2/3, complete 3/3, duplicate, failed, Live Photo and quality variants")
+            }
+            HistoryItem.record(sample)
             let simulated=HistoryItem.load()
             await LocalStorage.clear()
             if !simulated.isEmpty && simulated.map(\.id)==HistoryItem.load().map(\.id)
@@ -90,6 +104,53 @@ import CoreImage
         }
         if let row=queue.rows.first(where:{ids.contains($0.id)}) {lines.append("Background URLSession "+row.phase.rawValue+" "+row.message)}
         try? (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
+    }
+    static func historyExample()->Post {
+        var sample=example()
+        let still=sample.images[0].urls[0]
+        let address=sample.source
+        sample.images=[
+            Resource(kind:.live,urls:[address],motion:[address],preview:still,w:640,h:480),
+            Resource(kind:.image,urls:[still],w:1080,h:1440)
+        ]
+        sample.videos=[30,60].map{rate in
+            Resource(kind:.video,urls:[address],preview:still,w:640,h:480,fps:Double(rate))
+        }
+        sample.text="自动解析测试"
+        return sample
+    }
+    static func signInFixtures() async throws -> String {
+        let config=WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let browser=WKWebView(frame:CGRect(x:0,y:0,width:390,height:810),configuration:config)
+        defer {browser.stopLoading()}
+        browser.loadHTMLString("<!doctype html><body></body>",baseURL:URL(string:"https://example.org/"))
+        for _ in 0..<60 {
+            if !browser.isLoading && browser.url != nil {break}
+            try await Task.sleep(for:.milliseconds(100))
+        }
+        let cases:[(String,String,String)]=[
+            ("{loggedIn:false}","<article><a href='/user/profile/author123'>我</a></article>","guest"),
+            ("{loggedIn:true,userInfo:{userId:'sample-user'}}","","member"),
+            ("{loggedIn:false}","<div class='side-bar'><a href='https://www.xiaohongshu.com/user/profile/sample123'>我</a></div>","member"),
+            ("{loggedIn:true,userInfo:{userId:'sample-user'}}","<div class='captcha-container'>Verify</div>","challenge"),
+            ("{loggedIn:true,userInfo:{userId:'sample-user'}}","<div class='login-container'>Login</div>","guest"),
+            ("{loggedIn:true,userInfo:{guest:true,userId:'anon'}}","","guest"),
+            ("{loggedIn:true,userInfo:{}}","<div class='login-container' hidden>Login</div>","unknown")
+        ]
+        for (index,row) in cases.enumerated(){
+            let js="""
+            (() => {
+              const location={origin:"https://www.xiaohongshu.com",pathname:"/explore"};
+              window.__INITIAL_STATE__={user:\(row.0)};
+              document.body.innerHTML="\(row.1)";
+              return \(MainlandPage.script);
+            })()
+            """
+            let output=try await browser.evaluateJavaScript(js)
+            guard output as? String == row.2 else{throw Problem("WebKit case \(index)")}
+        }
+        return "PASS: WebKit mainland account checks (\(cases.count) local cases)"
     }
     static func movie(_ file:URL) async throws {
         let writer=try AVAssetWriter(url:file,fileType:.mp4)

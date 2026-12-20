@@ -1,6 +1,34 @@
 import CryptoKit
 import Foundation
 
+// A work offers a set of photos plus one selectable video track. Alternate
+// encodes of that track and the motion component of a Live Photo are not new items.
+extension Resource {
+    func historyKey(site:Site)->String {
+        if kind == .video {return "video"}
+        let uri=urls.first
+        let path:String
+        if !key.isEmpty {path=key}
+        else if site == .web {path=uri?.absoluteString ?? id.uuidString}
+        else {path=uri?.path.trimmingCharacters(in:CharacterSet(charactersIn:"/")) ?? id.uuidString}
+        let kindKey=kind == .live || !motion.isEmpty ? "live:":"photo:"
+        return kindKey+Data(SHA256.hash(data:Data(path.utf8)).prefix(16)).base64EncodedString()
+    }
+}
+extension Post {
+    var historyKeys:Set<String> {
+        var keys=Set(images.map{$0.historyKey(site:site)})
+        if !videos.isEmpty {keys.insert("video")}
+        return keys
+    }
+}
+struct DownloadCoverage:Equatable {
+    let completed:Int
+    let total:Int
+    var partial:Bool {completed<total}
+    var label:String {partial ? tr("已部分下载"):tr("已下载")}
+}
+
 extension Transfer {
     var contentIdentity:String {
         let item=asset
@@ -35,6 +63,7 @@ struct HistoryItem:Codable,Identifiable {
     var site:Site
     var summary:String
     var thumb:URL?
+    var mediaKeys:Set<String>?=nil
     var date=Date()
     var id:String {Self.identity(site:site,url:url,title:title)}
     static func identity(site:Site,url:URL,title:String)->String {
@@ -72,6 +101,7 @@ struct HistoryItem:Codable,Identifiable {
     }
     init(_ post:Post) {
         url=post.source;title=post.title;site=post.site;summary=post.summary;thumb=post.cover
+        mediaKeys=post.historyKeys
     }
     init(_ t:Transfer) {
         url=t.source ?? t.resultURL
@@ -89,6 +119,13 @@ struct HistoryItem:Codable,Identifiable {
         try? JSONEncoder().encode(Array(items.prefix(60))).write(to:path,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
     }
     func updateSnapshot(_ post:Post) {
+        var items=Self.load()
+        if let i=items.firstIndex(where:{$0.id==id}) {
+            items[i].mediaKeys=post.historyKeys
+            items[i].summary=post.summary
+            if let cover=post.cover {items[i].thumb=cover}
+            Self.write(items)
+        }
         let file=snapshotURL
         Self.snapshotQueue.async {
             guard self.hiddenBefore==nil else{return}
@@ -123,6 +160,14 @@ struct HistoryEntry:Identifiable {
     var files:[Transfer]
     var id:String {record.id}
     var date:Date {max(record.date,files.first?.created ?? .distantPast)}
+    func coverage(keys:Set<String>?=nil)->DownloadCoverage {
+        let delivered=Set(files.filter{$0.phase == .finished}.map{$0.asset.historyKey(site:$0.site)})
+        if let expected=keys ?? record.mediaKeys,!expected.isEmpty {
+            return DownloadCoverage(completed:delivered.intersection(expected).count,total:expected.count)
+        }
+        let count=files.compactMap(\.expectedCount).max() ?? 0
+        return DownloadCoverage(completed:delivered.count,total:max(count,delivered.count))
+    }
     static func joined(records:[HistoryItem],transfers:[Transfer])->[HistoryEntry] {
         var entries=[String:HistoryEntry]()
         for record in records where entries[record.id]==nil {

@@ -120,6 +120,7 @@ struct Root:View {
             }
             else if args.contains("-HistoryProbe"){tab=2}
             else if args.contains("-ConfigProbe"){tab=3}
+            else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe"){tab=1}
             else if args.contains("-DetailProbe"){tab=2}

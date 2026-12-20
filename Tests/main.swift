@@ -83,7 +83,14 @@ print("PASS: short links, declared length, incomplete headers, restricted pages"
 try verifyJPEGPair()
 precondition(AccountCheck.read(.bili,["data":["isLogin":true]]) == .signedIn)
 precondition(AccountCheck.read(.bili,["code":-101]) == .expired)
-precondition(AccountCheck.read(.red,["data":["guest":true]]) == .uncertain)
+precondition(MainlandSite.result("member",at:MainlandSite.entry) == .signedIn)
+precondition(MainlandSite.result("guest",at:MainlandSite.entry) == .guest)
+precondition(MainlandSite.result("challenge",at:MainlandSite.entry) == .challenge)
+precondition(MainlandSite.result("unknown",at:MainlandSite.entry) == .confirmWeb)
+for site in ["http://www.xiaohongshu.com","https://xiaohongshu.com.invalid","https://www.rednote.com","https://www.xiaohongshu.com:1234","https://xhslink.com/"] {
+    precondition(MainlandSite.result("member",at:URL(string:site)!) == .mainlandOnly)
+}
+print("PASS: mainland website origin and login states")
 precondition(AccountCheck.read(.douyin,["status_code":0,"user":["uid":"123"]]) == .signedIn)
 precondition(AccountCheck.read(.weibo,[:]) == .uncertain)
 print("PASS: account validation states")

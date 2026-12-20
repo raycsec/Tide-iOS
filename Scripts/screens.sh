@@ -44,6 +44,7 @@ shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
 shot "$PHONE" zh-Hans light -StorageProbe Storage
 shot "$PHONE" en dark -ConfigProbe Settings
+shot "$PHONE" zh-Hans light -YouTubeProbe YouTube
 xcrun simctl shutdown "$PHONE" || true
 boot "$DUO"
 install "$DUO"
@@ -51,3 +52,5 @@ shot "$DUO" en light -HomeProbe Duo
 shot "$DUO" zh-Hant dark -GalleryProbe DuoGallery
 shot "$DUO" zh-Hant dark -HomeProbe DuoNight
 xcrun simctl shutdown "$DUO" || true
+grep -q 'PASS: WebKit mainland account checks' out/Build.txt
+grep -q 'PASS: partial 2/3, complete 3/3' out/Build.txt
