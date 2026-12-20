@@ -27,3 +27,11 @@ precondition(duration?.images.map(\.motionMillis)==[6000,2207] && duration?.imag
 let post=Resolver.generic(page(#"<meta content="Title" property="og:title"><meta property="og:image" content="/test.png"><video src="https://media.example.com/clip.mp4"></video>"#),site:.web)
 precondition(post.title=="Title" && post.images.count==1 && post.videos.count==1)
 print("PASS: share text, image resize, XHS, Douyin, Bilibili DASH, Weibo, HTML video and image")
+func linkTask(_ host:String)->String {
+    let raw:[String:Any]=["version":1,"title":"配对测试","retries":2,"items":[["index":2,"kind":"live","url":"https://ci.xiaohongshu.com/demo","motion":["https://"+host+"/demo.mp4"],"duration":6000]]]
+    return try! JSONSerialization.data(withJSONObject:raw).base64EncodedString().replacingOccurrences(of:"+",with:"-").replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
+}
+let bridge=try! LiveImport.parse(linkTask("sns-video-v3.xhscdn.com")).assets()
+precondition(bridge.count==1 && bridge[0].kind == .live && bridge[0].motionMillis==6000)
+precondition((try? LiveImport.parse(linkTask("sns-video-v3.xhscdn.com.invalid"))) == nil)
+print("PASS: native Live Photo handoff validation")

@@ -19,7 +19,7 @@ for target in [app,app/'PlugIns/TideShare.appex',app/'PlugIns/TideActivity.appex
  assert not (target/'embedded.mobileprovision').exists()
  checks.append(' '.join([p['CFBundleIdentifier'],p['DTSDKName'],p['MinimumOSVersion']]))
 print(checks)
-Path('out/Build.txt').write_text('\n'.join(checks))
+Path('out/Build.txt').write_text('\n'.join(checks)+'\n')
 PY
 (cd build && /usr/bin/zip -qry ../out/Tide.ipa Payload)
 shasum -a 256 out/Tide.ipa | tee -a out/Build.txt

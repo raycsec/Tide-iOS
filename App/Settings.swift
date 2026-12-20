@@ -5,6 +5,7 @@ struct Settings:View {
     @Environment(\.dismiss) var dismiss
     @AppStorage("theme",store:Space.defaults) var theme=0
     @AppStorage("autoClip",store:Space.defaults) var clip=true
+    @AppStorage("liveImport",store:Space.defaults) var liveImport=false
     @AppStorage("activity",store:Space.defaults) var activity=true
     @AppStorage("album",store:Space.defaults) var album=true
     @AppStorage("edge",store:Space.defaults) var edge=0
@@ -21,6 +22,7 @@ struct Settings:View {
                     Toggle("剪贴板识别",isOn:$clip)
                     Toggle("保存到相册",isOn:$album)
                     Toggle("实时活动",isOn:$activity)
+                    Toggle("自动接收实况下载链接",isOn:$liveImport)
                     Toggle("默认勾选文案",isOn:$copy)
                     Picker("外观",selection:$theme){Text("跟随系统").tag(0);Text("浅色").tag(1);Text("深色").tag(2)}
                 }

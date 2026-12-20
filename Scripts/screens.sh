@@ -12,11 +12,9 @@ xcrun simctl launch "$UDID" "$bundle" -TideUITest
 data=$(xcrun simctl get_app_container "$UDID" "$bundle" data)
 sleep 4
 xcrun simctl io "$UDID" screenshot out/Tide.png
-xcrun simctl openurl "$UDID" 'tide://downloads'
-sleep 2
-xcrun simctl io "$UDID" screenshot out/Downloads.png
-xcrun simctl openurl "$UDID" 'tide://download?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgithub%2Fexplore%2Fmain%2Ftopics%2Fswift%2Fswift.png'
 sleep 3
+xcrun simctl io "$UDID" screenshot out/Downloads.png
+sleep 5
 xcrun simctl io "$UDID" screenshot out/Preview.png
 for t in $(seq 1 25); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 echo >> out/Build.txt

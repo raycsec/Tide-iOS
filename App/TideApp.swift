@@ -49,6 +49,9 @@ struct Root:View {
     @State private var lastChange = -1
     @State private var lookup:Task<Void,Never>?
     @State private var clipTask:Task<Void,Never>?
+    @AppStorage("liveImport",store:Space.defaults) private var liveImport=false
+    @State private var pending:LiveImport?
+    @State private var importError=""
     @FocusState private var focused:Bool
     var body:some View {
         TabView(selection:$tab) {
@@ -63,10 +66,16 @@ struct Root:View {
             }
         }
         .onOpenURL {url in
-            if url.host=="downloads" {selected=nil;settings=false;tab=1;return}
-            if let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems,
-               let text=args.first(where:{$0.name=="url" || $0.name=="text"})?.value {open(text)}
+            route(url)
         }
+        .alert("允许自动保存实况？",isPresented:Binding(get:{pending != nil},set:{if !$0 {pending=nil}}),presenting:pending){task in
+            Button("允许并保存"){liveImport=true;accept(task)}
+            Button("仅本次"){accept(task)}
+            Button("取消",role:.cancel){}
+        }message:{task in
+            Text("这次共 \(task.items.count) 项。允许后，快捷指令或其他应用可通过拾流链接提交小红书实况任务。可在设置中关闭。")
+        }
+        .alert("无法接收任务",isPresented:Binding(get:{!importError.isEmpty},set:{if !$0 {importError=""}})){}message:{Text(importError)}
         .onReceive(incoming.$url){u in if let u=u{incoming.url=nil;open(u.absoluteString)}}
         .onChange(of:phase,initial:true){_,now in
             if now == .active {center.reload();readPasteboard()}
@@ -77,7 +86,17 @@ struct Root:View {
         }
         #if DEBUG && targetEnvironment(simulator)
         .task {
-            if ProcessInfo.processInfo.arguments.contains("-TideUITest") {await SimulatorProbe.run()}
+            if ProcessInfo.processInfo.arguments.contains("-TideUITest") {
+                await SimulatorProbe.run()
+            }
+        }
+        .task {
+            if ProcessInfo.processInfo.arguments.contains("-TideUITest") {
+                try? await Task.sleep(nanoseconds:5_000_000_000)
+                route(URL(string:"tide://downloads")!)
+                try? await Task.sleep(nanoseconds:3_000_000_000)
+                route(URL(string:"tide://download?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgithub%2Fexplore%2Fmain%2Ftopics%2Fswift%2Fswift.png")!)
+            }
         }
         #endif
     }
@@ -135,6 +154,31 @@ struct Root:View {
             }.scrollDismissesKeyboard(.interactively)
             .background(TideBackground()).navigationTitle("拾流")
             .toolbar {ToolbarItem(placement:.topBarTrailing){Button("设置",systemImage:"gearshape"){settings=true}}}
+        }
+    }
+    func route(_ url:URL){
+        let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
+        if url.host=="downloads" {selected=nil;settings=false;tab=1;return}
+        if url.host=="live",let raw=args.first(where:{$0.name=="job"})?.value {
+            do {
+                let task=try LiveImport.parse(raw)
+                selected=nil;settings=false
+                if liveImport {accept(task)} else {pending=task}
+            } catch {importError=error.localizedDescription}
+            return
+        }
+        if let text=args.first(where:{$0.name=="url" || $0.name=="text"})?.value {open(text)}
+    }
+    func accept(_ task:LiveImport){
+        pending=nil
+        Task {
+            do {
+                let assets=try task.assets()
+                _=await Library.prepare()
+                let post=Post(source:URL(string:"https://www.xiaohongshu.com/")!,site:.red,title:task.title.isEmpty ? "小红书实况":task.title)
+                _=center.enqueue(assets,post:post,album:true,retries:task.retries)
+                tab=1
+            } catch {importError=error.localizedDescription}
         }
     }
     func open(_ text:String){
