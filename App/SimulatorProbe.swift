@@ -87,6 +87,8 @@ import WebKit
             }
             try jpg.write(to:item.primary)
             try await movie(item.secondary)
+            do {lines.append(try await PairProbe.run(jpg,item.secondary))}
+            catch {lines.append("Standalone fixture: "+String(describing:error))}
             try await Library.pair(item.primary,motion:item.secondary,output:item.resultURL,video:item.file("paired.mov"))
             let paired=try Data(contentsOf:item.resultURL)
             let marker=Data([255,218])

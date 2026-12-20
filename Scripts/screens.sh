@@ -2,8 +2,15 @@
 set -euo pipefail
 xcrun simctl list devices available --json > build/devices.json
 pick() {
-  python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; print(next(d["udid"] for rt,rows in sorted(all.items(),key=lambda kv:"iOS-27-3" not in kv[0]) for d in rows if "iOS-27" in rt and d["name"]==sys.argv[1]))' "$1"
+  python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; print(next(d["udid"] for rt,rows in all.items() for d in rows if sys.argv[2] in rt and d["name"]==sys.argv[1]))' "$1" "$runtime"
 }
+runtime=iOS-27-3
+flags=()
+if ! (pick "iPhone 18 Pro" && pick "iPhone Duo") >/dev/null 2>&1; then
+  runtime=iOS-27-2
+  flags=(IPHONEOS_DEPLOYMENT_TARGET=27.2 TIDE_TEST_CONDITIONS=TIDE_OLDER_SIM)
+fi
+echo "UI runtime $runtime (simulator only)" | tee -a out/Build.txt
 PHONE=$(pick "iPhone 18 Pro")
 DUO=$(pick "iPhone Duo")
 bundle=app.raysec.tide
@@ -36,7 +43,7 @@ shot() {
   fi
 }
 boot "$PHONE"
-xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -quiet build
+xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -quiet build
 install "$PHONE"
 shot "$PHONE" zh-Hans light -URLProbe Tide
 data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)

@@ -23,7 +23,7 @@ for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'Pl
  if not suffix:
   assert p['BGTaskSchedulerPermittedIdentifiers']==[identity+'.finalize']
   assert p['CFBundleURLTypes'][0]['CFBundleURLName']==identity
- assert p['DTSDKName'].startswith('iphoneos27.') and (target/p['CFBundleExecutable']).stat().st_size>10000
+ assert p['MinimumOSVersion']=='27.3' and p['DTSDKName'].startswith('iphoneos27.3') and (target/p['CFBundleExecutable']).stat().st_size>10000
  assert not (target/'embedded.mobileprovision').exists()
  checks.append(' '.join([p['CFBundleIdentifier'],p['DTSDKName'],p['MinimumOSVersion']]))
 metadata=(app/'Metadata.appintents/extract.actionsdata').read_bytes()

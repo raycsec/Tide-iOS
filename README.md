@@ -1,6 +1,6 @@
 # 拾流 · Tide
 
-iPhone 原生下载工具。SwiftUI 和 Liquid Glass 界面，iOS 27 SDK 编译，部署目标为 iOS 26.0。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
+iPhone 原生下载工具。SwiftUI 和 Liquid Glass 界面，iOS 27.3 SDK 编译，最低系统为 iOS 27.3。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
 ## 1.4.0
 
