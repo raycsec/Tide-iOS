@@ -27,11 +27,20 @@ jobs:
           swiftc -swift-version 5 Shared/Resolver.swift Tests/main.swift -o /tmp/parse-test
           /tmp/parse-test
       - name: Build for iPhone
-        if: hashFiles('App/TideApp.swift') != ''
         run: bash Scripts/build.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Tide-unsigned
+          path: out/Tide.ipa
+          retention-days: 14
+      - name: Check simulator, Live Photo and URLSession
+        timeout-minutes: 6
+        run: bash Scripts/screens.sh
       - uses: actions/upload-artifact@v6
         if: always() && hashFiles('out/Tide.ipa') != ''
         with:
-          name: Tide-unsigned
-          path: out/
+          name: Tide-validation
+          path: |
+            out/Build.txt
+            out/*.png
           retention-days: 14

@@ -174,6 +174,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             guard let img=CGImageSourceCreateWithURL(location as CFURL,nil),CGImageSourceGetCount(img)>0,
                   let type=CGImageSourceGetType(img) as String? else {error(item,"图片解码失败。");return}
             item.fileExt=["public.png":"png","public.heic":"heic","public.avif":"avif","org.webmproject.webp":"webp","com.compuserve.gif":"gif"][type] ?? "jpg"
+            if let info=CGImageSourceCopyPropertiesAtIndex(img,0,nil) as? [CFString:Any] {
+                item.asset.w=info[kCGImagePropertyPixelWidth] as? Int ?? item.asset.w
+                item.asset.h=info[kCGImagePropertyPixelHeight] as? Int ?? item.asset.h
+            }
         } else {
             guard let h=try? FileHandle(forReadingFrom:location) else{error(item,"视频无法读取。");return}
             let data=(try? h.read(upToCount:128)) ?? Data()

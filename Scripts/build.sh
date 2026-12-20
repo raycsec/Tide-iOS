@@ -23,4 +23,3 @@ Path('out/Build.txt').write_text('\n'.join(checks))
 PY
 (cd build && /usr/bin/zip -qry ../out/Tide.ipa Payload)
 shasum -a 256 out/Tide.ipa | tee -a out/Build.txt
-if test -f Scripts/screens.sh; then bash Scripts/screens.sh; fi

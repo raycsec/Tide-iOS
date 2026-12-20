@@ -39,6 +39,7 @@ struct Resource: Codable, Identifiable, Hashable {
     var audio:[URL]=[]
     var sounds:[SoundTrack]=[]
     var motion:[URL]=[]
+    var motionMillis:Int=0
     var preview:URL?=nil
     var w:Int=0
     var h:Int=0
@@ -172,7 +173,13 @@ enum Resolver {
         case "jpeg","jpg","png","heic","webp","gif","avif":return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[u])])
         default:break
         }
-        let page=try await fetch(u,site:site)
+        let page:Page
+        do {page=try await fetch(u,site:site)}
+        catch {
+            if site == .bili && u.path.contains("/video/") {return try await bilibili(Page(url:u,body:""))}
+            if site == .douyin && (u.path.contains("/video/") || u.path.contains("/note/")) {page=Page(url:u,body:"")}
+            else {throw error}
+        }
         if page.mime.hasPrefix("video/"){return Post(source:u,site:site,title:u.lastPathComponent,videos:[Resource(kind:.video,urls:[page.url])])}
         if page.mime.hasPrefix("image/"){return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[page.url])])}
         let dest=Site.detect(page.url)
@@ -192,6 +199,9 @@ enum Resolver {
         case .bili:return try await bilibili(page)
         case .weibo:
             let code=page.url.lastPathComponent
+            if let rich=weiboPage(page) {return rich}
+            if !code.one(#"^(\d{10,20})$"#).isEmpty,let u=("https://weibo.com/2/detail/"+code).address,
+               u != page.url,let share=try? await fetch(u,site:.weibo),let richer=weiboPage(share){return richer}
             if !code.one(#"^([a-zA-Z0-9]{7,24})$"#).isEmpty,
                let a=URL(string:"https://m.weibo.cn/statuses/show?id="+code),
                let reply=try? await fetch(a,site:.weibo),let post=weibo(reply.json.obj("data"),url:page.url){return post}
@@ -252,9 +262,10 @@ enum Resolver {
             options.sort {$0.num("width")*$0.num("height") > $1.num("width")*$1.num("height")}
             for v in options {
                 let candidates=[v.str("masterUrl").address,v.str("master_url").address].compactMap{$0}
+                if item.motion.isEmpty {item.motionMillis=v.num("duration")}
                 item.motion += (candidates+v.urls("backupUrls")+v.urls("backup_urls")).filter{$0.pathExtension != "m3u8"}
             }
-            if !item.motion.isEmpty {item.tag="实况"}
+            if !item.motion.isEmpty {item.tag=item.motionMillis>0 ? String(format:"实况 %.1f 秒",Double(item.motionMillis)/1000):"实况"}
             if !key.one(#"^([a-zA-Z0-9_./~-]+)$"#).isEmpty && !key.contains("..") {
                 item.key=key
                 let ci="https://ci.xiaohongshu.com/"+key+"?imageView2/"
@@ -303,6 +314,20 @@ enum Resolver {
         if p.images.isEmpty,let c=cover {p.images=[Resource(kind:.image,urls:[c],tag:"封面")]}
         return p
     }
+    static func weiboPage(_ page:Page)->Post? {
+        let body=page.body.replacingOccurrences(of:"\\\"",with:"\"").replacingOccurrences(of:"\\/",with:"/")
+        let matches=body.one(#"(?s)"pics"\s*:\s*(\[.*?\])"#)
+        guard let pics=(try? JSONSerialization.jsonObject(with:Data(matches.utf8))) as? [Object] else{return nil}
+        var p=generic(page,site:.weibo)
+        let list=pics.compactMap{pic->Resource? in
+            guard let u=pic.str("url").address,u.host?.hasSuffix(".sinaimg.cn")==true else{return nil}
+            let full=u.absoluteString.replacingOccurrences(of:#"/(?:cmw|wap|mw)[0-9]+/"#,with:"/large/",options:.regularExpression).address
+            return Resource(kind:.image,urls:[full,u].compactMap{$0},preview:u)
+        }
+        if list.isEmpty {return nil}
+        p.images=list
+        return p
+    }
     static func weibo(_ d:Object,url:URL)->Post? {
         guard !d.isEmpty else{return nil}
         let text=d.str("text").replacingOccurrences(of:"<[^>]+>",with:"",options:.regularExpression).cleaned
@@ -335,12 +360,15 @@ enum Resolver {
         let current=pages.indices.contains(part-1) ? pages[part-1] : video
         let cid=current.str("cid")
         var play=state(page.body,"__playinfo__").obj("data")
-        if !cid.isEmpty && play.obj("dash").rows("video").isEmpty && play.rows("durl").isEmpty {
+        let loggedIn=HTTPCookieStorage.shared.cookies?.contains(where:{$0.name=="SESSDATA" && $0.domain.hasSuffix("bilibili.com")})==true
+        let noTracks=play.obj("dash").rows("video").isEmpty && play.rows("durl").isEmpty
+        if !cid.isEmpty && (loggedIn || noTracks) {
             for fn in [4048,0] {
                 let addr="https://api.bilibili.com/x/player/playurl?\(query)&cid=\(cid)&qn=127&fnval=\(fn)&platform=html5&fourk=1"
                 if let u=addr.address,let reply=try? await fetch(u,site:.bili){
-                    play=reply.json.obj("data")
-                    if !play.obj("dash").rows("video").isEmpty || !play.rows("durl").isEmpty {break}
+                    let alt=reply.json.obj("data")
+                    if !alt.obj("dash").rows("video").isEmpty || (noTracks && !alt.rows("durl").isEmpty) {play=alt;break}
+                    if !noTracks {break}
                 }
             }
         }

@@ -83,10 +83,33 @@ struct Detail:View {
     @State var saving=false
     @State var qualities=false
     @State var ready=false
+    @State var actual:[UUID:CGSize]=[:]
+    func adjusted(_ source:Resource)->Resource {
+        var item=source
+        if let s=actual[item.id] {item.w=Int(s.width);item.h=Int(s.height)}
+        return item
+    }
+    func measure(_ item:Resource) async {
+        guard !item.key.isEmpty,actual[item.id]==nil,let url=item.urls.first else{return}
+        var request=Resolver.request(url,site:post.site)
+        request.setValue("bytes=0-32767",forHTTPHeaderField:"Range")
+        do {
+            let (bytes,response)=try await URLSession.shared.bytes(for:request)
+            guard let http=response as? HTTPURLResponse,(200...299).contains(http.statusCode) else{return}
+            var data=Data()
+            for try await byte in bytes {data.append(byte);if data.count>=32768 {break}}
+            let reader=CGImageSourceCreateIncremental(nil)
+            CGImageSourceUpdateData(reader,data as CFData,false)
+            if let info=CGImageSourceCopyPropertiesAtIndex(reader,0,nil) as? [CFString:Any],
+               let w=info[kCGImagePropertyPixelWidth] as? Int,let h=info[kCGImagePropertyPixelHeight] as? Int,w>0,h>0 {
+                actual[item.id]=CGSize(width:w,height:h)
+            }
+        } catch {}
+    }
     var current:Resource? {post.videos.indices.contains(videoIndex) ? post.videos[videoIndex]:nil}
     var selected:[Resource] {
         var list=post.images.filter{picked.contains($0.id)}.map{v -> Resource in
-            var item=v.formatted(edge:edge,q:quality)
+            var item=adjusted(v).formatted(edge:edge,q:quality)
             if !v.motion.isEmpty {item.kind = .live}
             return item
         }
@@ -150,12 +173,14 @@ struct Detail:View {
                         .overlay{Thumb(url:pic.thumb,site:post.site,fallback:pic.urls.first).allowsHitTesting(false)}
                         .overlay(alignment:.bottomLeading){
                             HStack(spacing:3){
-                                if !pic.motion.isEmpty {Image(systemName:"livephoto");Text("实况")}
-                                Text(pic.formatted(edge:edge,q:quality).resolution)
-                            }.font(.caption2.bold()).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom))
+                                if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):"实况")}
+                                Spacer(minLength:1)
+                                Text(adjusted(pic).formatted(edge:edge,q:quality).resolution)
+                            }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom))
                         }
                         .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{position=i;viewer=true}
                         .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.accessibilityLabel("选择图片 \(i+1)")}
+                        .task{await measure(pic)}
                 }
             }
         }
@@ -235,13 +260,13 @@ struct Detail:View {
                 Spacer()
                 let item=post.images[position]
                 if let motion=item.motion.first {Button("实况预览",systemImage:"livephoto"){playing=motion}.buttonStyle(.glass)}
-                Text(item.formatted(edge:edge,q:quality).quality).font(.subheadline)
+                Text(adjusted(item).formatted(edge:edge,q:quality).quality).font(.subheadline)
             }.padding()
         }.preferredColorScheme(.dark)
         .sheet(isPresented:Binding(get:{playing != nil},set:{if !$0 {playing=nil}})){if let u=playing{MoviePreview(url:u)}}
     }
     var qualitySheet:some View {
-        let sample=post.images.first{picked.contains($0.id)} ?? post.images[0]
+        let sample=adjusted(post.images.first{picked.contains($0.id)} ?? post.images[0])
         return NavigationStack {
             List {
                 Section("分辨率"){
