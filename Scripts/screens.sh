@@ -128,6 +128,7 @@ xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -TideUITest -
 for t in $(seq 1 48); do if [ -f "$data/Documents/activity-test.txt" ]; then break; fi; sleep 1; done
 cat "$data/Documents/activity-test.txt" | tee -a out/Build.txt
 grep -q '^PASS: native Live Activity views' out/Build.txt
+grep -q 'Live Activity icons resolved as SF Symbols' out/Build.txt
 cp "$data/Documents/ActivityLight.png" "$data/Documents/ActivityDark.png" out/
 shot "$PHONE" zh-Hans light -URLProbe Tide
 for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done

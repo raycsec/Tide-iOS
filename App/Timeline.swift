@@ -208,7 +208,6 @@ struct Timeline:View {
 }
 private struct DownloadBadge:View {
     let progress:DownloadCoverage
-    @ScaledMetric(relativeTo:.caption) private var symbolSize:CGFloat=12
     init(progress:DownloadCoverage){self.progress=progress}
     private var symbol:String {
         if progress.completed==0 {return "folder"}
@@ -223,20 +222,7 @@ private struct DownloadBadge:View {
         return progress.label
     }
     var body:some View {
-        HStack(alignment:.center,spacing:4) {
-            Image(systemName:symbol)
-                .symbolRenderingMode(.monochrome)
-                .font(.system(size:symbolSize,weight:progress.partial ? .medium:.bold))
-                .frame(width:symbolSize+1,height:symbolSize+1)
-                .accessibilityHidden(true)
-            Text(verbatim:title)
-                .font(.caption.weight(.semibold)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.8)
-        }
-        .foregroundStyle(ink)
-        .padding(.horizontal,9).padding(.vertical,4)
-        .background(ink.opacity(0.13),in:Capsule())
-        .accessibilityElement(children:.combine)
+        DownloadStatusBadge(symbol:symbol,title:title,ink:ink)
     }
 }
 private struct HistoryRow:View {

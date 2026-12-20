@@ -27,15 +27,28 @@ import UIKit
             lines.append("FAIL: no foreground window for real widget components")
             return
         }
+        var symbols = Set(TransferAttributes.Phase.allCases.map(\.symbol))
+        for kind in TransferAttributes.Media.allCases {
+            symbols.insert(kind.symbol(count: 1))
+            symbols.insert(kind.symbol(count: 3))
+        }
+        let missing = symbols.filter { UIImage(systemName: $0) == nil }
+        guard missing.isEmpty else {
+            lines.append("FAIL: unavailable system symbols \(missing.sorted())")
+            return
+        }
+        lines.append("PASS: all \(symbols.count) Live Activity icons resolved as SF Symbols")
         let now = Date()
         let phases: [[TransferAttributes.Phase]] = [
             [.complete, .running, .running], [.complete, .complete, .complete],
             [.complete, .complete, .failed], [.failed]
         ]
-        let states = phases.map { values in
+        let kinds: [TransferAttributes.Media] = [.video, .photo, .mixed, .live]
+        let states = phases.enumerated().map { index, values in
             var summary = ActivityTotals()
             for phase in values {
-                summary.include(phase, progress: 0.52, album: true, savedToPhotos: true)
+                summary.include(phase, progress: 0.52, received: 4_800_000,
+                                album: true, savedToPhotos: true, kind: kinds[index])
             }
             return summary.snapshot(at: now, minutes: 15)
         }
@@ -48,19 +61,19 @@ import UIKit
                                 IslandMark(state: states[index]).frame(width: 19, height: 19)
                                 IslandValue(state: states[index]).font(.caption).frame(maxWidth: 42)
                             }
-                            .foregroundStyle(.white).padding(.horizontal, 12).frame(height: 38)
+                            .foregroundStyle(.white).padding(.horizontal, 10).frame(height: 36)
                             .frame(maxWidth: .infinity)
                             .background(.black, in: Capsule()).environment(\.colorScheme, .dark)
                         }
                     }
                     ForEach(Array(states.indices), id: \.self) { index in
-                        DownloadActivityView(title: "山间日落 · Sunset", state: states[index])
+                        DownloadActivityView(title: ["山间日落 · Sunset", "海岸散步", "雪线之上 · 四月", "夜航"][index], state: states[index])
                             .padding(.horizontal, 18).padding(.vertical, 15)
-                            .background(dark ? Color(white: 0.145) : .white, in: .rect(cornerRadius: 24))
+                            .background(Color.surface, in: .rect(cornerRadius: 24))
                     }
                 }
                 .frame(width: 358).padding(16)
-                .background(dark ? Color(white: 0.05) : Color(white: 0.93))
+                .background(Color.canvas)
                 .environment(\.colorScheme, dark ? .dark : .light)
                 // ImageRenderer substitutes a yellow placeholder for UIKit's
                 // progress view. Render the real control in an attached host.

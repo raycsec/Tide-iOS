@@ -5,7 +5,19 @@ import ActivityKit
 
 /// A compact snapshot. No URLs, request headers or full error strings enter ActivityKit.
 struct TransferAttributes: Codable {
-    enum Phase: String, Codable {
+    enum Media: String, Codable, CaseIterable {
+        case photo, video, live, mixed
+
+        func symbol(count: Int) -> String {
+            switch self {
+            case .photo: return count > 1 ? "photo.stack" : "photo"
+            case .video: return "play.rectangle"
+            case .live: return "livephoto"
+            case .mixed: return "rectangle.stack"
+            }
+        }
+    }
+    enum Phase: String, Codable, CaseIterable {
         case running, complete, partial, failed, paused, cancelled
 
         var label: String {
@@ -20,12 +32,12 @@ struct TransferAttributes: Codable {
         }
         var symbol: String {
             switch self {
-            case .running: return "arrow.down.circle.fill"
-            case .complete: return "checkmark.circle.fill"
-            case .partial: return "exclamationmark.circle.fill"
-            case .failed: return "xmark.circle.fill"
-            case .paused: return "pause.circle.fill"
-            case .cancelled: return "stop.circle.fill"
+            case .running: return "arrow.down"
+            case .complete: return "checkmark"
+            case .partial: return "circle.lefthalf.filled"
+            case .failed: return "exclamationmark.triangle"
+            case .paused: return "pause"
+            case .cancelled: return "xmark"
             }
         }
         var retain: Bool { self == .complete || self == .partial || self == .failed }
@@ -41,6 +53,14 @@ struct TransferAttributes: Codable {
         var completed: Int?
         var finishedAt: Date?
         var removeAt: Date?
+        var media: Media?
+        var received: Int64?
+
+        var mediaSymbol: String { (media ?? .mixed).symbol(count: total) }
+        var byteLabel: String? {
+            guard let received, received > 0 else { return nil }
+            return ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+        }
 
         var phase: Phase { result ?? (ended ? (progress >= 1 ? .complete : .partial) : .running) }
         var percent: Int {
@@ -49,7 +69,9 @@ struct TransferAttributes: Codable {
         }
         var compact: String {
             switch phase {
-            case .running: return "\(percent)%"
+            case .running:
+                if percent == 0, let byteLabel { return byteLabel }
+                return "\(percent)%"
             case .complete: return tr("完成")
             case .partial: return "\(completed ?? 0)/\(total)"
             case .failed: return tr("失败")
@@ -99,6 +121,7 @@ struct ActivityTotals {
     private(set) var active = 0, done = 0, failed = 0, paused = 0, cancelled = 0
     private(set) var saved = 0, missing = 0
     private var bytes: Int64 = 0
+    private var media: TransferAttributes.Media?
     private var sum: Double = 0
     private var firstMessage = ""
     var total: Int { active + done + failed + paused + cancelled }
@@ -111,11 +134,14 @@ struct ActivityTotals {
     }
 
     mutating func include(_ phase: Phase, progress: Double = 0, received: Int64 = 0,
-                          album: Bool = false, savedToPhotos: Bool = false, message: String = "") {
+                          album: Bool = false, savedToPhotos: Bool = false, message: String = "",
+                          kind: TransferAttributes.Media = .mixed) {
+        guard phase != .partial else { return }
+        media = media == nil || media == kind ? kind : .mixed
+        bytes += min(Int64.max - bytes, max(0, received))
         switch phase {
         case .running:
             active += 1
-            bytes += min(Int64.max - bytes, max(0, received))
             if active == 1 { firstMessage = TransferAttributes.short(message) }
         case .complete:
             done += 1
@@ -131,9 +157,7 @@ struct ActivityTotals {
     private var detail: String {
         if active > 0 {
             if done == 0 && sum < 0.01 * Double(active) {
-                if bytes > 0 {
-                    return fmt("已接收 %@", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                }
+                if bytes > 0 { return tr("正在下载") }
                 return firstMessage.isEmpty ? tr("正在连接") : firstMessage
             }
             return total == 1 ? tr("正在下载") : fmt("%ld 项 · 已完成 %ld", total, done)
@@ -161,6 +185,7 @@ struct ActivityTotals {
         let progress = phase == .complete ? 1 : min(0.99, sum / Double(max(total, 1)))
         return .init(progress: progress, detail: detail, total: total, ended: ended,
                      result: phase, completed: done, finishedAt: ended ? date : nil,
-                     removeAt: keep > 0 ? date.addingTimeInterval(Double(keep * 60)) : nil)
+                     removeAt: keep > 0 ? date.addingTimeInterval(Double(keep * 60)) : nil,
+                     media: media, received: bytes == 0 ? nil : bytes)
     }
 }

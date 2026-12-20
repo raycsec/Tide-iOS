@@ -22,7 +22,20 @@ enum ActivityTest {
         precondition(running.percent < 100 && running.finishedAt == nil)
         let done = snapshot([.complete, .complete])
         precondition(done.phase == .complete && done.percent == 100 && done.progress == 1 && done.completed == 2)
-        precondition(done.phase.symbol == "checkmark.circle.fill")
+        precondition(done.phase.symbol == "checkmark" && partial.phase.symbol == "circle.lefthalf.filled")
+        var media = ActivityTotals()
+        media.include(.complete, kind: .photo)
+        precondition(media.snapshot(at: now, minutes: 0).mediaSymbol == "photo")
+        media.include(.complete, kind: .photo)
+        precondition(media.snapshot(at: now, minutes: 0).mediaSymbol == "photo.stack")
+        media.include(.running, received: 1000, kind: .video)
+        let combined = media.snapshot(at: now, minutes: 0)
+        precondition(combined.mediaSymbol == "rectangle.stack" && combined.received == 1000)
+        var unknownLength = ActivityTotals()
+        unknownLength.include(.running, received: 54321, kind: .live)
+        let live = unknownLength.snapshot(at: now, minutes: nil)
+        precondition(live.mediaSymbol == "livephoto" && live.compact != "0%")
+        precondition(TransferAttributes.Media.video.symbol(count: 1) == "play.rectangle")
         for (input, expected) in [([Phase.paused], Phase.paused), ([.cancelled], .cancelled),
                                  ([.failed], .failed), ([.cancelled, .paused], .paused),
                                  ([.complete, .paused], .partial), ([.failed, .paused], .failed)] {

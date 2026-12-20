@@ -3,6 +3,14 @@ import Foundation
 import UIKit
 
 extension ActivityTotals {
+    static func media(_ item: Transfer) -> TransferAttributes.Media {
+        switch item.asset.kind {
+        case .image: return .photo
+        case .video: return .video
+        case .live: return .live
+        }
+    }
+
     static func summarize(_ items: [Transfer]) -> Self {
         var counts = Self()
         for item in items {
@@ -15,7 +23,7 @@ extension ActivityTotals {
             case .cancelled: phase = .cancelled
             }
             counts.include(phase, progress: item.progress, received: item.receivedBytes ?? 0,
-                           album: item.album, savedToPhotos: item.saved, message: item.message)
+                           album: item.album, savedToPhotos: item.saved, message: item.message, kind: media(item))
         }
         return counts
     }
@@ -40,6 +48,7 @@ extension ActivityTotals {
     private var lastSent = Date.distantPast
     private var closing = [String: Completion]()
     private var dismissed = false
+    private var media: TransferAttributes.Media?
 
     private var enabled: Bool {
         Space.defaults.object(forKey: "activity") as? Bool != false &&
@@ -52,6 +61,8 @@ extension ActivityTotals {
 
     /// Joining is synchronous and does not contact ActivityKit before resume().
     func include(_ item: inout Transfer) {
+        let kind = ActivityTotals.media(item)
+        media = media == nil || media == kind ? kind : .mixed
         item.liveBatch = batchID
         members.insert(item.id)
         pending.insert(item.id)
@@ -66,7 +77,7 @@ extension ActivityTotals {
         let text = TransferAttributes.short(title)
         let attributes = TransferAttributes(title: text.isEmpty ? tr("拾流") : text, batchID: batchID)
         let state = State(progress: 0, detail: tr("正在下载"), total: members.count, ended: false,
-                          result: .running, completed: 0)
+                          result: .running, completed: 0, media: media)
         do {
             current = try Card.request(attributes: attributes,
                                        content: ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 1800)),
@@ -125,6 +136,7 @@ extension ActivityTotals {
         lastState = nil
         lastSent = .distantPast
         batchID = UUID()
+        media = nil
         members.removeAll()
         pending.removeAll()
         dismissed = false

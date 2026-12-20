@@ -10,17 +10,18 @@ struct TransferWidget: Widget {
         ActivityConfiguration(for: TransferAttributes.self) { context in
             DownloadActivityView(title: context.attributes.title, state: context.state)
                 .padding(.horizontal, 18).padding(.vertical, 15)
+                .activityBackgroundTint(nil)
                 .widgetURL(downloads)
         } dynamicIsland: { context in
             let state = context.state
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    HStack(spacing: 6) {
-                        IslandMark(state: state).frame(width: 22, height: 22)
+                    HStack(spacing: 4) {
+                        IslandMark(state: state).frame(width: 20, height: 20)
                         Text(verbatim: state.ended ? state.phase.label : tr("拾流"))
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1).minimumScaleFactor(0.72)
-                    }
+                    }.foregroundStyle(state.phase.tint)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     if let date = state.finishedAt {
@@ -41,7 +42,7 @@ struct TransferWidget: Widget {
                 IslandMark(state: state, minimal: true).frame(width: 20, height: 20)
             }
             .widgetURL(downloads)
-            .keylineTint(state.phase.tint)
+            .keylineTint(Color.tide.opacity(0.6))
         }
     }
 }

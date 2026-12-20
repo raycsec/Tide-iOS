@@ -2,24 +2,6 @@ import SwiftUI
 import UIKit
 import ImageIO
 
-extension Color {
-    static func adaptive(_ day:UInt32,_ night:UInt32)->Color {
-        Color(uiColor:UIColor { traits in
-            let c=traits.userInterfaceStyle == .dark ? night:day
-            return UIColor(red:CGFloat(c>>16)/255,green:CGFloat((c>>8)&255)/255,blue:CGFloat(c&255)/255,alpha:1)
-        })
-    }
-    static let tide=adaptive(0x37677F,0xACCDDC)
-    // Accent text sits on a card, while the switch track sits under a white thumb.
-    static let switchTrack=adaptive(0x007DBA,0x008FC5)
-    static let strongSwitchTrack=adaptive(0x006899,0x007DBA)
-    static let canvas=adaptive(0xF4F6F9,0x0F131A)
-    static let surface=adaptive(0xFFFFFF,0x1C232C)
-    static let well=adaptive(0xF0F4F7,0x29323D)
-    static let action=adaptive(0xDDEBF2,0x354957)
-    static let onAction=adaptive(0x21495F,0xD4EFFA)
-    static let downloadComplete=adaptive(0x1D684F,0x8ADCB7)
-}
 struct TideToggle:View {
     let title:LocalizedStringKey
     @Binding var isOn:Bool

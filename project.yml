@@ -8,8 +8,8 @@ settings:
     SDKROOT: iphoneos
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "1.7.1"
-    CURRENT_PROJECT_VERSION: "35"
+    MARKETING_VERSION: "1.7.2"
+    CURRENT_PROJECT_VERSION: "36"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -66,7 +66,7 @@ targets:
   TideActivity:
     type: app-extension
     platform: iOS
-    sources: [Widget, Shared/ActivityModel.swift, Shared/ActivityViews.swift, Shared/Language.swift, Resources]
+    sources: [Widget, Shared/ActivityModel.swift, Shared/ActivityViews.swift, Shared/TidePalette.swift, Shared/Language.swift, Resources]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.raysec.tide.activity
