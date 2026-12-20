@@ -13,7 +13,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 16
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Check iOS 27 SDK
@@ -22,10 +22,14 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version | grep '^27\.'
           xcrun simctl list devices available | head -30 || true
-      - name: Test and build
-        if: hashFiles('project.yml') != ''
+      - name: Parser tests
+        run: |
+          swiftc -swift-version 5 Shared/Resolver.swift Tests/main.swift -o /tmp/parse-test
+          /tmp/parse-test
+      - name: Build for iPhone
+        if: hashFiles('App/TideApp.swift') != ''
         run: bash Scripts/build.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: hashFiles('out/Tide.ipa') != ''
         with:
           name: Tide-unsigned

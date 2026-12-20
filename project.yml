@@ -1,0 +1,103 @@
+name: Tide
+options:
+  bundleIdPrefix: app.raycsec
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SDKROOT: iphoneos
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+    DEVELOPMENT_LANGUAGE: zh-Hans
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    GENERATE_INFOPLIST_FILE: YES
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Tide:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MAIN_APP"
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: 拾流
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSPhotoLibraryAddUsageDescription: 将你选中的图片和视频添加到系统相册。
+        NSSupportsLiveActivities: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleURLTypes:
+          - CFBundleURLName: app.raycsec.tide
+            CFBundleURLSchemes: [tide]
+    entitlements:
+      path: Generated/Tide.entitlements
+      properties:
+        com.apple.security.application-groups: [group.app.raycsec.tide]
+    dependencies:
+      - target: TideActivity
+        embed: true
+      - target: TideShare
+        embed: true
+  TideActivity:
+    type: app-extension
+    platform: iOS
+    sources: [Widget, Shared/ActivityModel.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide.activity
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    info:
+      path: Generated/Widget.plist
+      properties:
+        CFBundleDisplayName: 拾流进度
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  TideShare:
+    type: app-extension
+    platform: iOS
+    sources: [Share, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide.share
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    info:
+      path: Generated/Share.plist
+      properties:
+        CFBundleDisplayName: 用拾流下载
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSPhotoLibraryAddUsageDescription: 将你选中的图片和视频添加到系统相册。
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareController"
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+    entitlements:
+      path: Generated/Share.entitlements
+      properties:
+        com.apple.security.application-groups: [group.app.raycsec.tide]
+schemes:
+  Tide:
+    build:
+      targets:
+        Tide: all

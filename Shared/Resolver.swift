@@ -1,0 +1,382 @@
+import Foundation
+
+typealias Object = [String:Any]
+struct Problem: LocalizedError {
+    let message: String
+    init(_ message:String) { self.message=message }
+    var errorDescription:String? { message }
+}
+enum Site:String, Codable, CaseIterable {
+    case red="小红书", bili="哔哩哔哩", douyin="抖音", weibo="微博", web="网页"
+    static func detect(_ u:URL) -> Site {
+        let host=u.host?.lowercased() ?? ""
+        func isHost(_ d:String)->Bool { host==d || host.hasSuffix("."+d) }
+        if isHost("xiaohongshu.com") || isHost("xhslink.com") {return .red}
+        if isHost("bilibili.com") || isHost("b23.tv") || isHost("bili2233.cn") {return .bili}
+        if isHost("douyin.com") || isHost("iesdouyin.com") {return .douyin}
+        if isHost("weibo.com") || isHost("weibo.cn") {return .weibo}
+        return .web
+    }
+    var ref:String? {
+        switch self {
+        case .bili:return "https://www.bilibili.com/"
+        case .red:return "https://www.xiaohongshu.com/"
+        case .douyin:return "https://www.douyin.com/"
+        case .weibo:return "https://m.weibo.cn/"
+        case .web:return nil
+        }
+    }
+}
+enum Kind:String,Codable {case image,video}
+struct Resource: Codable, Identifiable, Hashable {
+    var id=UUID()
+    var kind:Kind
+    var urls:[URL]
+    var audio:[URL]=[]
+    var preview:URL?=nil
+    var w:Int=0
+    var h:Int=0
+    var rate:Int=0
+    var tag:String=""
+    var key:String=""
+    var resolution:String {w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? "源文件" : tag}
+    var quality:String {
+        let extra=rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000) : (tag==resolution ? "" : tag)
+        return resolution+(extra.isEmpty ? "" : " · "+extra)
+    }
+    var thumb:URL? {preview ?? (kind == .image ? urls.first : nil)}
+    func formatted(edge:Int,q:Int)->Resource {
+        guard kind == .image, !key.isEmpty,edge != 0 else{return self}
+        var r=self
+        let limit=edge<0 ? 0 : min(edge,max(w,h)>0 ? max(w,h) : edge)
+        let resize=limit==0 ? "2/w/0" : "2/w/\(limit)/h/\(limit)"
+        r.urls=["jpg","jpeg"].compactMap{URL(string:"https://ci.xiaohongshu.com/\(key)?imageView2/\(resize)/format/\($0)/q/\(q)")}
+        if limit>0 && max(w,h)>0 {
+            let f=Double(limit)/Double(max(w,h))
+            r.w=Int((Double(w)*f).rounded()); r.h=Int((Double(h)*f).rounded())
+        }
+        r.tag="JPEG Q\(q)"
+        return r
+    }
+}
+struct Post:Identifiable {
+    var id=UUID()
+    var source:URL
+    var site:Site
+    var title:String
+    var author:String=""
+    var text:String=""
+    var images:[Resource]=[]
+    var videos:[Resource]=[]
+    var caption:String {[title,text==title ? "" : text].filter{!$0.isEmpty}.joined(separator:"\n\n")}
+    var cover:URL? {images.first?.thumb ?? videos.first?.thumb}
+    var summary:String { [images.isEmpty ? "" : "\(images.count) 张图片",videos.isEmpty ? "" : "视频",text.isEmpty ? "" : "文案"].filter{!$0.isEmpty}.joined(separator:" · ") }
+}
+extension String {
+    func hits(_ regex:String,group:Int=1)->[String] {
+        guard let r=try? NSRegularExpression(pattern:regex) else{return []}
+        return r.matches(in:self,range:NSRange(startIndex...,in:self)).compactMap {
+            guard group<$0.numberOfRanges,let i=Range($0.range(at:group),in:self) else{return nil}
+            return String(self[i])
+        }
+    }
+    func one(_ regex:String)->String {hits(regex).first ?? ""}
+    var cleaned:String {
+        replacingOccurrences(of:"&amp;",with:"&").replacingOccurrences(of:"&quot;",with:"\"")
+        .replacingOccurrences(of:"&#39;",with:"'").replacingOccurrences(of:"&lt;",with:"<").replacingOccurrences(of:"&gt;",with:">")
+        .trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    var address:URL? {
+        var s=cleaned
+        if s.hasPrefix("//"){s="https:"+s}
+        if s.hasPrefix("http://"){s="https://"+s.dropFirst(7)}
+        guard let u=URL(string:s), u.scheme?.lowercased()=="https", u.user==nil,u.password==nil,
+              let h=u.host?.lowercased(),h.contains("."),!h.hasSuffix(".local"),!h.hasSuffix(".localhost"),
+              h.range(of:#"^[\d.]+$"#,options:.regularExpression)==nil, !h.contains(":") else{return nil}
+        return u
+    }
+}
+extension Dictionary where Key==String,Value==Any {
+    func str(_ k:String)->String {(self[k] as? String) ?? (self[k] as? NSNumber)?.stringValue ?? ""}
+    func num(_ k:String)->Int {Int(str(k)) ?? 0}
+    func obj(_ k:String)->Object {self[k] as? Object ?? [:]}
+    func rows(_ k:String)->[Object] {self[k] as? [Object] ?? []}
+    func urls(_ k:String="url_list")->[URL] {(self[k] as? [String] ?? []).compactMap{$0.address}}
+}
+enum Resolver {
+    static let mobile="Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    static let desktop="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    static func link(_ text:String)->URL? {
+        let links=text.hits(#"(?i)(https?://[a-z0-9._~-]+(?::\d+)?(?:/[a-z0-9_./?%&=+#~:@!$*'()-]*)?)"#)
+            .compactMap{$0.trimmingCharacters(in:CharacterSet(charactersIn:".!')")).address}
+        return links.first{Site.detect($0) != .web} ?? links.first
+    }
+    static func request(_ u:URL,site:Site)->URLRequest {
+        var r=URLRequest(url:u,timeoutInterval:20)
+        r.setValue(site == .bili ? desktop:mobile,forHTTPHeaderField:"User-Agent")
+        if let ref=site.ref {r.setValue(ref,forHTTPHeaderField:"Referer")}
+        return r
+    }
+    struct Page {
+        var url:URL
+        var body:String
+        var mime:String=""
+        var json:Object {(try? JSONSerialization.jsonObject(with:Data(body.utf8))) as? Object ?? [:]}
+    }
+    static func fetch(_ u:URL,site:Site) async throws -> Page {
+        let (stream,response)=try await URLSession.shared.bytes(for:request(u,site:site))
+        let final=response.url ?? u
+        let status=(response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {throw Problem("平台返回 HTTP \(status)，请检查链接或稍后重试。")}
+        let mime=response.mimeType ?? ""
+        if mime.hasPrefix("video/") || mime.hasPrefix("image/") {return Page(url:final,body:"",mime:mime)}
+        var data=Data()
+        for try await byte in stream {
+            data.append(byte)
+            if data.count>6*1024*1024 {throw Problem("页面过大，请分享单条作品的链接。")}
+        }
+        return Page(url:final,body:String(decoding:data,as:UTF8.self),mime:mime)
+    }
+    static func resolve(_ u:URL,retries:Int=2) async throws -> Post {
+        var last:Error=Problem("无法解析此链接。")
+        for i in 0...max(0,min(3,retries)) {
+            try Task.checkCancellation()
+            do {
+                var post=try await load(u)
+                post.images=post.images.filter{!$0.urls.isEmpty}
+                post.videos=post.videos.filter{!$0.urls.isEmpty}.sorted{
+                    let a=$0.w*$0.h,b=$1.w*$1.h
+                    return a==b ? $0.rate>$1.rate : a>b
+                }
+                guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
+                if post.title.isEmpty {post.title=String(post.text.prefix(36))}
+                if post.title.isEmpty {post.title=post.site.rawValue+"作品"}
+                return post
+            } catch {
+                last=error
+                if i<retries {try await Task.sleep(nanoseconds:UInt64(i+1)*350_000_000)}
+            }
+        }
+        throw last
+    }
+    static func load(_ u:URL) async throws -> Post {
+        let site=Site.detect(u)
+        switch u.pathExtension.lowercased(){
+        case "mp4","m4v","mov":return Post(source:u,site:site,title:u.lastPathComponent,videos:[Resource(kind:.video,urls:[u])])
+        case "jpeg","jpg","png","heic","webp","gif","avif":return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[u])])
+        default:break
+        }
+        let page=try await fetch(u,site:site)
+        if page.mime.hasPrefix("video/"){return Post(source:u,site:site,title:u.lastPathComponent,videos:[Resource(kind:.video,urls:[page.url])])}
+        if page.mime.hasPrefix("image/"){return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[page.url])])}
+        let dest=Site.detect(page.url)
+        let platform=dest == .web ? site:dest
+        switch platform {
+        case .red:
+            if let post=red(page){return post}
+        case .douyin:
+            if let post=douyin(page){return post}
+            let id=page.url.absoluteString.one(#"(?:/(?:video|note|slides)/|modal_id=)(\d{12,22})"#)
+            if !id.isEmpty {
+                for kind in page.url.path.contains("note") ? ["slides","video"]:["video","slides"] {
+                    guard let addr=URL(string:"https://www.iesdouyin.com/share/\(kind)/\(id)/"),addr != page.url else{continue}
+                    if let html=try? await fetch(addr,site:.douyin),let post=douyin(html){return post}
+                }
+            }
+        case .bili:return try await bilibili(page)
+        case .weibo:
+            let code=page.url.lastPathComponent
+            if !code.one(#"^([a-zA-Z0-9]{7,24})$"#).isEmpty,
+               let a=URL(string:"https://m.weibo.cn/statuses/show?id="+code),
+               let reply=try? await fetch(a,site:.weibo),let post=weibo(reply.json.obj("data"),url:page.url){return post}
+        case .web:break
+        }
+        return generic(page,site:platform)
+    }
+    static func state(_ s:String,_ marker:String)->Object {
+        guard let rg=s.range(of:marker),let start=s[rg.upperBound...].firstIndex(of:"{") else{return [:]}
+        let bytes=Array(s[start...].utf8)
+        var depth=0,quote=false,escape=false
+        for (i,ch) in bytes.enumerated() {
+            if escape {escape=false;continue}
+            if quote && ch==92 {escape=true;continue}
+            if ch==34 {quote.toggle();continue}
+            if quote {continue}
+            if ch==123 {depth+=1}
+            if ch==125 {
+                depth-=1
+                if depth==0 {
+                    let text=String(decoding:bytes[...i],as:UTF8.self).replacingOccurrences(of:#"(?<=:)\s*(?:undefined|NaN|Infinity)(?=\s*[,}\]])"#,with:"null",options:.regularExpression)
+                    return (try? JSONSerialization.jsonObject(with:Data(text.utf8))) as? Object ?? [:]
+                }
+            }
+        }
+        return [:]
+    }
+    static func find(_ input:Any,depth:Int=0,check:(Object)->Bool)->Object? {
+        guard depth<17 else{return nil}
+        if let d=input as? Object {
+            if check(d){return d}
+            for v in d.values {if let x=find(v,depth:depth+1,check:check){return x}}
+        } else if let a=input as? [Any] {
+            for v in a.prefix(60){if let x=find(v,depth:depth+1,check:check){return x}}
+        }
+        return nil
+    }
+    static func red(_ page:Page)->Post? {
+        let root=state(page.body,"__INITIAL_STATE__")
+        let mobile=root.obj("noteData").obj("data").obj("noteData")
+        let map=root.obj("note").obj("noteDetailMap")
+        let desktop=map.obj(page.url.lastPathComponent).obj("note")
+        let n = !mobile.isEmpty ? mobile : !desktop.isEmpty ? desktop : find(root){$0["imageList"] != nil && $0["desc"] != nil} ?? [:]
+        guard !n.isEmpty else{return nil}
+        var p=Post(source:page.url,site:.red,title:n.str("title"),author:n.obj("user").str("nickname"),text:n.str("desc").replacingOccurrences(of:"[话题]#",with:"#"))
+        if p.author.isEmpty {p.author=n.obj("user").str("nickName")}
+        for photo in n.rows("imageList") {
+            let raw=[photo.str("url"),photo.str("urlDefault")]+photo.rows("infoList").map{$0.str("url")}
+            let original=raw.compactMap{$0.address}.first
+            var key=photo.str("fileId")
+            if key.isEmpty {key=original?.absoluteString.one(#"sns-webpic-[^/]+/[^/]+/[^/]+/([^!?]+)"#) ?? ""}
+            var item=Resource(kind:.image,urls:[original].compactMap{$0},w:photo.num("width"),h:photo.num("height"))
+            if !key.one(#"^([a-zA-Z0-9_./~-]+)$"#).isEmpty && !key.contains("..") {
+                item.key=key
+                let ci="https://ci.xiaohongshu.com/"+key+"?imageView2/"
+                item.preview=(ci+"2/w/600/h/600/format/jpg").address
+                item.urls=[("https://sns-img-bd.xhscdn.com/"+key).address,(ci+"2/w/0/format/jpg").address,original].compactMap{$0}
+            }
+            if !item.urls.isEmpty {p.images.append(item)}
+        }
+        let video=n.obj("video")
+        let groups=video.obj("media").obj("stream").isEmpty ? video.obj("stream"):video.obj("media").obj("stream")
+        for list in groups.values {
+            for row in list as? [Object] ?? [] {
+                let urls=([row.str("masterUrl").address].compactMap{$0}+row.urls("backupUrls")).filter{$0.pathExtension != "m3u8"}
+                if !urls.isEmpty {p.videos.append(Resource(kind:.video,urls:urls,preview:p.cover,w:row.num("width"),h:row.num("height"),rate:row.num("videoBitrate")))}
+            }
+        }
+        let orig=video.obj("consumer").str("originVideoKey")
+        if p.videos.isEmpty && !orig.isEmpty, let a=("https://sns-video-bd.xhscdn.com/"+orig).address {
+            p.videos=[Resource(kind:.video,urls:[a],preview:p.cover)]
+        }
+        return p
+    }
+    static func douyin(_ page:Page)->Post? {
+        let body=page.body
+        var root=state(body,"_ROUTER_DATA")
+        if root.isEmpty,let encoded=body.one(#"(?si)id=["']RENDER_DATA["'][^>]*>(.*?)</script>"#).removingPercentEncoding {
+            root=(try? JSONSerialization.jsonObject(with:Data(encoded.utf8))) as? Object ?? [:]
+        }
+        guard let item=find(root,check:{($0["aweme_id"] != nil || $0["desc"] != nil) && ($0["video"] != nil || $0["images"] != nil)}) else{return nil}
+        let desc=item.str("desc")
+        var p=Post(source:page.url,site:.douyin,title:String(desc.prefix(36)),author:item.obj("author").str("nickname"),text:desc)
+        for pic in item.rows("images") {
+            let urls=pic.urls()
+            if !urls.isEmpty {p.images.append(Resource(kind:.image,urls:urls,preview:pic.obj("thumbnail").urls().first,w:pic.num("width"),h:pic.num("height")))}
+        }
+        let v=item.obj("video")
+        let cover=v.obj("cover").urls().first ?? v.obj("origin_cover").urls().first
+        var seen=Set<URL>()
+        for stream in v.rows("bit_rate")+[v] {
+            let a=stream.obj("play_addr")
+            let urls=a.urls().filter{$0.pathExtension != "m3u8"}
+            if let url=urls.first,seen.insert(url).inserted {
+                p.videos.append(Resource(kind:.video,urls:urls,preview:cover,w:a.num("width")>0 ? a.num("width"):v.num("width"),h:a.num("height")>0 ? a.num("height"):v.num("height"),rate:stream.num("bit_rate"),tag:stream.str("gear_name")))
+            }
+        }
+        if p.images.isEmpty,let c=cover {p.images=[Resource(kind:.image,urls:[c],tag:"封面")]}
+        return p
+    }
+    static func weibo(_ d:Object,url:URL)->Post? {
+        guard !d.isEmpty else{return nil}
+        let text=d.str("text").replacingOccurrences(of:"<[^>]+>",with:"",options:.regularExpression).cleaned
+        var p=Post(source:url,site:.weibo,title:String(text.prefix(36)),author:d.obj("user").str("screen_name"),text:text)
+        for pic in d.rows("pics"){
+            let large=pic.obj("large"),size=large.obj("geo")
+            let urls=[large.str("url").address,pic.str("url").address].compactMap{$0}
+            if !urls.isEmpty {p.images.append(Resource(kind:.image,urls:urls,preview:pic.str("url").address,w:size.num("width"),h:size.num("height")))}
+        }
+        let info=d.obj("page_info"),media=info.obj("media_info")
+        for k in ["mp4_1080p_mp4","mp4_720p_mp4","stream_url_hd","stream_url"] {
+            if let u=media.str(k).address,!p.videos.contains(where:{$0.urls.first==u}){
+                p.videos.append(Resource(kind:.video,urls:[u],preview:info.obj("page_pic").str("url").address,tag:k.contains("1080") ? "1080p":k.contains("720") ? "720p":k.contains("hd") ? "高清":"标清"))
+            }
+        }
+        return p
+    }
+    static func bilibili(_ page:Page) async throws -> Post {
+        let web=state(page.body,"__INITIAL_STATE__")
+        var video=web.obj("videoData")
+        let number=page.url.absoluteString.one(#"(?i)(BV[a-zA-Z0-9]{10})"#)
+        let av=page.url.path.one(#"(?i)/av(\d+)"#)
+        let query=number.isEmpty ? "aid="+av : "bvid="+number
+        guard !number.isEmpty || !av.isEmpty else{return generic(page,site:.bili)}
+        if video.isEmpty,let addr=("https://api.bilibili.com/x/web-interface/view?"+query).address {
+            video=try await fetch(addr,site:.bili).json.obj("data")
+        }
+        let part=max(1,Int(page.url.absoluteString.one(#"[?&]p=(\d+)"#)) ?? 1)
+        let pages=video.rows("pages")
+        let current=pages.indices.contains(part-1) ? pages[part-1] : video
+        let cid=current.str("cid")
+        var play=state(page.body,"__playinfo__").obj("data")
+        if play.obj("dash").isEmpty && play.rows("durl").isEmpty && !cid.isEmpty {
+            for fn in [16,0] {
+                let addr="https://api.bilibili.com/x/player/playurl?\(query)&cid=\(cid)&qn=80&fnval=\(fn)&platform=html5&fourk=1"
+                if let u=addr.address,let reply=try? await fetch(u,site:.bili){
+                    play=reply.json.obj("data")
+                    if !play.obj("dash").rows("video").isEmpty || !play.rows("durl").isEmpty {break}
+                }
+            }
+        }
+        return biliPost(url:page.url,info:video,play:play)
+    }
+    static func biliPost(url:URL,info:Object,play:Object)->Post {
+        var p=Post(source:url,site:.bili,title:info.str("title"),author:info.obj("owner").str("name"),text:info.str("desc"))
+        let cover=info.str("pic").address
+        if let c=cover {p.images=[Resource(kind:.image,urls:[c],tag:"封面")]}
+        func sources(_ item:Object)->[URL] {
+            let src=[item.str("baseUrl"),item.str("base_url"),item.str("url")].compactMap{$0.address}
+            var seen=Set<URL>()
+            return (src+item.urls("backupUrl")+item.urls("backup_url")).filter{seen.insert($0).inserted}
+        }
+        let dash=play.obj("dash")
+        let audios=dash.rows("audio").filter{$0.str("codecs").isEmpty || $0.str("codecs").hasPrefix("mp4a")}
+        let audio=audios.max{$0.num("bandwidth")<$1.num("bandwidth")}.map(sources) ?? []
+        var seen=Set<String>()
+        for v in dash.rows("video").sorted(by:{$0.num("bandwidth")>$1.num("bandwidth")}) {
+            let codec=v.str("codecs")
+            guard codec.isEmpty || codec.hasPrefix("avc") || codec.hasPrefix("hev") || codec.hasPrefix("hvc") else{continue}
+            let urls=sources(v)
+            guard !urls.isEmpty, seen.insert("\(v.num("width"))x\(v.num("height"))").inserted else{continue}
+            p.videos.append(Resource(kind:.video,urls:urls,audio:audio,preview:cover,w:v.num("width"),h:v.num("height"),rate:v.num("bandwidth")))
+        }
+        if play.rows("durl").count==1,let v=play.rows("durl").first,!sources(v).isEmpty {
+            let size=info.obj("dimension")
+            p.videos.append(Resource(kind:.video,urls:sources(v),preview:cover,w:size.num("width"),h:size.num("height"),tag:"MP4"))
+        }
+        return p
+    }
+    static func generic(_ page:Page,site:Site)->Post {
+        var tags=[String:[String]]()
+        for tag in page.body.hits(#"(?is)(<meta\b[^>]*>)"#){
+            let key=tag.one(#"(?i)(?:property|name)\s*=\s*["']([^"']+)["']"#).lowercased()
+            let value=tag.one(#"(?i)content\s*=\s*"([^"]*)""#)
+            let s=(value.isEmpty ? tag.one(#"(?i)content\s*=\s*'([^']*)'"#) : value).cleaned
+            if !s.isEmpty {tags[key,default:[]].append(s)}
+        }
+        let title=tags["og:title"]?.first ?? page.body.one(#"(?si)<title[^>]*>(.*?)</title>"#).cleaned
+        var p=Post(source:page.url,site:site,title:title,text:tags["og:description"]?.first ?? tags["description"]?.first ?? "")
+        func target(_ s:String)->URL? {URL(string:s.cleaned,relativeTo:page.url)?.absoluteURL.absoluteString.address}
+        var seen=Set<URL>()
+        for s in (tags["og:image"] ?? [])+(tags["twitter:image"] ?? []) {
+            if let u=target(s),seen.insert(u).inserted {p.images.append(Resource(kind:.image,urls:[u]))}
+        }
+        let src=page.body.hits(#"(?i)<(?:video|source)\b[^>]*?\bsrc=["']([^"']+)["']"#)
+        let urls=(tags["og:video:secure_url"] ?? [])+(tags["og:video"] ?? [])+(tags["og:video:url"] ?? [])+src
+        for a in urls {
+            if let u=target(a),seen.insert(u).inserted,["mp4","mov","m4v"].contains(u.pathExtension.lowercased()) || tags["og:video:type"]?.first=="video/mp4" {
+                p.videos.append(Resource(kind:.video,urls:[u],preview:p.cover,tag:"MP4"))
+            }
+        }
+        return p
+    }
+}

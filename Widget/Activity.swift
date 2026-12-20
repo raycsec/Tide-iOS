@@ -1,0 +1,39 @@
+import ActivityKit
+import SwiftUI
+import WidgetKit
+
+@main
+struct TransferWidget: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for:TransferAttributes.self) { ctx in
+            HStack(spacing:14) {
+                Image(systemName:ctx.state.ended ? "checkmark.circle.fill":"arrow.down.circle.fill").font(.largeTitle).foregroundStyle(.mint)
+                VStack(alignment:.leading,spacing:6) {
+                    Text(ctx.attributes.title).font(.headline).lineLimit(1)
+                    ProgressView(value:ctx.state.progress).tint(.mint)
+                    Text(ctx.state.detail).font(.caption).foregroundStyle(.secondary)
+                }
+                percent(ctx.state.progress).font(.headline)
+            }.padding().widgetURL(URL(string:"tide://downloads"))
+        } dynamicIsland: { ctx in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading){Label("拾流",systemImage:"arrow.down.circle.fill").foregroundStyle(.mint)}
+                DynamicIslandExpandedRegion(.trailing){percent(ctx.state.progress)}
+                DynamicIslandExpandedRegion(.bottom) {
+                    VStack(alignment:.leading) {
+                        Text(ctx.attributes.title).lineLimit(1).font(.headline)
+                        ProgressView(value:ctx.state.progress).tint(.mint)
+                        Text(ctx.state.detail).font(.caption).foregroundStyle(.secondary)
+                    }.padding(.horizontal,6)
+                }
+            } compactLeading:{
+                Image(systemName:"arrow.down.circle.fill").foregroundStyle(.mint)
+            } compactTrailing:{
+                percent(ctx.state.progress).font(.caption)
+            } minimal:{
+                ProgressView(value:ctx.state.progress).progressViewStyle(.circular).tint(.mint)
+            }.widgetURL(URL(string:"tide://downloads")).keylineTint(.mint)
+        }
+    }
+    func percent(_ value:Double)->some View {Text("\(Int(value*100))%").monospacedDigit()}
+}
