@@ -14,6 +14,9 @@ struct Detail:View {
     @Environment(\.dismiss) var dismiss
     @AppStorage("album",store:Space.defaults) var album=true
     @AppStorage("retries",store:Space.defaults) var retries=2
+    #if MAIN_APP
+    @State private var openStudio=false
+    #endif
     @State private var tracks=false
     @State var picked=Set<UUID>()
     @State var movie=false
@@ -88,8 +91,12 @@ struct Detail:View {
                 #endif
                 if let warning=post.warning {
                     Label(warning,systemImage:"info.circle").font(.footnote).foregroundStyle(.secondary)
-                    if post.site == .youtube,let u=URL(string:"https://studio.youtube.com/") {
-                        Link("YouTube Studio",destination:u)
+                    if post.site == .youtube {
+                        #if MAIN_APP
+                        Button("YouTube Studio"){openStudio=true}
+                        #else
+                        Link("YouTube Studio",destination:URL(string:"https://studio.youtube.com/")!)
+                        #endif
                     }
                 }
                 if let v=current {videoSection(v)}
@@ -147,6 +154,9 @@ struct Detail:View {
         }
         .sheet(item:$specifying){item in options(item)}
         .sheet(isPresented:$tracks){trackSheet}
+        #if MAIN_APP
+        .sheet(isPresented:$openStudio){YouTubeBrowser(page:.studio)}
+        #endif
         .sheet(item:$playing){resource in MoviePreview(resource:resource,site:post.site)}
     }
     var imagesSection:some View {

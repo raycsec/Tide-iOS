@@ -59,7 +59,6 @@
 "小红书实况" = "Xiaohongshu Live Photo";
 "没有识别到有效链接" = "No valid link found";
 "进行中" = "In progress";
-"记录" = "Recent";
 "暂无下载" = "No downloads";
 "选择图片或视频后，进度会显示在这里。" = "Select photos or a video to see progress here.";
 "删除本地文件和下载记录？相册不受影响。" = "Remove local files and the download record? Photos will be kept.";
@@ -337,7 +336,6 @@
 "更新频道授权" = "Update Channel Access";
 "移除本机授权" = "Remove Access on This Device";
 "网页版" = "Web";
-"网页登录状态请在 YouTube 账号中查看。" = "Open YouTube Account to check your web sign-in.";
 "请检查 YouTube Data API。" = "Check YouTube Data API access.";
 "账号无频道" = "No channel";
 "重新验证" = "Verify Again";
@@ -345,7 +343,6 @@
 "频道待验证" = "Channel unverified";
 "频道授权" = "Channel Access";
 "频道授权已失效" = "Channel access expired";
-"频道授权独立于网页登录。" = "Channel access is separate from web sign-in.";
 "没有相册写入权限" = "No Access to Add Photos";
 "仅保存到下载" = "Keep in Downloads Only";
 "本次仅保存到拾流，可稍后存入相册。" = "Keep these files in Tide and add them to Photos later.";
@@ -372,3 +369,12 @@
 "后台刷新" = "Background Refresh";
 "粘贴提示由系统在读取时显示。" = "iOS may ask when Tide reads the clipboard.";
 "打开系统设置" = "Open System Settings";
+"浏览 YouTube" = "Browse YouTube";
+"点网页左上角头像，在系统卡片中登录。" = "Tap the account icon at the top left to sign in using the system browser.";
+"网页登录与频道授权相互独立。" = "Channel access is separate from web sign-in.";
+"仅在此浏览 YouTube 页面。" = "Only YouTube pages open here.";
+"网页加载失败" = "Couldn’t Load Page";
+"Google 登录使用系统浏览器。" = "Google sign-in uses the system browser.";
+"打开账号" = "Open Account";
+"后退" = "Back";
+"前进" = "Forward";

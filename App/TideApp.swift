@@ -292,7 +292,7 @@ struct QueueView:View {
                     Section("进行中"){ForEach(center.rows.filter(\.active)){row($0)}}
                 }
                 if !completed.isEmpty {
-                    Section("记录"){ForEach(completed){row($0)}}
+                    Section {ForEach(completed){row($0)}}
                 }
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("下载")
             .overlay{if center.rows.isEmpty {ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))}}

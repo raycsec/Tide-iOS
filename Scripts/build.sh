@@ -2,6 +2,8 @@
 set -euo pipefail
 export HOMEBREW_NO_AUTO_UPDATE=1
 mkdir -p build/Payload out Generated
+swiftc -swift-version 5 App/YouTubeNavigation.swift Tests/YouTubeNavigationTest.swift -o build/check-youtube
+build/check-youtube
 xcrun --sdk iphoneos --show-sdk-version | grep '^27\.'
 swift Scripts/icon.swift
 command -v xcodegen || brew install xcodegen

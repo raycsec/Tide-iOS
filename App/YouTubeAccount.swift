@@ -3,7 +3,6 @@ import Security
 import CryptoKit
 import SwiftUI
 import Combine
-import SafariServices
 
 private struct GoogleGrant:Codable {
     let client:String
@@ -37,13 +36,20 @@ private struct GoogleGrant:Codable {
 // A Safari card owns its web session. This state describes only the separate
 // read-only OAuth grant, never an inference from opening or closing the card.
 private enum ChannelResponse:Equatable {
-    case channel(String), noChannel, unauthorized, unavailable
+    case channel(String), noChannel, unauthorized, unavailable, disabledAPI
     static func read(status:Int,body:Object)->Self {
         if status==401 {
             if body.obj("error").rows("errors").contains(where:{$0.str("reason")=="youtubeSignupRequired"}){
                 return .noChannel
             }
             return .unauthorized
+        }
+        if status==403 {
+            let error=body.obj("error")
+            if error.rows("errors").contains(where:{$0.str("reason")=="accessNotConfigured"}) ||
+                error.rows("details").contains(where:{$0.str("reason")=="SERVICE_DISABLED"}) {
+                return .disabledAPI
+            }
         }
         guard status==200 else{return .unavailable}
         guard let items=body["items"] as? [Object] else{
@@ -131,9 +137,9 @@ private enum ChannelResponse:Equatable {
                 guard let self=self,self.generation==ticket else{return}
                 defer {if self.generation==ticket {self.busy=false;self.auth=nil;self.window=nil}}
                 if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {return}
-                guard let url=url,url.scheme==scheme,url.host==nil,url.path=="/oauthredirect",
+                guard error==nil,let url=url,url.scheme==scheme,url.host==nil,url.path=="/oauthredirect",
                       let items=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems,
-                      items.first(where:{$0.name=="state"})?.value==nonce,
+                      !items.contains(where:{$0.name=="error"}),items.first(where:{$0.name=="state"})?.value==nonce,
                       let code=items.first(where:{$0.name=="code"})?.value,!code.isEmpty else{
                     self.status=tr("授权未完成。");return
                 }
@@ -202,9 +208,12 @@ private enum ChannelResponse:Equatable {
             guard generation==ticket else{return}
             try updated.save()
             try await verify(updated,ticket:ticket,mayRefresh:false)
-        case .unavailable:
+        case .disabledAPI:
             state = .unavailable
             status=tr("请检查 YouTube Data API。")
+        case .unavailable:
+            state = .unavailable
+            status=tr("暂无法验证")
         }
     }
     private func verificationFailed(_ error:Error){
@@ -241,37 +250,6 @@ private enum ChannelResponse:Equatable {
     }
 }
 
-private enum YouTubePage:String,Identifiable {
-    case account="https://www.youtube.com/account"
-    case studio="https://studio.youtube.com/"
-    var id:String {rawValue}
-}
-
-private struct YouTubeLoginSheet:UIViewControllerRepresentable {
-    let page:YouTubePage
-    @Binding var presented:YouTubePage?
-    final class Coordinator:NSObject,SFSafariViewControllerDelegate {
-        let presented:Binding<YouTubePage?>
-        init(_ presented:Binding<YouTubePage?>){self.presented=presented}
-        func safariViewControllerDidFinish(_ controller:SFSafariViewController){presented.wrappedValue=nil}
-        #if DEBUG && targetEnvironment(simulator)
-        func safariViewController(_ controller:SFSafariViewController,didCompleteInitialLoad didLoadSuccessfully:Bool){
-            guard ProcessInfo.processInfo.arguments.contains("-YouTubeProbe") else{return}
-            let state=didLoadSuccessfully ? "loaded":"network unavailable"
-            try? ("Safari sheet: "+state+"\n").write(to:URL.documentsDirectory.appendingPathComponent("safari.txt"),atomically:true,encoding:.utf8)
-        }
-        #endif
-    }
-    func makeCoordinator()->Coordinator {Coordinator($presented)}
-    func makeUIViewController(context:Context)->SFSafariViewController {
-        let browser=SFSafariViewController(url:URL(string:page.rawValue)!)
-        browser.dismissButtonStyle = .done
-        browser.delegate=context.coordinator
-        return browser
-    }
-    func updateUIViewController(_ controller:SFSafariViewController,context:Context){}
-}
-
 struct YouTubeAccountView:View {
     @ObservedObject private var account=YouTubeAccount.shared
     @State private var clientID=YouTubeAccount.shared.client
@@ -279,13 +257,13 @@ struct YouTubeAccountView:View {
     var body:some View {
         Form{
             Section {
-                Button {page = .account} label:{
-                    Label("YouTube 账号",systemImage:"person.crop.circle")
+                Button {page = .home} label:{
+                    Label("浏览 YouTube",systemImage:"play.rectangle")
                 }
                 Button {page = .studio} label:{
-                    Label("YouTube Studio",systemImage:"play.rectangle")
+                    Label("YouTube Studio",systemImage:"chart.bar")
                 }
-            } footer:{Text("网页登录状态请在 YouTube 账号中查看。")}
+            } footer:{Text("点网页左上角头像，在系统卡片中登录。")}
             Section {
                 if account.showGrant {
                     LabeledContent("频道授权",value:account.settingsStatus)
@@ -305,12 +283,12 @@ struct YouTubeAccountView:View {
                 }
                 if !account.status.isEmpty {Text(account.status).font(.footnote).foregroundStyle(.secondary)}
                 if account.showGrant {Button("移除本机授权",role:.destructive){account.signOut()}}
-            } footer:{Text("频道授权独立于网页登录。")}
+            } footer:{Text("网页登录与频道授权相互独立。")}
         }.navigationTitle("YouTube").navigationBarTitleDisplayMode(.inline)
         .onAppear{if !account.showGrant {account.clientEdited()}}
         .refreshable{await account.check()}
         .sheet(item:$page,onDismiss:{Task{await account.check()}}){site in
-            YouTubeLoginSheet(page:site,presented:$page).ignoresSafeArea()
+            YouTubeBrowser(page:site)
                 .presentationDetents([.large]).presentationDragIndicator(.visible)
         }
         #if DEBUG && targetEnvironment(simulator)
@@ -322,9 +300,16 @@ struct YouTubeAccountView:View {
                 assert(ChannelResponse.read(status:401,body:["error":["errors":[["reason":"youtubeSignupRequired"]]]]) == .noChannel)
                 assert(ChannelResponse.read(status:401,body:[:]) == .unauthorized)
                 assert(ChannelResponse.read(status:403,body:[:]) == .unavailable)
+                assert(ChannelResponse.read(status:429,body:[:]) == .unavailable)
+                assert(ChannelResponse.read(status:403,body:["error":["details":[["reason":"SERVICE_DISABLED"]]]]) == .disabledAPI)
+                assert(YouTubeNavigation.destination(YouTubePage.home.address) == .website)
+                assert(YouTubeNavigation.destination(YouTubePage.studio.address) == .website)
+                assert(YouTubeNavigation.destination(YouTubePage.home.accountAddress) == .account)
+                assert(YouTubeNavigation.destination(URL(string:"https://accounts.google.com/")) == .account)
+                assert(YouTubeNavigation.destination(URL(string:"https://www.youtube.com.example.org/")) == .reject)
                 assert(ChannelResponse.read(status:200,body:[:]) == .unavailable)
                 try? await Task.sleep(for:.milliseconds(650))
-                page = .account
+                page = .home
             }
         }
         #endif

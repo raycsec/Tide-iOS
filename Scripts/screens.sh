@@ -33,8 +33,8 @@ shot() {
   xcrun simctl launch --terminate-running-process "$device" "$bundle" -TideUITest "$flag" -AppleLanguages "($language)"
   sleep 4
   if [ "$flag" = "-YouTubeProbe" ]; then
-    for t in $(seq 1 16); do if [ -f "$data/Documents/safari.txt" ]; then break; fi; sleep 1; done
-    if [ -f "$data/Documents/safari.txt" ]; then cat "$data/Documents/safari.txt" | tee -a out/Build.txt; fi
+    for t in $(seq 1 16); do if [ -f "$data/Documents/youtube.txt" ]; then break; fi; sleep 1; done
+    if [ -f "$data/Documents/youtube.txt" ]; then cat "$data/Documents/youtube.txt" | tee -a out/Build.txt; fi
     sleep 3
   elif [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ]; then
     sleep 3
