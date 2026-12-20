@@ -1,25 +1,6 @@
 import SwiftUI
 import UIKit
 
-private struct ShareFiles:Identifiable {
-    let id=UUID()
-    let files:[URL]
-    var export:QueueExport?=nil
-}
-
-private struct SystemShare:UIViewControllerRepresentable {
-    let selection:ShareFiles
-    func makeUIViewController(context:Context)->UIActivityViewController {
-        let sheet=UIActivityViewController(activityItems:selection.files,applicationActivities:nil)
-        // Keep the temporary URLs alive during handoff to the receiving app.
-        if let export=selection.export {
-            sheet.completionWithItemsHandler={_,_,_,_ in export.cleanup()}
-        }
-        return sheet
-    }
-    func updateUIViewController(_ controller:UIActivityViewController,context:Context){}
-}
-
 private enum QueueDecision {
     case remove([Transfer])
     case retry(Transfer)
@@ -45,6 +26,8 @@ struct QueueView:View {
     @State private var decision:QueueDecision?
     @State private var notice:String?
     @State private var search=""
+    @State private var depth=ListDepth()
+    @State private var selectionDepth=ListDepth()
     @State private var selecting=false
     @State private var selection=Set<UUID>()
     @State private var busy=false
@@ -102,11 +85,14 @@ struct QueueView:View {
 
     @ViewBuilder private var content:some View {
         if selecting {
+            let items=ready
             List(selection:$selection) {
-                ForEach(ready){t in
+                ForEach(items.enumerated(),id:\.element.id){offset,t in
                     summary(t).padding(.vertical,6).tag(t.id)
+                        .observeDepth(selectionDepth,id:t.id,offset:offset)
                 }
             }
+            .jumpToTop(selectionDepth,first:items.first?.id,last:items.last?.id,count:items.count)
             .environment(\.editMode,.constant(.active))
         } else {
             let running=center.rows.filter{$0.active && matches($0)}
@@ -115,7 +101,7 @@ struct QueueView:View {
             List {
                 if !running.isEmpty {
                     Section {
-                        ForEach(running){row($0)}
+                        ForEach(running.enumerated(),id:\.element.id){i,t in row(t).observeDepth(depth,id:t.id,offset:i)}
                     } header:{
                         HStack {
                             Text("进行中")
@@ -129,7 +115,7 @@ struct QueueView:View {
                 }
                 if !paused.isEmpty {
                     Section {
-                        ForEach(paused){row($0)}
+                        ForEach(paused.enumerated(),id:\.element.id){i,t in row(t).observeDepth(depth,id:t.id,offset:running.count+i)}
                     } header:{
                         HStack {
                             Text("已暂停")
@@ -140,8 +126,16 @@ struct QueueView:View {
                         }
                     }
                 }
-                if !results.isEmpty {Section {ForEach(results){row($0)}}}
+                if !results.isEmpty {
+                    Section {
+                        ForEach(results.enumerated(),id:\.element.id){i,t in
+                            row(t).observeDepth(depth,id:t.id,offset:running.count+paused.count+i)
+                        }
+                    }
+                }
             }
+            .jumpToTop(depth,first:running.first?.id ?? paused.first?.id ?? results.first?.id,
+                       last:results.last?.id ?? paused.last?.id ?? running.last?.id,count:running.count+paused.count+results.count)
             .refreshable{center.reload()}
             .overlay {
                 if center.rows.isEmpty {
@@ -294,8 +288,12 @@ struct QueueView:View {
                     } else {
                         Button("重试",systemImage:"arrow.clockwise"){retry(item)}
                     }
-                    ForEach(item.exportFiles,id:\.self){u in
-                        ShareLink(item:u){Label(tr("导出 ")+u.lastPathComponent,systemImage:"square.and.arrow.up")}
+                    if item.phase == .finished && item.asset.kind == .live {
+                        Button("分享实况照片",systemImage:"square.and.arrow.up"){share(item)}
+                    }else{
+                        ForEach(item.exportFiles,id:\.self){u in
+                            ShareLink(item:u){Label(tr("导出 ")+u.lastPathComponent,systemImage:"square.and.arrow.up")}
+                        }
                     }
                 }
                 Button("删除本地记录",systemImage:"trash",role:.destructive){decision = .remove([item])}
@@ -381,6 +379,7 @@ struct QueueView:View {
     private func share(_ t:Transfer){
         guard !t.active && !t.canResume else{return}
         if t.phase == .finished {
+            if t.asset.kind == .live {shareBatch(QueueBatch(items:[t]));return}
             let files=QueueBatch(items:[t]).files
             if files.isEmpty {notice=tr("本机文件不完整，请重新下载。")}
             else {sharing=ShareFiles(files:files)}

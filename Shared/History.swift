@@ -9,6 +9,7 @@ enum HistoryFavorites {
         "xsec_token", "xsec_source", "x-signature", "x-expires"
     ]
     static func key(_ record: HistoryItem) -> String {
+        if let key=record.workKey {return key}
         // Reuse platform IDs (including Bilibili's part number). Only store a
         // digest, never titles, signed links or account data in preferences.
         let url = record.url
@@ -101,16 +102,20 @@ extension Transfer {
 }
 
 struct HistoryItem:Codable,Identifiable {
-    var url:URL
-    var title:String
-    var site:Site
+    var url:URL {didSet{workKey=nil}}
+    var title:String {didSet{workKey=nil}}
+    var site:Site {didSet{workKey=nil}}
     var summary:String
     var thumb:URL?
     var mediaKeys:Set<String>?=nil
-    // Queue-only bookmarks survive removal of the transfer without using a
-    // slot in the recent parses. Older history records decode this as nil.
+    // Older queue-only bookmarks remain history even after being unstarred.
     var favoriteOnly:Bool?=nil
     var date=Date()
+    // Derived once per decoded row. Keep the existing on-disk schema unchanged.
+    fileprivate var workKey:String?
+    private enum CodingKeys:String,CodingKey {
+        case url,title,site,summary,thumb,mediaKeys,favoriteOnly,date
+    }
     var id:String {Self.identity(site:site,url:url,title:title)}
     static func identity(site:Site,url:URL,title:String)->String {
         let path=url.pathComponents.filter{$0 != "/"}
@@ -163,50 +168,61 @@ struct HistoryItem:Codable,Identifiable {
     static var path:URL {Space.root.appendingPathComponent("history.json")}
     private static let snapshotQueue=DispatchQueue(label:"app.raysec.tide.history",qos:.utility)
     private static let mutationLock=NSLock()
+    // All accesses are protected by mutationLock. Compare the actual index so
+    // updates from another process are visible without trusting a timestamp.
+    private static var cached:(data:Data,items:[HistoryItem])?
     private static func read() -> [HistoryItem]? {
-        do {return try JSONDecoder().decode([HistoryItem].self,from:Data(contentsOf:path))}
-        catch CocoaError.fileReadNoSuchFile {return []}
-        catch {return nil}
+        do {
+            let bytes=try Data(contentsOf:path,options:.mappedIfSafe)
+            if let cached,cached.data==bytes {return cached.items}
+            let decoded=try JSONDecoder().decode([HistoryItem].self,from:bytes)
+            let items=retained(decoded,favorites:[])
+            cached=(bytes,items)
+            return items
+        }catch CocoaError.fileReadNoSuchFile {cached=nil;return []}
+        catch {cached=nil;return nil}
     }
-    static func load()->[HistoryItem] {read() ?? []}
+    static func load()->[HistoryItem] {
+        mutationLock.lock();defer{mutationLock.unlock()}
+        return read() ?? []
+    }
 
-    /// Input is newest first. A favorite in the recent 60 counts once.
+    /// Newest first. A work appears once regardless of age or favorite status.
     static func retained(_ items:[HistoryItem],favorites:Set<String>)->[HistoryItem] {
-        var seen=Set<String>(), recent=0
-        return items.filter {item in
+        var seen=Set<String>(), unique=[HistoryItem]()
+        seen.reserveCapacity(items.count)
+        unique.reserveCapacity(items.count)
+        for var item in items {
             let key=HistoryFavorites.key(item)
-            guard seen.insert(key).inserted else{return false}
-            if item.favoriteOnly != true {
-                recent+=1
-                if recent<=60 {return true}
-            }
-            return favorites.contains(key)
+            guard seen.insert(key).inserted else{continue}
+            item.workKey=key
+            unique.append(item)
         }
+        return unique
     }
 
     // Persist the index first. A locked, corrupt or full store must not turn
     // into an empty history, a hidden row or a scheduled snapshot deletion.
-    private static func commit(_ items:[HistoryItem],previous:[HistoryItem],favorites:Set<String>,
-                               snapshot:(HistoryItem,Post)?=nil,removed:HistoryItem?=nil)->Bool {
-        let kept=retained(items,favorites:favorites)
+    private static func commit(_ items:[HistoryItem])->Bool {
         do {
-            try JSONEncoder().encode(kept).write(to:path,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            let bytes=try JSONEncoder().encode(items)
+            try bytes.write(to:path,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            cached=(bytes,items)
+            return true
         }catch{return false}
-        if snapshot==nil && previous.count==kept.count && removed==nil {return true}
-        snapshotQueue.async {
-            if let (item,post)=snapshot {
-                let file=item.snapshotURL
-                do {
-                    try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
-                    try JSONEncoder().encode(post).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-                }catch{return}
+    }
+    // Only touch the work that changed. Never enumerate or expire other snapshots.
+    private func saveSnapshot(_ post:Post,replacing prior:HistoryItem?=nil) {
+        Self.snapshotQueue.async {
+            let file=snapshotURL
+            do {
+                try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+                try JSONEncoder().encode(post).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            }catch{return}
+            if let prior,prior.url != url,prior.snapshotURL != file {
+                try? FileManager.default.removeItem(at:prior.snapshotURL)
             }
-            let protected=Set(kept.map(\.snapshotURL))
-            var stale=Set(previous.map(\.snapshotURL))
-            if let removed {stale.insert(removed.snapshotURL)}
-            for file in stale.subtracting(protected) {try? FileManager.default.removeItem(at:file)}
         }
-        return true
     }
 
     @discardableResult
@@ -214,17 +230,17 @@ struct HistoryItem:Codable,Identifiable {
         mutationLock.lock();defer{mutationLock.unlock()}
         guard let previous=read() else{return false}
         let key=HistoryFavorites.key(item)
-        var favorites=HistoryFavorites.load(), items=previous
+        var favorites=HistoryFavorites.load()
         if favorite {
             favorites.insert(key)
-            if !previous.contains(where:{HistoryFavorites.key($0)==key}) {
+            if !previous.contains(where:{$0.workKey==key}) {
                 var bookmark=item
+                bookmark.workKey=key
                 bookmark.favoriteOnly=true
                 if bookmark.thumb?.isFileURL==true {bookmark.thumb=nil}
-                items.append(bookmark)
+                guard commit(previous+[bookmark]) else{return false}
             }
         }else{favorites.remove(key)}
-        guard commit(items,previous:previous,favorites:favorites) else{return false}
         HistoryFavorites.save(favorites)
         if favorite {
             Space.defaults.removeObject(forKey:item.hiddenKey)
@@ -234,18 +250,29 @@ struct HistoryItem:Codable,Identifiable {
     }
     func updateSnapshot(_ post:Post) {
         Self.mutationLock.lock();defer{Self.mutationLock.unlock()}
-        guard let previous=Self.read(),let i=previous.firstIndex(where:{$0.id==id}) else{return}
-        var items=previous
-        items[i].mediaKeys=post.historyKeys
-        items[i].summary=post.summary
-        if let cover=post.cover {items[i].thumb=cover}
-        _=Self.commit(items,previous:previous,favorites:HistoryFavorites.load(),snapshot:(items[i],post))
+        let key=HistoryFavorites.key(self)
+        guard var items=Self.read(),let i=items.firstIndex(where:{$0.workKey==key}),
+              items[i].url==url else{return}
+        let keys=post.historyKeys, summary=post.summary, cover=post.cover ?? items[i].thumb
+        if items[i].mediaKeys != keys || items[i].summary != summary || items[i].thumb != cover {
+            items[i].mediaKeys=keys
+            items[i].summary=summary
+            items[i].thumb=cover
+            guard Self.commit(items) else{return}
+        }
+        items[i].saveSnapshot(post)
     }
     static func record(_ post:Post){
         mutationLock.lock();defer{mutationLock.unlock()}
-        guard let previous=read() else{return}
-        let item=HistoryItem(post)
-        guard commit([item]+previous,previous:previous,favorites:HistoryFavorites.load(),snapshot:(item,post)) else{return}
+        guard var items=read() else{return}
+        var item=HistoryItem(post)
+        let key=HistoryFavorites.key(item)
+        item.workKey=key
+        var prior:HistoryItem?
+        if let i=items.firstIndex(where:{$0.workKey==key}) {prior=items.remove(at:i)}
+        items.insert(item,at:0)
+        guard commit(items) else{return}
+        item.saveSnapshot(post,replacing:prior)
         Space.defaults.removeObject(forKey:item.hiddenKey)
         Space.defaults.removeObject(forKey:"history.hidden."+item.hashKey)
     }
@@ -256,10 +283,12 @@ struct HistoryItem:Codable,Identifiable {
         let key=HistoryFavorites.key(item)
         var favorites=HistoryFavorites.load()
         favorites.remove(key)
-        let items=previous.filter{HistoryFavorites.key($0) != key}
-        guard commit(items,previous:previous,favorites:favorites,removed:item) else{return false}
+        let removed=previous.first{$0.workKey==key} ?? item
+        let items=previous.filter{$0.workKey != key}
+        if items.count != previous.count && !commit(items) {return false}
         HistoryFavorites.save(favorites)
         Space.defaults.set(Date(),forKey:item.hiddenKey)
+        snapshotQueue.async {try? FileManager.default.removeItem(at:removed.snapshotURL)}
         return true
     }
 }

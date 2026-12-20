@@ -53,65 +53,13 @@ struct QueueBatch {
         return (saved, failed)
     }
 
-    /// Materialize only on a share action. A copy on APFS can share storage
-    /// with its source without letting a receiver edit the original in place.
     func prepareShare() async throws -> QueueExport {
-        try Task.checkCancellation()
-        let worker = Task.detached(priority: .userInitiated) { () throws -> QueueExport in
-            let fm = FileManager.default
-            let id = UUID()
-            let root = URL.temporaryDirectory.appendingPathComponent("TideExports", isDirectory: true)
-            let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
-            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-            do {
-                var files = [URL]()
-                guard !items.isEmpty else { throw Problem("本机文件不完整，请重新下载。") }
-                for (index, item) in items.enumerated() {
-                    try Task.checkCancellation()
-                    let originals = Self.product(item)
-                    guard !originals.isEmpty else { throw Problem("本机文件不完整，请重新下载。") }
-                    // One stem per selected row keeps both Live Photo resources together.
-                    let stem = String(format: "Tide-%04ld-", index + 1) + String(id.uuidString.prefix(8))
-                    for original in originals {
-                        try Task.checkCancellation()
-                        let file = folder.appendingPathComponent(stem).appendingPathExtension(original.pathExtension)
-                        try fm.copyItem(at: original, to: file)
-                        files.append(file)
-                    }
-                }
-                try Task.checkCancellation()
-                return QueueExport(id: id, folder: folder, files: files)
-            } catch {
-                try? fm.removeItem(at: folder)
-                throw error
+        let products = items.map { item -> ShareProduct in
+            if item.asset.kind == .live {
+                return .live(PreviewPair(still: item.resultURL, clip: item.file("paired.mov")))
             }
+            return .file(item.resultURL)
         }
-        return try await withTaskCancellationHandler {
-            let result = try await worker.value
-            try Task.checkCancellation()
-            return result
-        } onCancel: {
-            worker.cancel()
-        }
+        return try await QueueExport.prepare(products)
     }
-}
-
-/// Retain until the system share sheet finishes or is dismissed.
-final class QueueExport: Identifiable, Sendable {
-    private static let disposal = DispatchQueue(label: "app.raysec.tide.export-cleanup", qos: .utility)
-    let id: UUID
-    let files: [URL]
-    private let folder: URL
-    fileprivate init(id: UUID, folder: URL, files: [URL]) {
-        self.id = id
-        self.folder = folder
-        self.files = files
-    }
-    func cleanup() {
-        let directory = folder
-        Self.disposal.async {
-            try? FileManager.default.removeItem(at: directory)
-        }
-    }
-    deinit { cleanup() }
 }

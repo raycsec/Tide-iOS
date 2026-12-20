@@ -150,7 +150,7 @@ struct Root:View {
                 history=HistoryItem.load()
                 tab=2
             }
-            else if args.contains("-HistoryProbe"){tab=2}
+            else if args.contains("-HistoryProbe") || args.contains("-LongHistoryProbe"){tab=2}
             else if ["-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe","-LicenseProbe"].contains(where:args.contains){tab=3}
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}

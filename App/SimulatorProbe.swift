@@ -230,7 +230,43 @@ import WebKit
         return "PASS: paused transfers survive decoding, reserve only their rendition and preserve completed segments"
     }
 
+    // The provider callback is allowed to arrive on a background queue, or
+    // even after cancellation. Finishing a stream is safe in both cases.
+    private static func readLiveProvider(_ provider:NSItemProvider,types:String)async throws->CGSize {
+        let (events,continuation)=AsyncStream<Result<CGSize,Problem>>.makeStream(bufferingPolicy:.bufferingOldest(1))
+        let request=provider.loadObject(ofClass:PHLivePhoto.self){ @Sendable object,error in
+            if let failure=error {
+                let error=failure as NSError
+                continuation.yield(.failure(Problem("PHLivePhoto load failed \(error.domain) \(error.code), UTI \(types)")))
+            } else if let live=object as? PHLivePhoto,live.size.width>0,live.size.height>0 {
+                continuation.yield(.success(live.size))
+            } else {
+                continuation.yield(.failure(Problem("Provider returned no readable PHLivePhoto, UTI \(types)")))
+            }
+            continuation.finish()
+        }
+        let timeout=Task {
+            do {try await Task.sleep(for:.seconds(8))} catch {return}
+            continuation.finish()
+        }
+        defer {timeout.cancel();continuation.finish()}
+        for await result in events {return try result.get()}
+        request.cancel()
+        try Task.checkCancellation()
+        throw Problem("PHLivePhoto load timed out after 8 seconds, UTI \(types)")
+    }
+
     private static func exportFixture(live:Transfer,still:Transfer)async throws->String {
+        do {return try await verifyExport(live:live,still:still)}
+        catch let error as Problem {throw error}
+        catch {
+            // Do not include filesystem paths or arbitrary NSError userInfo in the report.
+            let failure=error as NSError
+            throw Problem("Export failed \(failure.domain) \(failure.code)")
+        }
+    }
+
+    private static func verifyExport(live:Transfer,still:Transfer)async throws->String {
         let fm=FileManager.default
         var other=still
         other.id=UUID()
@@ -248,13 +284,36 @@ import WebKit
         }
         let export=try await batch.prepareShare()
         let files=export.files
-        guard files.count==4,Set(files.map(\.lastPathComponent)).count==4,
-              files[0].deletingPathExtension()==files[1].deletingPathExtension(),
-              files[1].pathExtension=="mov" else {throw Problem("Export name collision or broken pair")}
-        for (original,copy) in zip(originals,files) {
+        guard files.count==3,Set(files.map{$0.lastPathComponent.lowercased()}).count==3,
+              files[0].pathExtension.lowercased()=="pvt",
+              files.dropFirst().allSatisfy({$0.pathExtension.lowercased()=="jpg"})
+        else {throw Problem("Expected a single .pvt and two uniquely named JPEGs")}
+        let package=files[0]
+        let stem=package.deletingPathExtension().lastPathComponent
+        let members=try fm.contentsOfDirectory(at:package,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)
+        guard members.count==3,
+              let image=members.first(where:{$0.pathExtension.lowercased()==live.resultURL.pathExtension.lowercased()}),
+              let movie=members.first(where:{$0.pathExtension.lowercased()=="mov"}),
+              image.deletingPathExtension().lastPathComponent==stem,
+              movie.deletingPathExtension().lastPathComponent==stem,
+              let plist=members.first(where:{$0.lastPathComponent=="metadata.plist"}),
+              let metadata=try PropertyListSerialization.propertyList(from:Data(contentsOf:plist),options:[],format:nil) as? [String:Any],
+              !metadata.isEmpty else {throw Problem("Invalid .pvt resource names or metadata")}
+        let outputs=[image,movie,files[1],files[2]]
+        for (original,copy) in zip(originals,outputs) {
             guard original != copy,fm.contentsEqual(atPath:original.path,andPath:copy.path)
             else {throw Problem("Exported file differs from source")}
         }
+        let providers=export.itemProviders()
+        let publicTypes=providers.map { provider in
+            provider.registeredTypeIdentifiers.filter{$0.hasPrefix("public.") || $0.hasPrefix("com.apple.")}
+                .prefix(8).joined(separator:",")
+        }.joined(separator:" | ")
+        guard providers.count==3,let provider=providers.first,
+              provider.canLoadObject(ofClass:PHLivePhoto.self),
+              !providers.dropFirst().contains(where:{$0.canLoadObject(ofClass:PHLivePhoto.self)})
+        else {throw Problem("Expected one PHLivePhoto in \(providers.count) providers, UTI \(publicTypes)")}
+        let size=try await readLiveProvider(provider,types:publicTypes)
         export.cleanup()
         let folder=files[0].deletingLastPathComponent()
         for _ in 0..<60 {
@@ -263,7 +322,7 @@ import WebKit
         }
         guard !fm.fileExists(atPath:folder.path),batch.files==originals
         else {throw Problem("Export cleanup lost an original or retained its temporary files")}
-        return "PASS: QueueBatch export keeps a Live Photo pair, unique filenames and cross-post transfer IDs"
+        return "PASS: QueueBatch export native PHLivePhoto \(Int(size.width))x\(Int(size.height)), one .pvt and two JPEGs, bytes and cleanup verified, UTI \(publicTypes)"
     }
 
     private static func albumFixture(queue:Transfers,live:Transfer,still:Transfer)async->String {
@@ -322,12 +381,12 @@ import WebKit
         guard a==b,a != HistoryFavorites.key(record("file?id=13")),
               HistoryFavorites.key(record("download?token=one")) != HistoryFavorites.key(record("download?token=two"))
         else {throw Problem("Favorite keys failed to preserve content identity")}
-        let rows=(1...62).map{record("history/\($0)")}
-        let favorites:Set<String>=[HistoryFavorites.key(rows[61])]
-        let kept=HistoryItem.retained(rows,favorites:favorites)
-        let expected=Array(rows.prefix(60))+[rows[61]]
-        guard kept.map(\.id)==expected.map(\.id) else{throw Problem("An older favorite was lost or reordered")}
-        return "PASS: favorite retention keeps 60 recent posts and an older favorite with stable keys"
+        let rows=(1...126).map{record("history/\($0)")}
+        let favorites:Set<String>=[HistoryFavorites.key(rows[100])]
+        let repeated=rows+[rows[2],record("history/101?utm_source=again"),rows[125]]
+        let kept=HistoryItem.retained(repeated,favorites:favorites)
+        guard kept.map(\.id)==rows.map(\.id) else{throw Problem("History truncated, reordered or duplicated")}
+        return "PASS: favorite retention keeps 126 distinct posts in order and removes repeats with stable keys"
     }
 
     static func duplicateExample()->Post {

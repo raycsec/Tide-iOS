@@ -14,6 +14,7 @@ struct Timeline:View {
     @State private var loaded=false
     @State private var storageFailure=false
     @State private var search=""
+    @State private var depth=ListDepth()
     @State private var selection:HistoryEntry.ID?
     @State private var columns:NavigationSplitViewVisibility = .all
     @Environment(\.horizontalSizeClass) private var horizontalSize
@@ -30,10 +31,26 @@ struct Timeline:View {
     }
     private func refresh(){
         refreshTask?.cancel()
-        let rows=center.rows, items=records
+        let rows=center.rows
+        var items=records
+        #if DEBUG && targetEnvironment(simulator)
+        let args=ProcessInfo.processInfo.arguments
+        if args.contains("-TideUITest") && args.contains("-LongHistoryProbe"){
+            let sample=SimulatorProbe.example()
+            items=(1...84).map{index in
+                var row=HistoryItem(sample)
+                row.site = .web
+                row.url=URL(string:"https://example.org/items/"+String(index))!
+                row.title="历史作品 · "+String(index)
+                row.date=Date(timeIntervalSinceNow:Double(85-index)*60)
+                return row
+            }
+        }
+        #endif
+        let snapshot=items
         refreshTask=Task {
             guard !Task.isCancelled else{return}
-            let worker=Task.detached(priority:.userInitiated){HistoryListing.build(records:items,transfers:rows)}
+            let worker=Task.detached(priority:.userInitiated){HistoryListing.build(records:snapshot,transfers:rows)}
             let result=await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
@@ -148,9 +165,10 @@ struct Timeline:View {
         let entries=visible
         return List(selection:split ? $selection:nil) {
             if filter.active {Section{activeFilter}}
-            ForEach(entries){item in
+            ForEach(entries.enumerated(),id:\.element.id){offset,item in
                 Section {
                     NavigationLink(value:item.id) {HistoryRow(item:item,favorite:favorites.contains(item.favoriteKey))}
+                        .observeDepth(depth,id:item.id,offset:offset)
                         .swipeActions(edge:.leading,allowsFullSwipe:true){
                             favoriteButton(item).tint(.orange)
                         }
@@ -167,6 +185,7 @@ struct Timeline:View {
                 }
             }
         }
+        .jumpToTop(depth,first:entries.first?.id,last:entries.last?.id,count:entries.count)
         .listStyle(.insetGrouped).listSectionSpacing(12).navigationTitle("历史")
         .toolbar{ToolbarItem(placement:.topBarTrailing){filterMenu}}
         .searchable(text:$search,prompt:"搜索标题或平台")
@@ -369,6 +388,7 @@ struct HistoryDetail:View {
 struct LocalShelf:View {
     let entry:HistoryEntry
     var keys:Set<String>?=nil
+    @State private var liveShare:Resource?
     @State private var viewer=false
     @State private var index=0
     @State private var movie:Resource?
@@ -397,8 +417,12 @@ struct LocalShelf:View {
                                     Spacer(minLength:2)
                                     Menu {
                                         Button("预览",systemImage:"eye"){play(item)}
-                                        ForEach(item.exportFiles,id:\.self){file in
-                                            ShareLink(item:file){Label(tr("导出 ")+file.lastPathComponent,systemImage:"square.and.arrow.up")}
+                                        if item.asset.kind == .live {
+                                            Button("分享实况照片",systemImage:"square.and.arrow.up"){liveShare=item.localPreview}
+                                        }else{
+                                            ForEach(item.exportFiles,id:\.self){file in
+                                                ShareLink(item:file){Label(tr("导出 ")+file.lastPathComponent,systemImage:"square.and.arrow.up")}
+                                            }
                                         }
                                     }label:{Image(systemName:"ellipsis.circle").frame(width:34,height:36)}.buttonStyle(.borderless)
                                 }
@@ -406,6 +430,7 @@ struct LocalShelf:View {
                         }
                     }.padding(.vertical,8)
         }
+        .liveShare($liveShare)
         .fullScreenCover(isPresented:$viewer){PhotoViewer(items:photos,site:entry.record.site,index:$index,picked:$others,readOnly:true)}
         .sheet(item:$movie){resource in MoviePreview(resource:resource,site:entry.record.site)}
     }

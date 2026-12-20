@@ -17,6 +17,7 @@ struct ShareRoot:View {
     let sources:[NSItemProvider]
     var done:()->Void
     @ObservedObject var center=Transfers.shared
+    @State private var liveShare:Resource?
     @State private var post:Post?
     @State private var status=""
     @State private var localIDs:[UUID]=[]
@@ -39,7 +40,9 @@ struct ShareRoot:View {
                                     VStack(alignment:.leading,spacing:8){
                                         Text(item.message.isEmpty ? tr(item.phase.rawValue):item.message)
                                         ProgressView(value:item.progress)
-                                        if !item.active && !item.canResume {
+                                        if item.phase == .finished && item.asset.kind == .live {
+                                            Button("分享实况照片",systemImage:"square.and.arrow.up"){liveShare=item.localPreview}
+                                        } else if !item.active && !item.canResume {
                                             ForEach(item.exportFiles,id:\.self){u in
                                                 ShareLink(item:u){
                                                     Text("导出 "+u.lastPathComponent).frame(minHeight:44).contentShape(.rect)
@@ -56,7 +59,7 @@ struct ShareRoot:View {
                 }.navigationTitle("拾流").navigationBarTitleDisplayMode(.inline)
                     .toolbar{ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark",action:done)}}
             }
-        }.tint(.tide).task{await load()}
+        }.tint(.tide).liveShare($liveShare).task{await load()}
     }
     func load() async {
         guard localIDs.isEmpty else{return}

@@ -36,6 +36,7 @@ struct PhotoViewer:View {
     @Binding var picked:Set<UUID>
     var readOnly=false
     var options:((Resource)->PhotoOptions)?=nil
+    @State private var liveShare:Resource?
     @State private var showOptions=false
     @Environment(\.dismiss) private var dismiss
     @State private var fill=false
@@ -87,7 +88,11 @@ struct PhotoViewer:View {
                             Label("长按播放",systemImage:"livephoto").font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
                         }
                         if let u=current.urls.first {
-                            if u.isFileURL {ShareLink(item:u){Image(systemName:"square.and.arrow.up").frame(width:44,height:44)}}
+                            if u.isFileURL && (current.kind == .live || !current.motion.isEmpty) {
+                                Button {liveShare=current} label:{
+                                    Image(systemName:"square.and.arrow.up").frame(width:44,height:44)
+                                }.accessibilityLabel("分享实况照片")
+                            }else if u.isFileURL {ShareLink(item:u){Image(systemName:"square.and.arrow.up").frame(width:44,height:44)}}
                             else {CopyLinkButton(url:u,compact:current.motion.first != nil,plain:true)}
                         }
                     }.padding(.horizontal,10).padding(.vertical,3).background(.black.opacity(0.48),in:.capsule)
@@ -97,6 +102,7 @@ struct PhotoViewer:View {
         .background(.black,ignoresSafeAreaEdges:.all)
         .statusBarHidden(!chrome).preferredColorScheme(.dark)
         .onChange(of:index){_,_ in fill=false}
+        .liveShare($liveShare)
         .sheet(isPresented:$showOptions){if let options {options(current)}}
     }
 }

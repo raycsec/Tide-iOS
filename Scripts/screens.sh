@@ -57,7 +57,7 @@ shot() {
     for t in $(seq 1 16); do if [ -f "$data/Documents/youtube.txt" ]; then break; fi; sleep 1; done
     if [ -f "$data/Documents/youtube.txt" ]; then cat "$data/Documents/youtube.txt" | tee -a out/Build.txt; fi
     sleep 3
-  elif [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ] || [ "$flag" = "-LicenseProbe" ]; then
+  elif [ "$flag" = "-LongHistoryProbe" ] || [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ] || [ "$flag" = "-LicenseProbe" ]; then
     sleep 3
   fi
   if [ "$device" = "$DUO" ]; then
@@ -91,6 +91,7 @@ shot "$PHONE" zh-Hans light -URLProbe Tide
 data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
+grep -q 'PASS: QueueBatch export native PHLivePhoto' out/Build.txt
 shot "$PHONE" zh-Hans dark -MixedProbe Mixed
 # Inspect the pushed pages and the same stack after popping. No modal test sheets.
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
@@ -135,6 +136,10 @@ shot "$PHONE" zh-Hans light -PhotoProbe PhotoOptions
 shot "$PHONE" zh-Hans light -HistoryProbe History
 shot "$PHONE" zh-Hans dark -HistoryProbe HistoryNight
 shot "$PHONE" zh-Hans light -FavoritesProbe Favorites
+shot "$PHONE" zh-Hans dark -LongHistoryProbe LongHistory
+touch "$data/Documents/jumpHistory"
+sleep 3
+xcrun simctl io "$PHONE" screenshot out/HistoryTop.png
 shot "$PHONE" zh-Hans light -StorageProbe Storage
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
@@ -156,7 +161,6 @@ grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
 grep -q 'PASS: re-save paired media' out/Build.txt
 grep -q 'PASS: active movie preview' out/Build.txt
 grep -q 'PASS: first foreground requested Photos access' out/Build.txt
-grep -q 'PASS: QueueBatch export' out/Build.txt
 grep -q 'PASS: QueueBatch album' out/Build.txt
 grep -q 'PASS: paused transfers' out/Build.txt
 grep -q 'PASS: history filters' out/Build.txt
