@@ -100,20 +100,46 @@ enum AlbumDuplicates {
     /// One lookup for an entire selection. Never ask for additional permissions
     /// here; with limited access an invisible asset must not suppress a download.
     static func matchingIDs(in assets: [Resource], post: Post) async -> Set<UUID> {
-        guard !assets.isEmpty, !Task.isCancelled else { return [] }
+        await matchingIDs(assets.map { Candidate(id: $0.id, resource: $0, site: post.site, source: post.source) })
+    }
+
+    /// A queue can contain different posts and several versions of one resource.
+    /// Keep the transfer ID as the result key throughout the single index scan.
+    static func matchingTransfers(_ transfers: [Transfer]) async -> Set<UUID> {
+        let entries = transfers.map { Candidate(id: $0.id, resource: $0.asset, site: $0.site, source: $0.source) }
+        return await matchingIDs(entries, usingTransferIDs: true)
+    }
+
+    private struct Candidate {
+        let id: UUID
+        let resource: Resource
+        let site: Site
+        let source: URL?
+    }
+
+    private static func matchingIDs(_ entries: [Candidate], usingTransferIDs: Bool = false) async -> Set<UUID> {
+        guard !entries.isEmpty, !Task.isCancelled else { return [] }
         let worker = Task.detached(priority: .userInitiated) { () -> Set<UUID> in
             let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             guard access == .authorized || access == .limited else { return [] }
             var requested = [String: [(UUID, Identity)]]()
-            for item in assets {
+            var legacy = Set<UUID>()
+            for item in entries {
                 guard !Task.isCancelled else { return [] }
-                if let identity = Self.identity(item, site: post.site, source: post.source) {
+                if let identity = Self.identity(item.resource, site: item.site, source: item.source) {
                     requested[identity.key, default: []].append((item.id, identity))
+                } else if usingTransferIDs {
+                    // A legacy row without a source may still have a direct
+                    // PhotoKit reference. Never match it by title or filename.
+                    legacy.insert(item.id)
                 }
             }
-            guard !requested.isEmpty else { return [] }
+            guard !requested.isEmpty || !legacy.isEmpty else { return [] }
             var candidates = [String: Set<UUID>]()
-            for ref in PhotoIndex.all(matching: Set(requested.keys)) {
+            for ref in PhotoIndex.all(matching: legacy.isEmpty ? Set(requested.keys) : nil) {
+                if legacy.contains(ref.transfer) {
+                    candidates[ref.asset, default: []].insert(ref.transfer)
+                }
                 guard let saved = ref.identity, let items = requested[saved.key] else { continue }
                 for (id, current) in items where current.matches(saved) {
                     candidates[ref.asset, default: []].insert(id)

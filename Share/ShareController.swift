@@ -39,7 +39,7 @@ struct ShareRoot:View {
                                     VStack(alignment:.leading,spacing:8){
                                         Text(item.message.isEmpty ? tr(item.phase.rawValue):item.message)
                                         ProgressView(value:item.progress)
-                                        if !item.active {
+                                        if !item.active && !item.canResume {
                                             ForEach(item.exportFiles,id:\.self){u in
                                                 ShareLink(item:u){
                                                     Text("导出 "+u.lastPathComponent).frame(minHeight:44).contentShape(.rect)

@@ -82,6 +82,10 @@ import WebKit
         if filtered.isEmpty && IntentResolver.unique(post.images+post.images,post:post,active:[]).count==1 {
             lines.append("PASS: repeated automation cannot enqueue duplicate active downloads")
         }
+        do {lines.append(try pausedFixture())}
+        catch {lines.append("Paused transfer test failed: "+String(describing:error))}
+        do {lines.append(try favoriteFixture())}
+        catch {lines.append("Favorite retention test failed: "+String(describing:error))}
         if await checkPhotos() {lines.append("PASS: ImageIO native versions, AUTO, preferred format, fallback, batch and manual selection")}
         do {lines.append(try await signInFixtures())}
         catch {lines.append("Mainland sign-in test failed: "+String(describing:error))}
@@ -119,6 +123,10 @@ import WebKit
             try FileManager.default.createDirectory(at:second.folder,withIntermediateDirectories:true)
             try jpg.write(to:second.primary)
             try await Library.add(second)
+            second.phase = .finished
+            item.phase = .finished
+            do {lines.append(try await exportFixture(live:item,still:second))}
+            catch {lines.append("Queue export test failed: "+String(describing:error))}
             try? FileManager.default.removeItem(at:second.primary)
             let batch=await DownloadBatch.checked(selection.images,post:selection)
             let onlyExisting=await DownloadBatch.checked(Array(selection.images.prefix(2)),post:selection)
@@ -135,7 +143,9 @@ import WebKit
             item.phase = .finished;item.saved=true;item.progress=1;item.message=tr("实况已存入相册");item.write()
             queue.put(item)
             let pairedMovie=try Data(contentsOf:item.file("paired.mov"))
-            try await queue.saveExisting(item)
+            // Use the same single additional PhotoKit write as the original re-save test.
+            let albumReport=await albumFixture(queue:queue,live:item,still:second)
+            lines.append(albumReport)
             let originalStill=try Data(contentsOf:item.resultURL)
             let originalMovie=try Data(contentsOf:item.file("paired.mov"))
             let checkedAgain=await DownloadBatch.checked(selection.images,post:selection)
@@ -162,6 +172,8 @@ import WebKit
                complete==DownloadCoverage(completed:3,total:3),!complete.partial {
                 lines.append("PASS: partial 2/3, complete 3/3, duplicate, failed, Live Photo and quality variants")
             }
+            do {lines.append(try historyFixture(post:sample,live:item,movie:movieRecord))}
+            catch {lines.append("History filter test failed: "+String(describing:error))}
             HistoryItem.record(sample)
             let simulated=HistoryItem.load()
             let temp=URL.temporaryDirectory.appendingPathComponent("TideMovies").appendingPathComponent(UUID().uuidString)
@@ -189,6 +201,135 @@ import WebKit
         if let row=queue.rows.first(where:{ids.contains($0.id)}) {lines.append("Background URLSession "+row.phase.rawValue+" "+row.message)}
         try? (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
     }
+    private static func pausedFixture()throws->String {
+        var work=historyExample()
+        work.site = .bili
+        let resource=work.videos[0]
+        var row=Transfer(title:work.title,site:work.site,asset:resource,album:false,retries:2,source:work.source)
+        row.phase = .running
+        guard row.canPause,!row.canResume,
+              var plan=SegmentPlan.layout(SegmentPlan.first*8,lanes:2,validator:"fixture") else{
+            throw Problem("Missing running state or segment plan")
+        }
+        plan.pieces[1].bytes=128
+        row.plan=plan
+        row.phase = .paused
+        let restored=try JSONDecoder().decode(Transfer.self,from:JSONEncoder().encode(row))
+        var repeated=resource
+        repeated.id=UUID()
+        let choices=[repeated,work.videos[1],work.videos[1]]
+        guard restored.canResume,!restored.canPause,!restored.active,
+              abs(restored.savedProgress-0.95/8)<0.000001,
+              DownloadBatch.available(choices,post:work,queue:[restored]) == [work.videos[1]],
+              QueueBatch(items:[restored]).items.isEmpty else{
+            throw Problem("Paused work was duplicated or another frame rate was blocked")
+        }
+        row.phase = .cancelled
+        guard !row.canResume,DownloadBatch.available([repeated],post:work,queue:[row]) == [repeated]
+        else {throw Problem("Cancelled work remained blocked")}
+        return "PASS: paused transfers survive decoding, reserve only their rendition and preserve completed segments"
+    }
+
+    private static func exportFixture(live:Transfer,still:Transfer)async throws->String {
+        let fm=FileManager.default
+        var other=still
+        other.id=UUID()
+        other.source=URL(string:"https://example.org/queue/"+UUID().uuidString)!
+        try fm.createDirectory(at:other.folder,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:other.folder)}
+        try fm.copyItem(at:live.resultURL,to:other.resultURL)
+        let batch=QueueBatch(items:[live,still,other,still])
+        let originals=[live.resultURL,live.file("paired.mov"),still.resultURL,other.resultURL]
+        guard batch.items.count==3,batch.files==originals,
+              still.resultURL.lastPathComponent==other.resultURL.lastPathComponent,
+              other.asset.id==still.asset.id,
+              await batch.duplicates()==Set([live.id,still.id]) else{
+            throw Problem("Queue IDs, products or cross-post matches changed")
+        }
+        let export=try await batch.prepareShare()
+        let files=export.files
+        guard files.count==4,Set(files.map(\.lastPathComponent)).count==4,
+              files[0].deletingPathExtension()==files[1].deletingPathExtension(),
+              files[1].pathExtension=="mov" else {throw Problem("Export name collision or broken pair")}
+        for (original,copy) in zip(originals,files) {
+            guard original != copy,fm.contentsEqual(atPath:original.path,andPath:copy.path)
+            else {throw Problem("Exported file differs from source")}
+        }
+        export.cleanup()
+        let folder=files[0].deletingLastPathComponent()
+        for _ in 0..<60 {
+            if !fm.fileExists(atPath:folder.path) {break}
+            try await Task.sleep(for:.milliseconds(25))
+        }
+        guard !fm.fileExists(atPath:folder.path),batch.files==originals
+        else {throw Problem("Export cleanup lost an original or retained its temporary files")}
+        return "PASS: QueueBatch export keeps a Live Photo pair, unique filenames and cross-post transfer IDs"
+    }
+
+    private static func albumFixture(queue:Transfers,live:Transfer,still:Transfer)async->String {
+        let existing=QueueBatch(items:[live,still])
+        let matches=await existing.duplicates()
+        guard matches==Set([live.id,still.id]) else{return "Queue album match failed"}
+        let skipped=await existing.save(to:queue,skipping:matches){_,_ in}
+        guard skipped.saved==0,skipped.failed==0 else{return "Skipping the whole batch failed"}
+        // A stale, absent row fails before PhotoKit. It must not cancel the
+        // requested Live Photo re-save or turn the skipped still into a failure.
+        var stale=still
+        stale.id=UUID()
+        let batch=QueueBatch(items:[stale,still,live])
+        var progress=[Int](),totals=[Int]()
+        let result=await batch.save(to:queue,skipping:matches.subtracting([live.id])){done,total in
+            progress.append(done);totals.append(total)
+        }
+        guard result.saved==1,result.failed==1,progress==[0,1,2],totals==[2,2,2]
+        else {return "Queue album save mismatch \(result.saved)/\(result.failed), \(progress)"}
+        return "PASS: QueueBatch album skips existing rows, tolerates a stale row and re-saves one Live Photo"
+    }
+
+    private static func historyFixture(post:Post,live:Transfer,movie:Transfer)throws->String {
+        let fm=FileManager.default
+        var incomplete=live
+        incomplete.id=UUID()
+        try fm.createDirectory(at:incomplete.folder,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:incomplete.folder)}
+        try fm.copyItem(at:live.resultURL,to:incomplete.resultURL)
+        let records=[HistoryItem(post)]
+        let local=HistoryListing.build(records:records,transfers:[incomplete,live,movie])
+        let missing=HistoryListing.build(records:records,transfers:[incomplete])
+        guard HistoryListing.readable(live),HistoryListing.readable(movie),!HistoryListing.readable(incomplete),
+              QueueBatch(items:[incomplete]).files.isEmpty,
+              local.count==1,let partial=local.first,partial.coverage==DownloadCoverage(completed:2,total:3),
+              missing.count==1,let empty=missing.first,empty.entry.files.isEmpty,empty.coverage.completed==0
+        else {throw Problem("Unreadable pair counted as available")}
+        let favoritePartial=HistoryFilter(favoritesOnly:true,status:.partial)
+        let complete=DownloadCoverage(completed:3,total:3)
+        guard favoritePartial.matches(partial.coverage,favorite:true),
+              !favoritePartial.matches(partial.coverage,favorite:false),
+              !favoritePartial.matches(complete,favorite:true),
+              HistoryFilter(status:.undownloaded).matches(empty.coverage,favorite:false),
+              HistoryFilter(status:.downloaded).matches(complete,favorite:false),
+              !HistoryFilter(status:.downloaded).matches(partial.coverage,favorite:true)
+        else {throw Problem("Incorrect filter intersection")}
+        return "PASS: history filters intersect favorites and partial coverage, exclude broken Live Photos"
+    }
+
+    private static func favoriteFixture()throws->String {
+        func record(_ path:String)->HistoryItem {
+            HistoryItem(Post(source:URL(string:"https://example.org/"+path)!,site:.web,title:"Fixture"))
+        }
+        let a=HistoryFavorites.key(record("file?id=12&sig=old&utm_source=test"))
+        let b=HistoryFavorites.key(record("file?sig=new&id=12#preview"))
+        guard a==b,a != HistoryFavorites.key(record("file?id=13")),
+              HistoryFavorites.key(record("download?token=one")) != HistoryFavorites.key(record("download?token=two"))
+        else {throw Problem("Favorite keys failed to preserve content identity")}
+        let rows=(1...62).map{record("history/\($0)")}
+        let favorites:Set<String>=[HistoryFavorites.key(rows[61])]
+        let kept=HistoryItem.retained(rows,favorites:favorites)
+        let expected=Array(rows.prefix(60))+[rows[61]]
+        guard kept.map(\.id)==expected.map(\.id) else{throw Problem("An older favorite was lost or reordered")}
+        return "PASS: favorite retention keeps 60 recent posts and an older favorite with stable keys"
+    }
+
     static func duplicateExample()->Post {
         var sample=historyExample()
         sample.videos=[]

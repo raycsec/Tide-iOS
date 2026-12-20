@@ -39,7 +39,7 @@ private struct MediaPageSizing:PresentationSizing {
         return size
     }
 }
-private extension View {
+extension View {
     @MainActor @ViewBuilder func mediaPage(in width:CGFloat)->some View {
         if UIDevice.current.userInterfaceIdiom == .pad {
             presentationSizing(MediaPageSizing(windowWidth:width))
@@ -143,11 +143,27 @@ struct Root:View {
                 }
                 selected=sample
             }
+            else if args.contains("-FavoritesProbe"){
+                let record=SimulatorProbe.historyExample()
+                HistoryItem.record(record)
+                HistoryItem.setFavorite(HistoryItem(record),favorite:true)
+                history=HistoryItem.load()
+                tab=2
+            }
             else if args.contains("-HistoryProbe"){tab=2}
             else if ["-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe","-LicenseProbe"].contains(where:args.contains){tab=3}
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
-            else if args.contains("-DownloadProbe"){tab=1}
+            else if args.contains("-DownloadProbe") || args.contains("-BatchProbe"){tab=1}
+            else if args.contains("-QueuePauseProbe"){
+                if var paused=center.rows.first(where:{$0.phase == .finished}){
+                    paused.id=UUID();paused.generation=UUID()
+                    paused.phase = .paused;paused.progress=0.43;paused.message=tr("已暂停")
+                    paused.saved=false
+                    center.put(paused,persist:false)
+                }
+                tab=1
+            }
             else if args.contains("-DetailProbe"){tab=2}
             else if args.contains("-URLProbe"){await SimulatorProbe.run()}
         }
@@ -297,165 +313,5 @@ struct Root:View {
             let post=try? await Resolver.resolve(u,retries:0)
             if !Task.isCancelled {card=post}
         }
-    }
-}
-private struct ShareFiles:Identifiable {
-    let id=UUID()
-    let files:[URL]
-}
-private struct SystemShare:UIViewControllerRepresentable {
-    let files:[URL]
-    func makeUIViewController(context:Context)->UIActivityViewController {
-        UIActivityViewController(activityItems:files,applicationActivities:nil)
-    }
-    func updateUIViewController(_ controller:UIActivityViewController,context:Context){}
-}
-struct QueueView:View {
-    @ObservedObject var center:Transfers
-    let windowWidth:CGFloat
-    @Environment(\.dynamicTypeSize) private var textSize
-    @State private var listWidth:CGFloat=0
-    @State private var remove:Transfer?
-    @State private var completed=[Transfer]()
-    @State private var current:Transfer?
-    @State private var sharing:ShareFiles?
-    @State private var actionID:UUID?
-    @State private var pendingAction:Transfer?
-    @State private var issue=""
-    private var recordStamp:[String] {
-        center.rows.filter{!$0.active}.map{$0.generation.uuidString+$0.phase.rawValue}
-    }
-    var body:some View {
-        NavigationStack {
-            List {
-                if !center.rows.filter(\.active).isEmpty {
-                    Section("进行中"){ForEach(center.rows.filter(\.active)){row($0)}}
-                }
-                if !completed.isEmpty {
-                    Section {ForEach(completed){row($0)}}
-                }
-            }.listStyle(.insetGrouped).scrollContentBackground(.hidden)
-            .onGeometryChange(for:CGFloat.self){$0.size.width} action:{width in listWidth=width}
-            .frame(maxWidth:960).frame(maxWidth:.infinity)
-            .background(TideBackground()).navigationTitle("下载")
-            .overlay{if center.rows.isEmpty {ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))}}
-            .onChange(of:recordStamp,initial:true){_,_ in
-                completed=Transfer.deduplicated(center.rows.filter{!$0.active})
-            }
-            .sheet(item:$current){ t in
-                NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})}
-                    .mediaPage(in:windowWidth)
-            }
-            .sheet(item:$sharing){selection in SystemShare(files:selection.files)}
-            .alert("未能存入相册",isPresented:Binding(get:{!issue.isEmpty},set:{if !$0 {issue=""}})){
-                Button("完成",role:.cancel){}
-            }message:{Text(issue)}
-            .confirmationDialog("相册中已有此项目",isPresented:Binding(get:{pendingAction != nil},set:{if !$0 {pendingAction=nil}}),
-                                titleVisibility:.visible,presenting:pendingAction){item in
-                Button(item.phase == .finished ? tr("再存一份"):tr("保留重复项并重试")){
-                    perform(item,confirmed:true)
-                }
-                Button("取消",role:.cancel){}
-            }
-            .refreshable{center.reload()}
-            .confirmationDialog("删除本地文件和下载记录？相册不受影响。",isPresented:Binding(get:{remove != nil},set:{if !$0 {remove=nil}}),titleVisibility:.visible){
-                Button("删除",role:.destructive){if let t=remove{center.remove(t)}}
-            }
-        }.tabRoot(current==nil)
-    }
-    func row(_ item:Transfer)->some View {
-        let compact=listWidth>0 && listWidth<375
-        let roomy=listWidth>=680 && !textSize.isAccessibilitySize
-        let thumb:CGFloat=compact ? 52:roomy ? 84:72
-        let layout=textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment:.leading,spacing:10)):AnyLayout(HStackLayout(spacing:compact ? 8:12))
-        return layout {
-            HStack(spacing:compact ? 8:12){
-                TransferPreview(item:item).frame(width:thumb,height:thumb+10).clipShape(.rect(cornerRadius:14))
-                VStack(alignment:.leading,spacing:5){
-                    Text(item.title).font(.headline).lineLimit(textSize.isAccessibilitySize ? nil:roomy ? 2:1)
-                    Text(item.asset.quality).font(.caption).foregroundStyle(.secondary).lineLimit(textSize.isAccessibilitySize ? nil:2)
-                    if item.active {
-                        ProgressView(value:item.progress)
-                        Text("\(Int(item.progress*100))%  "+item.message).monospacedDigit().font(.caption)
-                    } else {Text(item.message).font(.caption).foregroundStyle(item.phase == .failed ? Color.orange:Color.secondary)}
-                }.frame(maxWidth:.infinity,alignment:.leading)
-            }.contentShape(.rect)
-            .onTapGesture {if item.phase == .finished {current=item}}
-            HStack(spacing:6) {
-                if textSize.isAccessibilitySize {Spacer(minLength:0)}
-                if actionID==item.id {
-                    ProgressView().controlSize(.small)
-                } else if roomy {
-                    let files=shareableURLs(item)
-                    if !files.isEmpty {
-                        ShareLink(items:files) {
-                            Label("分享",systemImage:"square.and.arrow.up").labelStyle(.iconOnly)
-                                .frame(width:44,height:44)
-                        }.buttonStyle(.borderless)
-                    }
-                }
-                itemMenu(item)
-            }
-        }.padding(.vertical,6)
-        .swipeActions(edge:.leading,allowsFullSwipe:true){
-            Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.tide)
-        }
-        .swipeActions(edge:.trailing,allowsFullSwipe:false) {
-            if item.active {
-                if item.phase == .running {Button("取消下载",systemImage:"xmark.circle",role:.destructive){center.cancel(item)}}
-            } else if actionID != item.id {
-                Button("删除",systemImage:"trash",role:.destructive){remove=item}
-                Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.tide)
-            }
-        }
-    }
-    private func itemMenu(_ item:Transfer)->some View {
-        Menu {
-                if let u=item.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
-                if item.phase == .running {Button("取消下载",role:.destructive){center.cancel(item)}}
-                if !item.active {
-                    if item.phase != .finished {Button("重试",systemImage:"arrow.clockwise"){perform(item)}.disabled(actionID != nil)}
-                    if item.phase == .finished {
-                        Button(item.saved ? tr("再次存入相册"):tr("存入相册"),systemImage:"photo"){perform(item)}.disabled(actionID != nil)
-                    }
-                    ForEach(item.exportFiles,id:\.self){u in ShareLink(item:u){Label(tr("导出 ")+u.lastPathComponent,systemImage:"square.and.arrow.up")}}
-                    Button("删除本地记录",systemImage:"trash",role:.destructive){remove=item}
-                }
-        } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44)}
-            .disabled(item.phase == .processing || actionID==item.id)
-    }
-    private func perform(_ item:Transfer,confirmed:Bool=false){
-        guard actionID==nil else{return}
-        actionID=item.id
-        Task { @MainActor in
-            defer {actionID=nil}
-            if !confirmed,let source=item.source {
-                let post=Post(source:source,site:item.site,title:item.title)
-                let batch=await DownloadBatch.checked([item.asset],post:post)
-                if !batch.duplicates.isEmpty {pendingAction=item;return}
-            }
-            if item.phase == .finished {
-                do {try await center.saveExisting(item)}
-                catch is CancellationError {return}
-                catch {issue=error.localizedDescription}
-            } else {center.retry(item)}
-        }
-    }
-    private func share(_ t:Transfer){
-        let files=shareableURLs(t)
-        if !files.isEmpty {sharing=ShareFiles(files:files)}
-    }
-    private func shareableURLs(_ t:Transfer)->[URL]{
-        var files=[URL]()
-        if !t.active {
-            if FileManager.default.fileExists(atPath:t.resultURL.path) {
-                files.append(t.resultURL)
-                if t.asset.kind == .live && FileManager.default.fileExists(atPath:t.file("paired.mov").path) {
-                    files.append(t.file("paired.mov"))
-                }
-            }else{files=t.exportFiles}
-        }
-        if files.isEmpty,let link=t.source ?? t.asset.urls.first {files=[link]}
-        return files
     }
 }

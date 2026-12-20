@@ -112,11 +112,7 @@ extension IntentResolver {
         return keep
     }
     static func unique(_ items:[Resource],post:Post,active:[Transfer])->[Resource] {
-        var seen=Set(active.filter(\.active).map(\.contentIdentity))
-        return items.filter{item in
-            let probe=Transfer(title:post.title,site:post.site,asset:item,album:false,retries:0,source:post.source)
-            return seen.insert(probe.contentIdentity).inserted
-        }
+        DownloadBatch.available(items,post:post,queue:active)
     }
 }
 
@@ -143,11 +139,12 @@ struct ClipboardDownload:AppIntent {
 #endif
 struct DownloadStatus:AppIntent {
     static let title:LocalizedStringResource="查询下载进度"
-    static let description=IntentDescription("查询当前正在下载、已完成和失败的任务数，不返回链接或文案。")
+    static let description=IntentDescription("查询进行中、已暂停、已完成和失败的任务数。")
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<String> {
         let rows=Transfers.shared.rows
-        let result=fmt("进行中 %ld，已完成 %ld，失败 %ld",rows.filter(\.active).count,
-                       rows.filter{$0.phase == .finished}.count,rows.filter{$0.phase == .failed}.count)
+        let completed=Transfer.deduplicated(rows.filter{!$0.active && $0.phase != .paused})
+        let result=fmt("进行中 %ld，已暂停 %ld，已完成 %ld，失败 %ld",rows.filter(\.active).count,
+                       rows.filter(\.canResume).count,completed.filter{$0.phase == .finished}.count,completed.filter{$0.phase == .failed}.count)
         return .result(value:result)
     }
 }
@@ -160,9 +157,9 @@ struct RetryLastDownload:AppIntent {
     static let description=IntentDescription("重试最近一项失败的下载。已有相同任务运行时跳过，返回重试数量。")
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
         let center=Transfers.shared
-        guard let failure=center.rows.first(where:{$0.phase == .failed}),
-              !center.rows.contains(where:{($0.active || ($0.phase == .finished && $0.created>failure.created)) && $0.contentIdentity==failure.contentIdentity})
-        else {return .result(value:0)}
+        let occupied=Set(center.rows.lazy.filter{$0.active || $0.canResume}.map(\.contentIdentity))
+        let candidates=Transfer.deduplicated(center.rows.filter{!$0.active && !$0.canResume})
+        guard let failure=candidates.first(where:{$0.phase == .failed && !occupied.contains($0.contentIdentity)}) else{return .result(value:0)}
         if let source=failure.source {
             let post=Post(source:source,site:failure.site,title:failure.title)
             let batch=await DownloadBatch.checked([failure.asset],post:post)
@@ -170,7 +167,7 @@ struct RetryLastDownload:AppIntent {
             guard !batch.selected(keepDuplicates:keep).isEmpty else{return .result(value:0)}
         }
         guard center.rows.contains(where:{$0.generation==failure.generation && $0.phase == .failed}),
-              !center.rows.contains(where:{$0.active && $0.contentIdentity==failure.contentIdentity})
+              !center.rows.contains(where:{($0.active || $0.canResume || $0.phase == .finished) && $0.contentIdentity==failure.contentIdentity})
         else{return .result(value:0)}
         center.retry(failure)
         return .result(value:1)

@@ -64,7 +64,15 @@ shot() {
     xcrun simctl io "$device" screenshot --display=3 "out/$name-inner.png" || xcrun simctl io "$device" screenshot --display=primary-1 "out/$name-inner.png"
     xcrun simctl io "$device" screenshot --display=1 "out/$name-outer.png"
   else
-    xcrun simctl io "$device" screenshot "out/$name.png"
+    # A cold launch can still show only the system status bar. Retry the
+    # screenshot without restarting the app or re-running any test action.
+    local limit=84000
+    if [ "$mode" = "pad" ]; then limit=150000; fi
+    for attempt in 1 2 3 4; do
+      xcrun simctl io "$device" screenshot "out/$name.png"
+      if [ "$(stat -f%z "out/$name.png")" -gt "$limit" ]; then break; fi
+      sleep 2
+    done
   fi
 }
 xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$deviceID" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -quiet build
@@ -110,6 +118,8 @@ xcrun simctl ui "$PHONE" appearance light
 sleep 2
 xcrun simctl io "$PHONE" screenshot out/SettingsLight.png
 shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
+shot "$PHONE" zh-Hans light -BatchProbe Batch
+shot "$PHONE" zh-Hans dark -QueuePauseProbe DownloadsPaused
 shot "$PHONE" zh-Hans dark -PrefsProbe Preferences
 shot "$PHONE" zh-Hans light -GuideProbe Guide
 shot "$PHONE" zh-Hans dark -GuideProbe GuideNight
@@ -124,6 +134,7 @@ shot "$PHONE" zh-Hans dark -FormatsProbe Formats
 shot "$PHONE" zh-Hans light -PhotoProbe PhotoOptions
 shot "$PHONE" zh-Hans light -HistoryProbe History
 shot "$PHONE" zh-Hans dark -HistoryProbe HistoryNight
+shot "$PHONE" zh-Hans light -FavoritesProbe Favorites
 shot "$PHONE" zh-Hans light -StorageProbe Storage
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
@@ -145,3 +156,8 @@ grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
 grep -q 'PASS: re-save paired media' out/Build.txt
 grep -q 'PASS: active movie preview' out/Build.txt
 grep -q 'PASS: first foreground requested Photos access' out/Build.txt
+grep -q 'PASS: QueueBatch export' out/Build.txt
+grep -q 'PASS: QueueBatch album' out/Build.txt
+grep -q 'PASS: paused transfers' out/Build.txt
+grep -q 'PASS: history filters' out/Build.txt
+grep -q 'PASS: favorite retention' out/Build.txt

@@ -347,10 +347,16 @@ struct Detail:View {
             guard !Task.isCancelled else{return}
             let prepared=await PhotoInspector.prepared(assets,site:work.site,preference:format)
             guard !Task.isCancelled else{return}
-            let batch=await DownloadBatch.checked(prepared,post:work)
+            let waiting=DownloadBatch.available(prepared,post:work,queue:center.rows)
+            let batch=await DownloadBatch.checked(waiting,post:work)
             guard !Task.isCancelled else{return}
             saving=false
             preparing=nil
+            guard !waiting.isEmpty else {
+                if let caption {copy(caption)}
+                notice=tr("任务已在下载列表中")+(caption == nil ? "":" · "+tr("文案已复制"))
+                return
+            }
             let request=Submission(batch:batch,post:work,toAlbum:canAdd,needsLocalConsent:toAlbum && !canAdd,retries:attempts,caption:caption)
             if batch.duplicates.isEmpty && !request.needsLocalConsent {commit(request,keepDuplicates:true)}
             else {pending=request}
@@ -363,7 +369,12 @@ struct Detail:View {
             notice=tr("全部已在相册中")+(request.caption == nil ? "":" · "+tr("文案已复制"))
             return
         }
-        onSubmit(center.enqueue(assets,post:request.post,album:request.toAlbum,retries:request.retries))
+        let waiting=DownloadBatch.available(assets,post:request.post,queue:center.rows)
+        guard !waiting.isEmpty else {
+            notice=tr("任务已在下载列表中")+(request.caption == nil ? "":" · "+tr("文案已复制"))
+            return
+        }
+        onSubmit(center.enqueue(waiting,post:request.post,album:request.toAlbum,retries:request.retries))
     }
     func withAudio(_ v:Resource)->Resource {
         var copy=v

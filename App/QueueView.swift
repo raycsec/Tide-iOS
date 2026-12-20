@@ -1,0 +1,390 @@
+import SwiftUI
+import UIKit
+
+private struct ShareFiles:Identifiable {
+    let id=UUID()
+    let files:[URL]
+    var export:QueueExport?=nil
+}
+
+private struct SystemShare:UIViewControllerRepresentable {
+    let selection:ShareFiles
+    func makeUIViewController(context:Context)->UIActivityViewController {
+        let sheet=UIActivityViewController(activityItems:selection.files,applicationActivities:nil)
+        // Keep the temporary URLs alive during handoff to the receiving app.
+        if let export=selection.export {
+            sheet.completionWithItemsHandler={_,_,_,_ in export.cleanup()}
+        }
+        return sheet
+    }
+    func updateUIViewController(_ controller:UIActivityViewController,context:Context){}
+}
+
+private enum QueueDecision {
+    case remove([Transfer])
+    case retry(Transfer)
+    case save(QueueBatch,Set<UUID>)
+
+    var title:String {
+        switch self {
+        case .remove(let items):return fmt("删除 %ld 项本地下载？",items.count)
+        case .retry:return tr("相册中已有此项目")
+        case .save(_,let duplicates):return fmt("相册中已有 %ld 项",duplicates.count)
+        }
+    }
+}
+
+struct QueueView:View {
+    @ObservedObject var center:Transfers
+    let windowWidth:CGFloat
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var listWidth:CGFloat=0
+    @State private var completed=[Transfer]()
+    @State private var current:Transfer?
+    @State private var sharing:ShareFiles?
+    @State private var decision:QueueDecision?
+    @State private var notice:String?
+    @State private var search=""
+    @State private var selecting=false
+    @State private var selection=Set<UUID>()
+    @State private var busy=false
+    @State private var progress=""
+
+    private struct Stamp:Equatable {
+        let id:UUID
+        let generation:UUID
+        let phase:Transfer.Phase
+    }
+
+    private var recordStamp:[Stamp] {
+        center.rows.compactMap { t in
+            t.active || t.canResume ? nil:Stamp(id:t.id,generation:t.generation,phase:t.phase)
+        }
+    }
+    private func matches(_ t:Transfer)->Bool {
+        search.isEmpty || t.title.localizedCaseInsensitiveContains(search) || t.site.label.localizedCaseInsensitiveContains(search)
+    }
+    private var ready:[Transfer] {completed.filter{$0.phase == .finished && matches($0)}}
+    private var chosen:[Transfer] {ready.filter{selection.contains($0.id)}}
+
+    var body:some View {
+        NavigationStack {
+            content
+                .listStyle(.insetGrouped).scrollContentBackground(.hidden)
+                .onGeometryChange(for:CGFloat.self){$0.size.width} action:{listWidth=$0}
+                .frame(maxWidth:960).frame(maxWidth:.infinity)
+                .background(TideBackground())
+                .navigationTitle(selecting ? fmt("已选 %ld 项",selection.count):tr("下载"))
+                .navigationBarTitleDisplayMode(selecting ? .inline:.automatic)
+                .toolbar { controls }
+                .safeAreaBar(edge:.bottom,spacing:0) {if selecting {batchBar}}
+                .disabled(busy)
+                .overlay {if busy {status}}
+                .onChange(of:recordStamp,initial:true){_,_ in refresh()}
+                .onChange(of:search){_,_ in pruneSelection()}
+                .sheet(item:$current){t in
+                    NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})}
+                        .mediaPage(in:windowWidth)
+                }
+                .sheet(item:$sharing){selection in SystemShare(selection:selection)}
+                .alert(notice ?? "",isPresented:Binding(get:{notice != nil},set:{if !$0 {notice=nil}})){
+                    Button("完成",role:.cancel){}
+                }
+                .confirmationDialog(decision?.title ?? "",
+                    isPresented:Binding(get:{decision != nil},set:{if !$0 {decision=nil}}),
+                    titleVisibility:.visible,presenting:decision){value in
+                    choices(value)
+                } message:{value in
+                    if case .remove = value {Text("保留相册和历史记录。")}
+                }
+        }.tabRoot(current==nil && !selecting)
+    }
+
+    @ViewBuilder private var content:some View {
+        if selecting {
+            List(selection:$selection) {
+                ForEach(ready){t in
+                    summary(t).padding(.vertical,6).tag(t.id)
+                }
+            }
+            .environment(\.editMode,.constant(.active))
+        } else {
+            let running=center.rows.filter{$0.active && matches($0)}
+            let paused=center.rows.filter{$0.canResume && matches($0)}
+            let results=completed.filter(matches)
+            List {
+                if !running.isEmpty {
+                    Section {
+                        ForEach(running){row($0)}
+                    } header:{
+                        HStack {
+                            Text("进行中")
+                            Spacer()
+                            let tasks=running.filter(\.canPause)
+                            if tasks.count>1 {
+                                Button("全部暂停"){for t in tasks {center.pause(t)}}
+                            }
+                        }
+                    }
+                }
+                if !paused.isEmpty {
+                    Section {
+                        ForEach(paused){row($0)}
+                    } header:{
+                        HStack {
+                            Text("已暂停")
+                            Spacer()
+                            if paused.count>1 {
+                                Button("全部继续"){for t in paused {center.resume(t)}}
+                            }
+                        }
+                    }
+                }
+                if !results.isEmpty {Section {ForEach(results){row($0)}}}
+            }
+            .refreshable{center.reload()}
+            .overlay {
+                if center.rows.isEmpty {
+                    ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))
+                } else if !search.isEmpty && running.isEmpty && paused.isEmpty && results.isEmpty {
+                    ContentUnavailableView.search(text:search)
+                }
+            }
+            .searchable(text:$search,placement:.navigationBarDrawer(displayMode:.automatic),prompt:"搜索标题或平台")
+        }
+    }
+
+    @ToolbarContentBuilder private var controls:some ToolbarContent {
+        if selecting {
+            ToolbarItem(placement:.topBarLeading) {
+                let all=selection.count==ready.count
+                Button(all ? tr("取消全选"):tr("全选")){
+                    selection=all ? []:Set(ready.map(\.id))
+                }.disabled(busy)
+            }
+            ToolbarItem(placement:.topBarTrailing) {
+                Button("取消"){finishSelection()}.disabled(busy)
+            }
+        } else if !ready.isEmpty {
+            ToolbarItem(placement:.topBarTrailing) {
+                Button("选择"){selecting=true}.disabled(busy)
+            }
+        }
+    }
+
+    private var batchBar:some View {
+        HStack(spacing:16) {
+            Button("分享",systemImage:"square.and.arrow.up"){shareBatch(QueueBatch(items:chosen))}
+                .labelStyle(.iconOnly)
+            Button("存入相册",systemImage:"photo.badge.plus"){checkAlbum(QueueBatch(items:chosen))}
+                .buttonStyle(.glassProminent).tint(.action)
+            Button("删除",systemImage:"trash",role:.destructive){decision = .remove(chosen)}
+                .labelStyle(.iconOnly)
+        }
+        .controlSize(.large).buttonStyle(.glass)
+        .disabled(selection.isEmpty || busy)
+        .padding(.horizontal).padding(.vertical,6)
+        .frame(maxWidth:.infinity)
+    }
+
+    private var status:some View {
+        HStack(spacing:10) {
+            ProgressView()
+            Text(progress).font(.subheadline).monospacedDigit()
+        }.padding().background(.regularMaterial,in:.capsule)
+    }
+
+    @ViewBuilder private func choices(_ value:QueueDecision)->some View {
+        switch value {
+        case .remove(let items):
+            Button("删除",role:.destructive){
+                for item in items {center.remove(item)}
+                finishSelection()
+            }
+        case .retry(let t):
+            Button("保留重复项并重试"){center.retry(t)}
+        case .save(let batch,let existing):
+            let count=batch.items.count-existing.count
+            if count>0 {
+                Button(fmt("仅存入非重复项（%ld）",count)){save(batch,skipping:existing)}
+            }
+            Button(fmt("保留重复项并全部存入（%ld）",batch.items.count)){save(batch,skipping:[])}
+        }
+        Button("取消",role:.cancel){}
+    }
+
+    private func summary(_ item:Transfer)->some View {
+        let compact=(listWidth>0 && listWidth<375) || (selecting && listWidth<430)
+        let roomy=listWidth>=680 && !textSize.isAccessibilitySize
+        let thumb:CGFloat=compact ? 52:roomy ? 84:72
+        return HStack(spacing:compact ? 8:12) {
+            TransferPreview(item:item).frame(width:thumb,height:thumb+10).clipShape(.rect(cornerRadius:14))
+            VStack(alignment:.leading,spacing:5){
+                Text(item.title).font(.headline).lineLimit(textSize.isAccessibilitySize ? nil:roomy ? 2:1)
+                Text(item.asset.quality).font(.caption).foregroundStyle(.secondary).lineLimit(textSize.isAccessibilitySize ? nil:2)
+                if item.active || item.canResume {
+                    ProgressView(value:item.progress)
+                    Text("\(Int(item.progress*100))%  "+(item.canResume ? tr("已暂停"):item.message))
+                        .monospacedDigit().font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(item.message).font(.caption).foregroundStyle(item.phase == .failed ? Color.orange:Color.secondary)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading)
+        }.contentShape(.rect)
+    }
+
+    private func row(_ item:Transfer)->some View {
+        let compact=listWidth>0 && listWidth<375
+        let roomy=listWidth>=680 && !textSize.isAccessibilitySize
+        let layout=textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment:.leading,spacing:10)):AnyLayout(HStackLayout(spacing:compact ? 8:12))
+        return layout {
+            if item.phase == .finished {
+                Button {current=item} label:{summary(item)}.buttonStyle(.plain)
+            } else {summary(item)}
+            HStack(spacing:0) {
+                if textSize.isAccessibilitySize {Spacer(minLength:0)}
+                if item.canPause || item.canResume {
+                    Button {
+                        if item.canPause {center.pause(item)} else {center.resume(item)}
+                    } label:{
+                        Label(item.canPause ? tr("暂停下载"):tr("继续下载"),systemImage:item.canPause ? "pause.circle":"play.circle")
+                            .labelStyle(.iconOnly).font(.title2).frame(width:44,height:44)
+                    }.buttonStyle(.borderless)
+                } else if roomy && item.phase == .finished {
+                    Button {share(item)} label:{
+                        Label("分享",systemImage:"square.and.arrow.up").labelStyle(.iconOnly).frame(width:44,height:44)
+                    }.buttonStyle(.borderless)
+                }
+                itemMenu(item)
+            }
+        }.padding(.vertical,6)
+        .swipeActions(edge:.leading,allowsFullSwipe:true){
+            if item.canPause {
+                Button("暂停下载",systemImage:"pause.fill"){center.pause(item)}.tint(.orange)
+            } else if item.canResume {
+                Button("继续下载",systemImage:"play.fill"){center.resume(item)}.tint(.action)
+            } else if !item.active {
+                Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.action)
+            }
+        }
+        .swipeActions(edge:.trailing,allowsFullSwipe:false) {
+            if item.canPause {
+                Button("取消下载",systemImage:"xmark.circle",role:.destructive){center.cancel(item)}
+            } else if !item.active {
+                Button("删除",systemImage:"trash",role:.destructive){decision = .remove([item])}
+                if !item.canResume {
+                    Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.action)
+                }
+            }
+        }
+    }
+    private func itemMenu(_ item:Transfer)->some View {
+        Menu {
+            if let u=item.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
+            if item.canPause {
+                Button("暂停下载",systemImage:"pause.fill"){center.pause(item)}
+                Button("取消下载",role:.destructive){center.cancel(item)}
+            }
+            if !item.active {
+                if item.canResume {
+                    Button("继续下载",systemImage:"play.fill"){center.resume(item)}
+                } else {
+                    if item.phase == .finished {
+                        Button(item.saved ? tr("再次存入相册"):tr("存入相册"),systemImage:"photo"){checkAlbum(QueueBatch(items:[item]))}
+                    } else {
+                        Button("重试",systemImage:"arrow.clockwise"){retry(item)}
+                    }
+                    ForEach(item.exportFiles,id:\.self){u in
+                        ShareLink(item:u){Label(tr("导出 ")+u.lastPathComponent,systemImage:"square.and.arrow.up")}
+                    }
+                }
+                Button("删除本地记录",systemImage:"trash",role:.destructive){decision = .remove([item])}
+            }
+        } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44)}
+            .disabled(item.phase == .processing)
+    }
+
+    private func refresh(){
+        completed=Transfer.deduplicated(center.rows.filter{!$0.active && !$0.canResume})
+        pruneSelection()
+        #if DEBUG && targetEnvironment(simulator)
+        let args=ProcessInfo.processInfo.arguments
+        if args.contains("-TideUITest") && args.contains("-BatchProbe") && !ready.isEmpty {
+            selecting=true
+            selection=Set(ready.prefix(2).map(\.id))
+        }
+        #endif
+    }
+    private func pruneSelection(){
+        guard selecting else{return}
+        let keys=Set(ready.map(\.id))
+        selection.formIntersection(keys)
+        if keys.isEmpty {finishSelection()}
+    }
+    private func finishSelection(){
+        selecting=false
+        selection.removeAll()
+    }
+
+    private func run(_ label:String,_ operation:@escaping @MainActor () async throws -> Void){
+        guard !busy else{return}
+        busy=true
+        progress=tr(label)
+        Task { @MainActor in
+            defer {busy=false;progress=""}
+            do {try await operation()}
+            catch is CancellationError {return}
+            catch {notice=error.localizedDescription}
+        }
+    }
+    private func retry(_ item:Transfer){
+        run("核对相册…"){
+            let existing=await AlbumDuplicates.matchingTransfers([item])
+            guard !center.rows.contains(where:{($0.active || $0.canResume) && $0.contentIdentity==item.contentIdentity}) else{
+                notice=tr("任务已在下载列表中");return
+            }
+            if existing.isEmpty {center.retry(item)} else {decision = .retry(item)}
+        }
+    }
+    private func checkAlbum(_ batch:QueueBatch){
+        guard !batch.items.isEmpty else{return}
+        run("核对相册…"){
+            guard await Library.prepare() else {throw Problem("请允许添加到相册，文件仍保留在下载中。")}
+            let existing=await batch.duplicates()
+            if existing.isEmpty {await storeItems(batch,skipping:[])}
+            else {decision = .save(batch,existing)}
+        }
+    }
+    private func save(_ batch:QueueBatch,skipping:Set<UUID>){
+        run("存入相册"){await storeItems(batch,skipping:skipping)}
+    }
+    private func storeItems(_ batch:QueueBatch,skipping:Set<UUID>) async {
+        var failedItems=Set<UUID>()
+        let result=await batch.save(to:center,skipping:skipping,onFailure:{failedItems.insert($0)}){done,total in
+            progress=fmt("存入相册 %ld / %ld",done,total)
+        }
+        if result.failed>0 {
+            if selecting {selection=failedItems}
+            notice=fmt("已存入 %ld 项，失败 %ld 项",result.saved,result.failed)
+        } else if selecting {
+            finishSelection()
+            notice=fmt("已存入相册 %ld 项",result.saved)
+        }
+    }
+    private func shareBatch(_ batch:QueueBatch){
+        guard !batch.items.isEmpty else{return}
+        run("准备分享…"){
+            let export=try await batch.prepareShare()
+            sharing=ShareFiles(files:export.files,export:export)
+        }
+    }
+    private func share(_ t:Transfer){
+        guard !t.active && !t.canResume else{return}
+        if t.phase == .finished {
+            let files=QueueBatch(items:[t]).files
+            if files.isEmpty {notice=tr("本机文件不完整，请重新下载。")}
+            else {sharing=ShareFiles(files:files)}
+        } else if !t.exportFiles.isEmpty {sharing=ShareFiles(files:t.exportFiles)}
+        else if let link=t.source ?? t.asset.urls.first {sharing=ShareFiles(files:[link])}
+    }
+}

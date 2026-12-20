@@ -50,18 +50,23 @@ extension Transfers {
         t.plan=plan
         t.message=fmt("并行下载 · %ld 路",plan.pieces.count-1)
         put(t)
-        if part==0 {
-            guard let u=t.urls.dropFirst(max(0,t.attempt-t.retries)).first else{fallback(t);return}
-            for i in plan.pieces.indices.dropFirst() {
-                var request=Resolver.request(u,site:t.site)
-                request.setValue(plan.pieces[i].header,forHTTPHeaderField:"Range")
-                request.setValue(plan.validator,forHTTPHeaderField:"If-Range")
-                request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
-                let task=session(t.session).downloadTask(with:request)
-                task.taskDescription=t.generation.uuidString+":\(i)"
-                task.resume()
-            }
-        } else if plan.pieces.allSatisfy(\.done) {assemble(t)}
+        if part==0 {requestRemaining(t)}
+        else if plan.pieces.allSatisfy(\.done) {assemble(t)}
+    }
+    func requestRemaining(_ t:Transfer) {
+        guard let plan=t.plan,let u=t.urls.dropFirst(max(0,t.attempt-t.retries)).first else{fallback(t);return}
+        let indices=plan.remaining
+        if indices.isEmpty {assemble(t);return}
+        for i in indices {
+            var request=Resolver.request(u,site:t.site)
+            request.setValue(plan.pieces[i].header,forHTTPHeaderField:"Range")
+            request.setValue(plan.validator,forHTTPHeaderField:"If-Range")
+            request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+            let task=session(t.session).downloadTask(with:request)
+            task.taskDescription=t.generation.uuidString+":\(i)"
+            if t.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,t.attempt)))}
+            task.resume()
+        }
     }
     func validMP4(_ u:URL)->Bool {
         guard let f=try? FileHandle(forReadingFrom:u) else{return false}

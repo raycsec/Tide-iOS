@@ -32,6 +32,25 @@ struct SegmentPlan:Codable {
         }
         return SegmentPlan(total:length,validator:validator,pieces:parts)
     }
+    // Never count partial URLSession writes as durable progress.
+    var savedBytes:Int64 {pieces.filter(\.done).reduce(0){$0+$1.count}}
+    var remaining:[Int] {pieces.indices.filter{!pieces[$0].done}}
+    func validatedForResume(at folder:URL)->Self? {
+        guard (3...9).contains(pieces.count),pieces.first?.done==true,
+              var verified=Self.layout(total,lanes:pieces.count-1,validator:validator),
+              verified.pieces.count==pieces.count else{return nil}
+        for (i,p) in pieces.enumerated() {
+            guard p.start==verified.pieces[i].start,p.end==verified.pieces[i].end else{return nil}
+            if !p.done {continue}
+            let url=folder.appendingPathComponent("part-\(i)")
+            guard let info=try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey,.isSymbolicLinkKey]),
+                  info.isRegularFile==true,info.isSymbolicLink != true,let size=info.fileSize,
+                  Int64(size)==p.count else{return nil}
+            verified.pieces[i].done=true
+            verified.pieces[i].bytes=p.count
+        }
+        return verified
+    }
     func concatenate(at folder:URL,output:URL)throws {
         let temp=folder.appendingPathComponent("assembled.tmp")
         try? FileManager.default.removeItem(at:temp)

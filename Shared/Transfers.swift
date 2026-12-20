@@ -31,7 +31,7 @@ enum Space {
 }
 struct Transfer:Identifiable,Codable {
     enum Phase:String,Codable {
-        case waiting="等待",running="下载中",processing="处理中",finished="已完成",failed="失败",cancelled="已取消"
+        case waiting="等待",running="下载中",paused="已暂停",processing="处理中",finished="已完成",failed="失败",cancelled="已取消"
     }
     var id=UUID()
     var created=Date()
@@ -87,6 +87,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     var callbacks:[String:()->Void]=[:]
     var processing=Set<UUID>()
     var joining=Set<UUID>()
+    var pendingValidation=[UUID:String]()
     private var reconnectCheck:Task<Void,Never>?
     var lanes:Int {min(8,max(1,Space.defaults.object(forKey:"lanes") as? Int ?? 4))}
     var batch=Set<UUID>()
@@ -125,6 +126,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let disk=Transfer.readAll()
         let own=Dictionary(uniqueKeysWithValues:rows.filter{$0.session==Space.own && $0.active}.map{($0.id,$0)})
         rows=disk.map{own[$0.id] ?? $0}
+        for name in Set(rows.filter{$0.canResume && $0.plan==nil}.map(\.session)) {
+            suspendPausedTasks(in:name)
+        }
         for item in rows where item.phase == .processing && !processing.contains(item.id) && !joining.contains(item.id) && (item.session==Space.own || callbacks[item.session] != nil) {
             if item.plan != nil {assemble(item)} else {finish(item)}
         }
@@ -158,16 +162,20 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             guard let self=self,UIApplication.shared.applicationState == .active else{return}
             let present:Set<String> = await withCheckedContinuation { c in
                 self.session(Space.own).getAllTasks { tasks in
-                    c.resume(returning:Set(tasks.compactMap{$0.taskDescription.map{String($0.prefix(36))}}))
+                    c.resume(returning:Set(tasks.filter{$0.state == .running}.compactMap(\.taskDescription)))
                 }
             }
             guard !Task.isCancelled else{return}
-            for var t in self.rows where snapshot.contains(t.generation) && !present.contains(t.generation.uuidString) {
+            for t in self.rows where snapshot.contains(t.generation) {
                 guard t.phase == .running || t.phase == .waiting else{continue}
-                self.clearParts(t)
-                t.plan=nil;t.progress=0
-                t.isSecond=t.dual && FileManager.default.fileExists(atPath:t.primary.path)
-                self.start(t)
+                let prefix=t.generation.uuidString
+                if let plan=t.plan {
+                    let absent=plan.remaining.contains{!present.contains(prefix+":\($0)")}
+                    if absent || plan.remaining.isEmpty {self.restoreParts(t)}
+                } else if !present.contains(prefix) && !present.contains(prefix+":0") {
+                    self.stopTasks(t)
+                    self.restartTrack(t)
+                }
             }
         }
     }
@@ -282,7 +290,11 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
         guard let e=e,let item=row(task) else{return}
-        if segment(task) != nil {fallback(item);return}
+        if segment(task) != nil {
+            if item.plan != nil {segmentInterrupted(item,reason:e.localizedDescription)}
+            else {fallback(item)}
+            return
+        }
         error(item,e.localizedDescription)
     }
     func error(_ item:Transfer,_ reason:String){
@@ -369,10 +381,15 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     func retry(_ item:Transfer) {
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
               t.phase == .failed || t.phase == .cancelled else{return}
-        clearParts(t);t.plan=nil
         t.session=Space.own
         batch.insert(t.id)
         beginActivity(t.title)
+        if t.plan != nil && t.phase == .failed {
+            if t.attempt<=t.retries {t.attempt=0}
+            restoreParts(t)
+            return
+        }
+        clearParts(t);t.plan=nil
         if FileManager.default.fileExists(atPath:t.primary.path) && (!t.dual || FileManager.default.fileExists(atPath:t.secondary.path)) {
             finish(t)
         } else {
@@ -381,15 +398,17 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
     }
     func cancel(_ item:Transfer){
-        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),t.phase == .running else{return}
-        t.phase = .cancelled;t.message=tr("已停止");put(t)
+        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
+              t.canPause || t.canResume || t.phase == .waiting else{return}
         stopTasks(t)
         clearParts(t)
+        t.plan=nil;t.phase = .cancelled;t.message=tr("已停止");put(t)
     }
     func remove(_ item:Transfer){
         guard !processing.contains(item.id),rows.contains(where:{
             $0.id==item.id && $0.generation==item.generation && !$0.active
         }) else{return}
+        if item.canResume {stopTasks(item)}
         PhotoIndex.preserveBeforeRemoval(item)
         try? FileManager.default.removeItem(at:item.folder)
         rows.removeAll{$0.id==item.id}
@@ -400,7 +419,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         flushed.insert(name);release(name)
     }
     func release(_ name:String){
-        guard flushed.contains(name),!rows.contains(where:{$0.session==name && (processing.contains($0.id) || joining.contains($0.id))}) else{return}
+        guard flushed.contains(name),!pendingValidation.values.contains(name),
+              !rows.contains(where:{$0.session==name && (processing.contains($0.id) || joining.contains($0.id))}) else{return}
         flushed.remove(name)
         callbacks.removeValue(forKey:name)?()
     }
@@ -441,7 +461,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let done=items.filter{$0.phase == .finished}.count
         let ended=items.allSatisfy{!$0.active}
         let value=items.map(\.progress).reduce(0,+)/Double(items.count)
-        let detail=ended ? fmt("已完成 %ld / %ld 项",done,items.count) : fmt("%ld 项 · 已完成 %ld",items.count,done)
+        let detail=ended ? (items.contains(where:\.canResume) ? tr("已暂停"):fmt("已完成 %ld / %ld 项",done,items.count)) : fmt("%ld 项 · 已完成 %ld",items.count,done)
         let state=TransferAttributes.ContentState(progress:value,detail:detail,total:items.count,ended:ended)
         let content=ActivityContent(state:state,staleDate:Date(timeIntervalSinceNow:900))
         if ended {

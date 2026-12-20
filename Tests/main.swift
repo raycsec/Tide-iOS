@@ -54,11 +54,26 @@ func checkParts() throws {
             source.append(data)
             plan.pieces[i].done=true
         }
+        var paused=plan
+        paused.pieces[1].done=false
+        paused.pieces[1].bytes=47
+        let recovered=paused.validatedForResume(at:dir)
+        precondition(recovered?.remaining==[1] && recovered?.pieces[1].bytes==0)
+        precondition(recovered?.savedBytes==plan.total-plan.pieces[1].count)
+        var malformed=paused
+        malformed.validator=""
+        precondition(malformed.validatedForResume(at:dir)==nil)
         let out=dir.appendingPathComponent("completed.mp4")
         try plan.concatenate(at:dir,output:out)
         let merged=try Data(contentsOf:out)
         precondition(source==merged && Int64(merged.count)==plan.total)
+        let first=dir.appendingPathComponent("part-0")
+        try Data([0]).write(to:first)
+        precondition(paused.validatedForResume(at:dir)==nil)
+        try FileManager.default.removeItem(at:first)
+        precondition(paused.validatedForResume(at:dir)==nil)
     }
+    print("PASS: segment restart reuses verified parts, rejects missing or truncated parts")
 }
 try checkParts()
 print("PASS: single lane, 2 through 8-way segment recombination")

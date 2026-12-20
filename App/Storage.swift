@@ -71,6 +71,17 @@ enum LocalStorage {
             size+=n
             if all || size>48*1024*1024 || now.timeIntervalSince(date)>14*86400 {try? fm.removeItem(at:url)}
         }
+        // A crash may interrupt the normal share sheet completion handler.
+        let exports=URL.temporaryDirectory.appendingPathComponent("TideExports",isDirectory:true)
+        let keys:Set<URLResourceKey>=[.isDirectoryKey,.isSymbolicLinkKey,.contentModificationDateKey]
+        if let children=try? fm.contentsOfDirectory(at:exports,includingPropertiesForKeys:Array(keys)) {
+            for child in children where UUID(uuidString:child.lastPathComponent) != nil {
+                guard let info=try? child.resourceValues(forKeys:keys),info.isDirectory==true,
+                      info.isSymbolicLink != true,let date=info.contentModificationDate,
+                      now.timeIntervalSince(date)>86400 else{continue}
+                try? fm.removeItem(at:child)
+            }
+        }
         let movies=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true)
         let dirs=(try? fm.contentsOfDirectory(at:movies,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
         for dir in dirs where UUID(uuidString:dir.lastPathComponent) != nil && !MovieFolders.active(dir) {
