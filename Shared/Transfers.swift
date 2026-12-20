@@ -130,15 +130,19 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
         #if MAIN_APP
         for item in rows where item.active && item.session==Space.shareID { _=session(item.session) }
+        let enabled=Space.defaults.object(forKey:"activity") as? Bool ?? true
+        if !enabled {activity=nil;batch.removeAll()}
         for a in Activity<TransferAttributes>.activities where activity?.id != a.id {
-            if rows.contains(where:{$0.active}) && activity==nil {activity=a;batch=Set(rows.filter(\.active).map(\.id))}
+            if enabled && rows.contains(where:{$0.active}) && activity==nil {activity=a;batch=Set(rows.filter(\.active).map(\.id))}
             else {Task{await a.end(nil,dismissalPolicy:.immediate)}}
         }
         let active=rows.filter(\.active)
         if !active.isEmpty, UIApplication.shared.applicationState == .active {
-            batch.formUnion(active.map(\.id))
-            beginActivity(active.first?.title ?? tr("拾流"))
-            updateActivity(force:true)
+            if enabled {
+                batch.formUnion(active.map(\.id))
+                beginActivity(active.first?.title ?? tr("拾流"))
+                updateActivity(force:true)
+            }
             reconcileAfterLaunch()
         }
         #endif
@@ -237,10 +241,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             } else {fallback(item)}
             return
         }
-        if code==206,let value=http?.value(forHTTPHeaderField:"Content-Range") {
-            let total=Int64(value.split(separator:"/").last.map(String.init) ?? "") ?? -1
+        if code==206 {
+            let value=http?.value(forHTTPHeaderField:"Content-Range")
             let length=(try? location.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0
-            guard total==Int64(length) else{error(item,"文件返回不完整。");return}
+            guard SegmentPlan.isCompleteRange(value,length:Int64(length)) else{error(item,"文件返回不完整。");return}
         }
         guard (200...299).contains(code),!mime.contains("html"),!mime.contains("json"),!mime.contains("mpegurl") else {
             error(item,fmt("HTTP %ld，链接失效或没有访问权限。",code));return
@@ -314,7 +318,17 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 } else if t.dual {
                     try await Library.merge(t.primary,audio:t.secondary,out:t.resultURL)
                 }
-                if t.album && !t.saved {try await Library.add(t);t.saved=true}
+                if t.album && !t.saved {
+                    do {try await Library.add(t);t.saved=true}
+                    catch {
+                        // The final file is complete. A PhotoKit error can be
+                        // retried from Downloads without rebuilding the media.
+                        t.phase = .finished;t.progress=1
+                        t.message=tr("已下载，未存入相册")
+                        put(t)
+                        return
+                    }
+                }
                 t.phase = .finished;t.progress=1
                 t.message=t.saved ? (t.asset.kind == .live ? tr("实况已存入相册"):tr("已存入相册")):tr("已保存在下载中")
                 if t.usedBackup {t.message += tr(" · 使用备用源")}
@@ -324,11 +338,39 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             }
         }
     }
-    func retry(_ item:Transfer,save:Bool=false) {
-        var t=item
-        clearParts(item);t.plan=nil
+    /// Export a finished local file without queuing another download or rebuilding
+    /// a Live Photo. Keep the finished record intact even if PhotoKit fails.
+    func saveExisting(_ item:Transfer) async throws {
+        try Task.checkCancellation()
+        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
+              t.phase == .finished,processing.insert(t.id).inserted else{throw CancellationError()}
+        defer {processing.remove(t.id);release(t.session)}
+        let files=t.asset.kind == .live ? [t.resultURL,t.file("paired.mov")]:[t.resultURL]
+        guard files.allSatisfy({FileManager.default.isReadableFile(atPath:$0.path)}) else{
+            throw Problem("本机文件不完整，请重新下载。")
+        }
+        guard await Library.prepare() else{throw Problem("请允许添加到相册，文件仍保留在下载中。")}
+        try Task.checkCancellation()
+        guard rows.contains(where:{$0.id==t.id && $0.generation==t.generation && $0.phase == .finished}) else{
+            throw CancellationError()
+        }
+        #if MAIN_APP
+        ProcessingWindow.shared.begin(t.id)
+        defer {ProcessingWindow.shared.end(t.id)}
+        #endif
+        // Once PhotoKit commits, record the result even if the caller went away.
+        try await Library.add(t)
+        guard rows.contains(where:{$0.id==t.id && $0.generation==t.generation && $0.phase == .finished}) else{return}
+        t.saved=true;t.album=true;t.generation=UUID()
+        t.message=t.asset.kind == .live ? tr("实况已存入相册"):tr("已存入相册")
+        if t.usedBackup {t.message+=tr(" · 使用备用源")}
+        put(t)
+    }
+    func retry(_ item:Transfer) {
+        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
+              t.phase == .failed || t.phase == .cancelled else{return}
+        clearParts(t);t.plan=nil
         t.session=Space.own
-        if save {t.album=true}
         batch.insert(t.id)
         beginActivity(t.title)
         if FileManager.default.fileExists(atPath:t.primary.path) && (!t.dual || FileManager.default.fileExists(atPath:t.secondary.path)) {
@@ -339,14 +381,16 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
     }
     func cancel(_ item:Transfer){
-        guard item.phase == .running else{return}
-        var t=item
+        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),t.phase == .running else{return}
         t.phase = .cancelled;t.message=tr("已停止");put(t)
-        stopTasks(item)
-        clearParts(item)
+        stopTasks(t)
+        clearParts(t)
     }
     func remove(_ item:Transfer){
-        guard !item.active else{return}
+        guard !processing.contains(item.id),rows.contains(where:{
+            $0.id==item.id && $0.generation==item.generation && !$0.active
+        }) else{return}
+        PhotoIndex.preserveBeforeRemoval(item)
         try? FileManager.default.removeItem(at:item.folder)
         rows.removeAll{$0.id==item.id}
     }
@@ -360,6 +404,23 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         flushed.remove(name)
         callbacks.removeValue(forKey:name)?()
     }
+    #if MAIN_APP
+    func activityPreferenceChanged(_ enabled:Bool){
+        batch.removeAll()
+        if !enabled {
+            activity=nil
+            for existing in Activity<TransferAttributes>.activities {
+                Task {await existing.end(nil,dismissalPolicy:.immediate)}
+            }
+            return
+        }
+        let current=rows.filter(\.active)
+        guard let first=current.first else{return}
+        batch=Set(current.map(\.id))
+        beginActivity(first.title)
+        updateActivity(force:true)
+    }
+    #endif
     func beginActivity(_ title:String) {
         #if MAIN_APP
         guard activity==nil,UIApplication.shared.applicationState == .active,ActivityAuthorizationInfo().areActivitiesEnabled,Space.defaults.object(forKey:"activity") as? Bool != false else{return}
@@ -369,7 +430,11 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func updateActivity(force:Bool){
         #if MAIN_APP
-        guard let activity=activity,force || Date().timeIntervalSince(previous)>1.2 else{return}
+        guard let activity=activity else {
+            if force {batch.formIntersection(rows.lazy.filter(\.active).map(\.id))}
+            return
+        }
+        guard force || Date().timeIntervalSince(previous)>1.2 else{return}
         let items=rows.filter{batch.contains($0.id)}
         guard !items.isEmpty else{return}
         previous=Date()

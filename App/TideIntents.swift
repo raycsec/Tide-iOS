@@ -85,12 +85,19 @@ extension IntentResolver {
         let prepared=await PhotoInspector.prepared(items,site:post.site,preference:config.string(forKey:"photoPreference") ?? "AUTO")
         try Task.checkCancellation()
         let toAlbum=config.object(forKey:"album") as? Bool ?? true
-        if toAlbum && PHPhotoLibrary.authorizationStatus(for:.addOnly) == .notDetermined {
+        if toAlbum {
             guard await Library.prepare() else{throw Problem("请在设置中允许添加照片，或关闭保存到相册。")}
         }
         let center=Transfers.shared
         let candidates=unique(prepared,post:post,active:center.rows)
         let batch=await DownloadBatch.checked(candidates,post:post)
+        try Task.checkCancellation()
+        let keep=try await keepDuplicates(batch,intent:intent)
+        let waiting=unique(batch.selected(keepDuplicates:keep),post:post,active:center.rows)
+        guard !waiting.isEmpty else{return 0}
+        return center.enqueue(waiting,post:post,album:toAlbum,retries:config.object(forKey:"retries") as? Int ?? 2).count
+    }
+    @MainActor static func keepDuplicates<I:AppIntent>(_ batch:DownloadBatch,intent:I)async throws->Bool {
         try Task.checkCancellation()
         var keep=false
         if !batch.duplicates.isEmpty {
@@ -102,9 +109,7 @@ extension IntentResolver {
             keep=choice==all
         }
         try Task.checkCancellation()
-        let waiting=unique(batch.selected(keepDuplicates:keep),post:post,active:center.rows)
-        guard !waiting.isEmpty else{return 0}
-        return center.enqueue(waiting,post:post,album:toAlbum,retries:config.object(forKey:"retries") as? Int ?? 2).count
+        return keep
     }
     static func unique(_ items:[Resource],post:Post,active:[Transfer])->[Resource] {
         var seen=Set(active.filter(\.active).map(\.contentIdentity))
@@ -156,6 +161,15 @@ struct RetryLastDownload:AppIntent {
         guard let failure=center.rows.first(where:{$0.phase == .failed}),
               !center.rows.contains(where:{($0.active || ($0.phase == .finished && $0.created>failure.created)) && $0.contentIdentity==failure.contentIdentity})
         else {return .result(value:0)}
+        if let source=failure.source {
+            let post=Post(source:source,site:failure.site,title:failure.title)
+            let batch=await DownloadBatch.checked([failure.asset],post:post)
+            let keep=try await IntentResolver.keepDuplicates(batch,intent:self)
+            guard !batch.selected(keepDuplicates:keep).isEmpty else{return .result(value:0)}
+        }
+        guard center.rows.contains(where:{$0.generation==failure.generation && $0.phase == .failed}),
+              !center.rows.contains(where:{$0.active && $0.contentIdentity==failure.contentIdentity})
+        else{return .result(value:0)}
         center.retry(failure)
         return .result(value:1)
     }
@@ -204,8 +218,8 @@ struct AutomationGuide:View {
             }
             Section("试着对 Siri 说"){
                 Text("用拾流下载剪贴板链接")
-                Text("用拾流下载这个链接里的图片")
                 Text("用拾流复制作品文案")
+                Text("查看拾流下载进度")
             }
             Section {
                 guide("预览链接","eye","选择内容和规格。")

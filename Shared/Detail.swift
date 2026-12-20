@@ -29,6 +29,7 @@ struct Detail:View {
         let batch:DownloadBatch
         let post:Post
         let toAlbum:Bool
+        let needsLocalConsent:Bool
         let retries:Int
         let caption:String?
     }
@@ -262,17 +263,23 @@ struct Detail:View {
             }.controlSize(.large).disabled(saving)
         }.padding(.vertical,12).padding(.horizontal,18).frame(maxWidth:760).frame(maxWidth:.infinity).background(.ultraThinMaterial)
         .confirmationDialog(
-            Text(fmt("相册中已有 %ld 项",pending?.batch.duplicateCount ?? 0)),
+            Text(pending?.needsLocalConsent == true ? tr("没有相册写入权限") : fmt("相册中已有 %ld 项",pending?.batch.duplicateCount ?? 0)),
             isPresented:Binding(get:{pending != nil},set:{if !$0 {pending=nil}}),
             titleVisibility:.visible,presenting:pending
         ){ request in
-            Button(request.batch.newCount==0 ? tr("跳过全部"):fmt("仅下载非重复项（%ld）",request.batch.newCount)){
-                commit(request,keepDuplicates:false)
-            }
-            Button(fmt("保留重复项并下载全部（%ld）",request.batch.items.count)){
-                commit(request,keepDuplicates:true)
+            if request.batch.duplicates.isEmpty {
+                Button("仅保存到下载"){commit(request,keepDuplicates:true)}
+            } else {
+                Button(request.batch.newCount==0 ? tr("跳过全部"):fmt("仅下载非重复项（%ld）",request.batch.newCount)){
+                    commit(request,keepDuplicates:false)
+                }
+                Button(fmt("保留重复项并下载全部（%ld）",request.batch.items.count)){
+                    commit(request,keepDuplicates:true)
+                }
             }
             Button("取消",role:.cancel){}
+        } message:{request in
+            if request.needsLocalConsent {Text("本次仅保存到拾流，可稍后存入相册。")}
         }
     }
     func submit(){
@@ -284,7 +291,7 @@ struct Detail:View {
         notice=""
         saving=true
         preparing=Task { @MainActor in
-            if toAlbum {_ = await Library.prepare()}
+            let canAdd=toAlbum ? await Library.prepare():false
             guard !Task.isCancelled else{return}
             let prepared=await PhotoInspector.prepared(assets,site:work.site,preference:format)
             guard !Task.isCancelled else{return}
@@ -292,8 +299,8 @@ struct Detail:View {
             guard !Task.isCancelled else{return}
             saving=false
             preparing=nil
-            let request=Submission(batch:batch,post:work,toAlbum:toAlbum,retries:attempts,caption:caption)
-            if batch.duplicates.isEmpty {commit(request,keepDuplicates:true)}
+            let request=Submission(batch:batch,post:work,toAlbum:canAdd,needsLocalConsent:toAlbum && !canAdd,retries:attempts,caption:caption)
+            if batch.duplicates.isEmpty && !request.needsLocalConsent {commit(request,keepDuplicates:true)}
             else {pending=request}
         }
     }

@@ -347,3 +347,16 @@
 "频道授权" = "Channel Access";
 "频道授权已失效" = "Channel access expired";
 "频道授权独立于网页登录。" = "Channel access is separate from web sign-in.";
+"没有相册写入权限" = "No Access to Add Photos";
+"仅保存到下载" = "Keep in Downloads Only";
+"本次仅保存到拾流，可稍后存入相册。" = "Keep these files in Tide and add them to Photos later.";
+"已下载，未存入相册" = "Downloaded, not added to Photos";
+"未能存入相册" = "Couldn’t Save to Photos";
+"相册中已有此项目" = "Already in Photos";
+"再存一份" = "Save Another Copy";
+"保留重复项并重试" = "Keep Both and Retry";
+"再次存入相册" = "Save to Photos Again";
+"本机文件不完整，请重新下载。" = "The local file is incomplete. Download it again.";
+"管理相册权限" = "Manage Photos Access";
+"仅核对允许访问的项目，下载时提醒重复内容。" = "Duplicate alerts only cover photos and videos you allow Tide to access.";
+"未能同步，请完成网页登录后重试。" = "Couldn’t sync. Finish signing in on the web and try again.";

@@ -24,14 +24,27 @@ enum AlbumDuplicates {
         "auth_key", "authkey", "deadline", "wssecret", "wstime", "policy",
         "key-pair-id", "xsec_token", "xsec_source", "x-signature", "x-expires"
     ]
-    private static func canonical(_ url: URL, ignoreCDNHost: Bool = false) -> String {
+    private static let selectors: Set<String> = [
+        "id", "file", "file_id", "video_id", "videoid", "media_id", "asset_id",
+        "item_id", "key", "path", "src", "url", "v"
+    ]
+    private static let mediaExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "heif", "mp4", "mov", "m4v"
+    ]
+    private static func canonical(_ url: URL, web: Bool = false, ignoreCDNHost: Bool = false) -> String {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.absoluteString
         }
         parts.fragment = nil
         parts.host = parts.host?.lowercased()
-        let items = (parts.queryItems ?? []).filter {
+        let query = parts.queryItems ?? []
+        // For a generic endpoint like /download?token=… the opaque value can
+        // be the only resource identifier. Hash it rather than merging links.
+        let keepToken = web && !mediaExtensions.contains(url.pathExtension.lowercased())
+            && !query.contains { selectors.contains($0.name.lowercased()) && $0.value?.isEmpty == false }
+        let items = query.filter {
             let name = $0.name.lowercased()
+            if keepToken && (name == "token" || name == "access_token") { return true }
             return !transient.contains(name) && !name.hasPrefix("utm_")
                 && !name.hasPrefix("x-amz-") && !name.hasPrefix("x-goog-")
         }.sorted { $0.name < $1.name }
@@ -44,7 +57,7 @@ enum AlbumDuplicates {
 
     static func identity(_ item: Resource, site: Site, source: URL?) -> Identity? {
         guard let source, let media = item.urls.first, !source.isFileURL else { return nil }
-        let normalized = canonical(source)
+        let normalized = canonical(source, web: site == .web)
         let work: String
         if site == .web || source.pathComponents.allSatisfy({ $0 == "/" }) {
             work = normalized
@@ -58,7 +71,7 @@ enum AlbumDuplicates {
             // The resolver exposes alternate tracks for a single platform video.
             // Web pages can contain several distinct clips at the same resolution.
             if site == .web || (item.w == 0 && item.h == 0) {
-                fields.append(canonical(media))
+                fields.append(canonical(media, web: site == .web))
             }
             fields += [String(item.w), String(item.h), item.fpsLabel, item.codec ?? "",
                        String(item.rate), item.tag]
@@ -66,14 +79,14 @@ enum AlbumDuplicates {
                 let sound = item.sounds.first { $0.urls.contains(audio) }
                 let itag = URLComponents(url: audio, resolvingAgainstBaseURL: false)?
                     .queryItems?.first { $0.name == "itag" }?.value
-                fields.append(sound?.title ?? itag ?? canonical(audio))
+                fields.append(sound?.title ?? itag ?? canonical(audio, web: site == .web))
             }
         } else {
             let original = item.photoSource ?? media
             if !item.key.isEmpty {
                 fields.append("id:" + item.key)
             } else {
-                fields.append("url:" + canonical(original, ignoreCDNHost: site != .web))
+                fields.append("url:" + canonical(original, web: site == .web, ignoreCDNHost: site != .web))
             }
             if let codec = item.codec, !codec.isEmpty, item.w > 0, item.h > 0 {
                 version = "\(PhotoVersion.format(codec)):\(item.w)x\(item.h)"
@@ -117,6 +130,7 @@ enum AlbumDuplicates {
                     if let items = candidates[id] { matches.formUnion(items) }
                 }
             }
+            guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == access else { return [] }
             return matches
         }
         return await withTaskCancellationHandler {

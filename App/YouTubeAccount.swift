@@ -218,7 +218,7 @@ private enum ChannelResponse:Equatable {
     }
     func check()async{
         guard !busy else{return}
-        guard let grant=GoogleGrant.load() else{state = .none;channel="";return}
+        guard let grant=GoogleGrant.load() else{state = .none;channel="";status="";return}
         let ticket=generation
         busy=true;state = .checking
         defer {if generation==ticket {busy=false}}
@@ -228,6 +228,10 @@ private enum ChannelResponse:Equatable {
             guard generation==ticket else{return}
             verificationFailed(error)
         }
+    }
+    func clientEdited(){
+        guard !busy else{return}
+        status=""
     }
     func signOut(){
         generation=UUID()
@@ -292,6 +296,8 @@ struct YouTubeAccountView:View {
                 }
                 DisclosureGroup(account.showGrant ? tr("更新频道授权"):tr("授权拾流读取频道")){
                     TextField("iOS OAuth Client ID",text:$clientID).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .disabled(account.busy)
+                        .onChange(of:clientID){_,_ in account.clientEdited()}
                     LabeledContent("Bundle ID",value:Bundle.main.bundleIdentifier ?? "").textSelection(.enabled)
                     Button("使用 Google 账号登录"){account.signIn(clientID)}
                         .disabled(account.busy || clientID.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
@@ -301,6 +307,7 @@ struct YouTubeAccountView:View {
                 if account.showGrant {Button("移除本机授权",role:.destructive){account.signOut()}}
             } footer:{Text("频道授权独立于网页登录。")}
         }.navigationTitle("YouTube").navigationBarTitleDisplayMode(.inline)
+        .onAppear{if !account.showGrant {account.clientEdited()}}
         .refreshable{await account.check()}
         .sheet(item:$page,onDismiss:{Task{await account.check()}}){site in
             YouTubeLoginSheet(page:site,presented:$page).ignoresSafeArea()

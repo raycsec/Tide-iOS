@@ -35,6 +35,12 @@ let actionData=try ShortcutMedia.text(live,field:"json")
 precondition(actionCaption.contains("示例") && actionData.contains("live.mp4"))
 print("PASS: native shortcut outputs, independent still, movie and Live Photo selection")
 func checkParts() throws {
+    precondition(SegmentPlan.isCompleteRange("bytes 0-15/16",length:16))
+    precondition(SegmentPlan.isCompleteRange("Bytes 0-0/1",length:1))
+    let invalid:[String?]=[nil,"","bytes 1-15/16","bytes 0-8/16","bytes 0-15/32","bytes 0-15/*","items 0-15/16","bytes 0-15/16,0-15/16"]
+    for header in invalid {precondition(!SegmentPlan.isCompleteRange(header,length:16))}
+    precondition(!SegmentPlan.isCompleteRange("bytes 0-15/16",length:0))
+    print("PASS: reject truncated or unverifiable non-segmented HTTP 206 responses")
     let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
     defer {try? FileManager.default.removeItem(at:dir)}

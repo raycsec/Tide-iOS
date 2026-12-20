@@ -35,6 +35,7 @@ struct Root:View {
     @ObservedObject private var incoming=Incoming.shared
     @Environment(\.scenePhase) private var phase
     @AppStorage("autoClip",store:Space.defaults) private var autoClip=true
+    @AppStorage("activity",store:Space.defaults) private var showActivity=true
     @AppStorage("retries",store:Space.defaults) private var retries=2
     @State private var tab=0
     @State private var history=HistoryItem.load()
@@ -81,6 +82,7 @@ struct Root:View {
             lastChange = -1
             if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil}
         }
+        .onChange(of:showActivity){_,enabled in center.activityPreferenceChanged(enabled)}
         #if DEBUG && targetEnvironment(simulator)
         .task {
             let args=ProcessInfo.processInfo.arguments
@@ -248,6 +250,9 @@ struct QueueView:View {
     @State private var completed=[Transfer]()
     @State private var current:Transfer?
     @State private var sharing:ShareFiles?
+    @State private var actionID:UUID?
+    @State private var pendingAction:Transfer?
+    @State private var issue=""
     private var recordStamp:[String] {
         center.rows.filter{!$0.active}.map{$0.generation.uuidString+$0.phase.rawValue}
     }
@@ -267,6 +272,16 @@ struct QueueView:View {
             }
             .sheet(item:$current){ t in NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})} }
             .sheet(item:$sharing){selection in SystemShare(files:selection.files)}
+            .alert("未能存入相册",isPresented:Binding(get:{!issue.isEmpty},set:{if !$0 {issue=""}})){
+                Button("完成",role:.cancel){}
+            }message:{Text(issue)}
+            .confirmationDialog("相册中已有此项目",isPresented:Binding(get:{pendingAction != nil},set:{if !$0 {pendingAction=nil}}),
+                                titleVisibility:.visible,presenting:pendingAction){item in
+                Button(item.phase == .finished ? tr("再存一份"):tr("保留重复项并重试")){
+                    perform(item,confirmed:true)
+                }
+                Button("取消",role:.cancel){}
+            }
             .refreshable{center.reload()}
             .confirmationDialog("删除本地文件和下载记录？相册不受影响。",isPresented:Binding(get:{remove != nil},set:{if !$0 {remove=nil}}),titleVisibility:.visible){
                 Button("删除",role:.destructive){if let t=remove{center.remove(t)}}
@@ -286,16 +301,19 @@ struct QueueView:View {
                 } else {Text(item.message).font(.caption).foregroundStyle(item.phase == .failed ? Color.orange:Color.secondary)}
             }
             Spacer(minLength:0)
+            if actionID==item.id {ProgressView().controlSize(.small)}
             Menu {
                 if let u=item.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
                 if item.phase == .running {Button("取消下载",role:.destructive){center.cancel(item)}}
                 if !item.active {
-                    if item.phase != .finished {Button("重试",systemImage:"arrow.clockwise"){center.retry(item)}}
-                    if !item.saved && item.phase == .finished {Button("存入相册",systemImage:"photo"){center.retry(item,save:true)}}
+                    if item.phase != .finished {Button("重试",systemImage:"arrow.clockwise"){perform(item)}.disabled(actionID != nil)}
+                    if item.phase == .finished {
+                        Button(item.saved ? tr("再次存入相册"):tr("存入相册"),systemImage:"photo"){perform(item)}.disabled(actionID != nil)
+                    }
                     ForEach(item.exportFiles,id:\.self){u in ShareLink(item:u){Label(tr("导出 ")+u.lastPathComponent,systemImage:"square.and.arrow.up")}}
                     Button("删除本地记录",systemImage:"trash",role:.destructive){remove=item}
                 }
-            } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:34,height:42)}.disabled(item.phase == .processing)
+            } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:34,height:42)}.disabled(item.phase == .processing || actionID==item.id)
         }.padding(.vertical,6)
         .swipeActions(edge:.leading,allowsFullSwipe:true){
             Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.tide)
@@ -303,10 +321,27 @@ struct QueueView:View {
         .swipeActions(edge:.trailing,allowsFullSwipe:false) {
             if item.active {
                 if item.phase == .running {Button("取消下载",systemImage:"xmark.circle",role:.destructive){center.cancel(item)}}
-            } else {
+            } else if actionID != item.id {
                 Button("删除",systemImage:"trash",role:.destructive){remove=item}
                 Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.tide)
             }
+        }
+    }
+    private func perform(_ item:Transfer,confirmed:Bool=false){
+        guard actionID==nil else{return}
+        actionID=item.id
+        Task { @MainActor in
+            defer {actionID=nil}
+            if !confirmed,let source=item.source {
+                let post=Post(source:source,site:item.site,title:item.title)
+                let batch=await DownloadBatch.checked([item.asset],post:post)
+                if !batch.duplicates.isEmpty {pendingAction=item;return}
+            }
+            if item.phase == .finished {
+                do {try await center.saveExisting(item)}
+                catch is CancellationError {return}
+                catch {issue=error.localizedDescription}
+            } else {center.retry(item)}
         }
     }
     private func share(_ t:Transfer){

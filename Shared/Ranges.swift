@@ -13,6 +13,13 @@ struct SegmentPlan:Codable {
     var validator:String
     var pieces:[Segment]
     static let first:Int64=1024*1024
+    // An unsolicited 206 may contain just the file signature and a few bytes.
+    // Outside the segment pipeline only a proven full range is a complete file.
+    static func isCompleteRange(_ header:String?,length:Int64)->Bool {
+        guard length>0,let header else{return false}
+        let parts=header.split(whereSeparator:\.isWhitespace)
+        return parts.count==2 && parts[0].lowercased()=="bytes" && parts[1]=="0-\(length-1)/\(length)"
+    }
     static func layout(_ length:Int64,lanes:Int,validator:String)->SegmentPlan? {
         guard length>=8*first,length<128*1024*first,lanes>=2,lanes<=8,!validator.isEmpty else{return nil}
         var parts=[Segment(start:0,end:first-1,bytes:first,done:true)]

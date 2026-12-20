@@ -21,6 +21,26 @@ enum PhotoIndex {
         let item=Reference(transfer:transfer.id,asset:id,identity:identity)
         try? save(item)
     }
+    private static func fallback(_ id:UUID)->URL {
+        root.appendingPathComponent(id.uuidString+".identity")
+    }
+    // Deleting a legacy task before the first library check would otherwise
+    // lose its media identity. Do not enumerate PhotoRefs or call PhotoKit here.
+    static func preserveBeforeRemoval(_ item:Transfer) {
+        guard item.saved,
+              let identity=AlbumDuplicates.identity(item.asset,site:item.site,source:item.source) else{return}
+        try? FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        try? JSONEncoder().encode(identity).write(to:fallback(item.id),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+    }
+    private static func legacyIdentity(_ id:UUID,decoder:JSONDecoder)->AlbumDuplicates.Identity? {
+        let task=Space.root.appendingPathComponent(id.uuidString).appendingPathComponent("task.json")
+        if let data=try? Data(contentsOf:task),let t=try? decoder.decode(Transfer.self,from:data),
+           t.id==id,let identity=AlbumDuplicates.identity(t.asset,site:t.site,source:t.source) {
+            return identity
+        }
+        guard let bytes=try? Data(contentsOf:fallback(id)) else{return nil}
+        return try? decoder.decode(AlbumDuplicates.Identity.self,from:bytes)
+    }
     private static func save(_ item:Reference)throws {
         // The digest prefix avoids opening every reference on each download.
         // Keep one file per PhotoKit asset, including deliberately saved copies.
@@ -34,28 +54,35 @@ enum PhotoIndex {
         let urls=(try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)) ?? []
         var result=[Reference]()
         let decoder=JSONDecoder()
+        var canPrune=true
+        var unresolved=Set<UUID>()
         for url in urls where url.pathExtension=="json" {
             if Task.isCancelled {break}
             let name=url.lastPathComponent
             if let keys,let separator=name.firstIndex(of:"_"),
                !keys.contains(String(name[..<separator])) {continue}
             guard let bytes=try? Data(contentsOf:url),
-                  var ref=try? decoder.decode(Reference.self,from:bytes) else{continue}
-            // Upgrade legacy {transfer,asset} rows only with the original task.
-            // A missing task can still contribute to storage, never a guessed match.
-            if ref.identity==nil {
-                let task=Space.root.appendingPathComponent(ref.transfer.uuidString).appendingPathComponent("task.json")
-                if let data=try? Data(contentsOf:task),let t=try? decoder.decode(Transfer.self,from:data),
-                   t.id==ref.transfer,let identity=AlbumDuplicates.identity(t.asset,site:t.site,source:t.source) {
-                    ref.identity=identity
-                    do {
-                        try save(ref)
-                        if !name.contains("_") {try? fm.removeItem(at:url)}
-                    }catch { /* Keep the old row and retry migration on the next lookup. */ }
-                }
+                  var ref=try? decoder.decode(Reference.self,from:bytes) else{canPrune=false;continue}
+            // Only a real legacy PhotoKit reference may consume a fallback.
+            if ref.identity==nil,let identity=legacyIdentity(ref.transfer,decoder:decoder) {
+                ref.identity=identity
+                do {
+                    try save(ref)
+                    if !name.contains("_") {try fm.removeItem(at:url)}
+                }catch {canPrune=false}
             }
+            if ref.identity==nil {unresolved.insert(ref.transfer)}
             if let keys,ref.identity.map({keys.contains($0.key)}) != true {continue}
             result.append(ref)
+        }
+        // Every legacy row is inspected even in a filtered lookup. Remove
+        // temporary identities only after a complete, successful migration.
+        if canPrune && !Task.isCancelled {
+            for url in urls where url.pathExtension=="identity" {
+                guard let id=UUID(uuidString:url.deletingPathExtension().lastPathComponent),
+                      !unresolved.contains(id) else{continue}
+                try? fm.removeItem(at:url)
+            }
         }
         return result
     }

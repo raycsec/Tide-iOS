@@ -73,7 +73,7 @@ enum LocalStorage {
         }
         let movies=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true)
         let dirs=(try? fm.contentsOfDirectory(at:movies,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
-        for dir in dirs where UUID(uuidString:dir.lastPathComponent) != nil {
+        for dir in dirs where UUID(uuidString:dir.lastPathComponent) != nil && !MovieFolders.active(dir) {
             let date=(try? dir.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             if all || now.timeIntervalSince(date)>6*3600 {try? fm.removeItem(at:dir)}
         }
@@ -102,6 +102,8 @@ struct StorageView:View {
     @State private var confirm=false
     @State private var working=false
     @State private var result=""
+    @State private var refreshID=UUID()
+    @State private var scan:Task<(DiskReport,PhotoIndex.Totals),Never>?
     var body:some View {
         List {
             if let r=snapshot {
@@ -136,14 +138,21 @@ struct StorageView:View {
             }else{ProgressView("正在统计…")}
         }.navigationTitle("储存空间").navigationBarTitleDisplayMode(.inline)
         .task{await reload()}
-        .onChange(of:phase){_,next in if next == .active {Task{await reload()}}}
+        .onChange(of:phase){_,next in
+            if next == .active {
+                library=nil
+                Task{await reload()}
+            }
+        }
         .refreshable{await reload()}
         .confirmationDialog("清除缓存？",isPresented:$confirm,titleVisibility:.visible){
             Button("清除缓存",role:.destructive){
                 working=true
+                refreshID=UUID()
+                scan?.cancel()
                 Task {
                     let previous=snapshot?.cache ?? 0
-                    await LocalStorage.clear();await reload()
+                    await LocalStorage.clear();await reload(finishingClear:true)
                     result=fmt("已释放 %@",DiskReport.bytes(max(0,previous-(snapshot?.cache ?? 0))))
                     working=false
                 }
@@ -159,6 +168,11 @@ struct StorageView:View {
                     let unavailable=library.uncertain+library.old
                     if unavailable>0 {LabeledContent("无法核实",value:fmt("%ld 项",unavailable))}
                     if library.unknownSize>0 {LabeledContent("大小未知",value:fmt("%ld 项",library.unknownSize))}
+                    if library.access == .limited {
+                        Button("管理相册权限"){
+                            if let u=URL(string:UIApplication.openSettingsURLString){openURL(u)}
+                        }
+                    }
                 }else{
                     LabeledContent("相册下载内容",value:tr("无法核实"))
                     Button("允许核对相册"){
@@ -170,14 +184,42 @@ struct StorageView:View {
                 }
             }else{ProgressView()}
         }header:{Text("系统相册")}footer:{
-            Text("核对后，下载时会提醒相册中已有的项目。")
+            if library?.access == .limited {
+                Text("仅核对允许访问的项目，下载时提醒重复内容。")
+            } else {
+                Text("核对后，下载时会提醒相册中已有的项目。")
+            }
         }
     }
-    func reload()async {
-        async let files=Task.detached(priority:.utility){LocalStorage.report()}.value
-        async let photos=Task.detached(priority:.utility){PhotoIndex.inspect()}.value
-        snapshot=await files
-        library=await photos
+    func reload(finishingClear:Bool=false)async {
+        guard !working || finishingClear else{return}
+        let id=UUID()
+        refreshID=id
+        scan?.cancel()
+        if library?.access != PHPhotoLibrary.authorizationStatus(for:.readWrite) {library=nil}
+        while !Task.isCancelled {
+            let worker=Task.detached(priority:.utility){
+                async let files=LocalStorage.report()
+                async let photos=PhotoIndex.inspect()
+                return await (files,photos)
+            }
+            scan=worker
+            let (files,photos)=await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard refreshID==id else{return}
+            scan=nil
+            guard !Task.isCancelled else{return}
+            guard photos.access == PHPhotoLibrary.authorizationStatus(for:.readWrite) else {
+                library=nil
+                continue
+            }
+            snapshot=files
+            library=photos
+            return
+        }
     }
     func amount(_ title:LocalizedStringKey,_ symbol:String,_ size:Int64)->some View {
         LabeledContent{Text(DiskReport.bytes(size)).monospacedDigit()}label:{Label(title,systemImage:symbol)}

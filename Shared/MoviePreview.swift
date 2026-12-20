@@ -88,6 +88,16 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
     }
 }
 
+// A preview may stay open while another window clears its caches.
+// Reserve its unique folder before creating files, release after AVPlayer.
+enum MovieFolders {
+    private static let lock=NSLock()
+    private static var inUse=Set<String>()
+    static func reserve(_ dir:URL){lock.withLock{_ = inUse.insert(dir.lastPathComponent)}}
+    static func release(_ dir:URL){lock.withLock{_ = inUse.remove(dir.lastPathComponent)}}
+    static func active(_ dir:URL)->Bool {lock.withLock{inUse.contains(dir.lastPathComponent)}}
+}
+
 @MainActor final class PreviewPlayer:ObservableObject {
     let player=AVPlayer()
     private let connection:URLSession
@@ -107,7 +117,10 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
         worker?.cancel();timeout?.cancel();observation=nil
         player.pause();player.replaceCurrentItem(with:nil)
         loaders.forEach{$0.cancel()};loaders=[]
-        if let scratch=scratch {try? FileManager.default.removeItem(at:scratch)}
+        if let scratch=scratch {
+            try? FileManager.default.removeItem(at:scratch)
+            MovieFolders.release(scratch)
+        }
         scratch=nil
     }
     func play(_ resource:Resource,site:Site,buffer:Bool=false) {
@@ -138,6 +151,7 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
                 if local {source=AVURLAsset(url:u)}
                 else if buffer {
                     let dir=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
+                    MovieFolders.reserve(dir)
                     scratch=dir
                     try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
                     let movie=dir.appendingPathComponent("preview.mp4")

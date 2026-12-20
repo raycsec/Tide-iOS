@@ -80,7 +80,7 @@ struct Settings:View {
             .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {if let s=login {WebSessions.shared.resume(s)};login=nil;refresh()}})){
                 if login == .red {
                     RedLoginView {state in accounts[.red]=state;login=nil;refresh()}
-                } else if let s=login {Browser(site:s){sync(s)}}
+                } else if let s=login {Browser(site:s)}
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
             .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-AboutProbe"))){
@@ -141,13 +141,6 @@ struct Settings:View {
             for await (s,result) in group where !Task.isCancelled && pass==checkID && login != s {accounts[s]=result}
         }
     }
-    func sync(_ site:Site){
-        Task {
-            await WebSessions.shared.accept(site)
-            if login==site {login=nil}
-            refresh()
-        }
-    }
     func clear(_ site:Site){
         if site == .red {RedPage.invalidate()}
         Task{await WebSessions.shared.signOut(site);refresh()}
@@ -155,16 +148,39 @@ struct Settings:View {
 }
 struct Browser:View {
     let site:Site
-    let done:()->Void
     @Environment(\.dismiss) var dismiss
-    @State var address=""
+    @State private var address=""
+    @State private var syncing:Task<Void,Never>?
+    @State private var failed=false
     var body:some View {
         NavigationStack {
             Web(site:site,host:$address).navigationTitle(address).navigationBarTitleDisplayMode(.inline)
-                .toolbar{
-                    ToolbarItem(placement:.cancellationAction){Button("取消"){dismiss()}}
-                    ToolbarItem(placement:.confirmationAction){Button("完成",action:done)}
+                .safeAreaInset(edge:.top,spacing:0){
+                    if failed {
+                        Label("未能同步，请完成网页登录后重试。",systemImage:"exclamationmark.circle")
+                            .font(.footnote).padding(12).frame(maxWidth:.infinity)
+                            .background(.regularMaterial)
+                    }
                 }
+                .toolbar{
+                    ToolbarItem(placement:.cancellationAction){Button("取消"){syncing?.cancel();dismiss()}}
+                    ToolbarItem(placement:.confirmationAction){
+                        if syncing != nil {ProgressView()}
+                        else {Button(failed ? tr("重试"):tr("完成"),action:synchronize)}
+                    }
+                }
+        }.onDisappear{syncing?.cancel()}
+    }
+    private func synchronize(){
+        guard syncing==nil else{return}
+        failed=false
+        syncing=Task { @MainActor in
+            defer {syncing=nil}
+            let copied=await WebSessions.shared.accept(site)
+            guard !Task.isCancelled else{return}
+            // Settings checks the account with the platform after dismissal.
+            guard copied else{failed=true;return}
+            dismiss()
         }
     }
     struct Web:UIViewRepresentable {

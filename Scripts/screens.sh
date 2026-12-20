@@ -82,3 +82,5 @@ grep -q 'PASS: WebKit mainland account checks' out/Build.txt
 grep -q 'PASS: partial 2/3, complete 3/3' out/Build.txt
 grep -q 'PASS: ImageIO native versions' out/Build.txt
 grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
+grep -q 'PASS: re-save paired media' out/Build.txt
+grep -q 'PASS: active movie preview' out/Build.txt

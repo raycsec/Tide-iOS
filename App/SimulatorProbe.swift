@@ -123,6 +123,16 @@ import WebKit
             do {lines.append(try await StreamProbe.run(movie:item.secondary))}
             catch {lines.append("Playback test: "+String(describing:error))}
             item.phase = .finished;item.saved=true;item.progress=1;item.message=tr("实况已存入相册");item.write()
+            queue.put(item)
+            let pairedMovie=try Data(contentsOf:item.file("paired.mov"))
+            try await queue.saveExisting(item)
+            let originalStill=try Data(contentsOf:item.resultURL)
+            let originalMovie=try Data(contentsOf:item.file("paired.mov"))
+            let checkedAgain=await DownloadBatch.checked(selection.images,post:selection)
+            if paired==originalStill && pairedMovie==originalMovie && checkedAgain.duplicateCount==2
+                && queue.rows.contains(where:{$0.id==item.id && $0.generation != item.generation && $0.phase == .finished && $0.saved}) {
+                lines.append("PASS: re-save paired media without re-encoding or double-counting")
+            }
             let pair=PreviewPair(still:item.resultURL,clip:item.file("paired.mov"))
             if await pair.load(pixels:700) != nil {lines.append("PHLivePhoto preview loaded")}
             var movieRecord=Transfer(title:"视频预览测试",site:.web,asset:Resource(kind:.video,urls:[address],w:640,h:480,fps:30),album:false,retries:0,source:address)
@@ -144,7 +154,16 @@ import WebKit
             }
             HistoryItem.record(sample)
             let simulated=HistoryItem.load()
+            let temp=URL.temporaryDirectory.appendingPathComponent("TideMovies").appendingPathComponent(UUID().uuidString)
+            MovieFolders.reserve(temp)
+            try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
             await LocalStorage.clear()
+            let retained=FileManager.default.fileExists(atPath:temp.path)
+            MovieFolders.release(temp)
+            LocalStorage.trim(all:true)
+            if retained && !FileManager.default.fileExists(atPath:temp.path) {
+                lines.append("PASS: active movie preview retained until release")
+            }
             if !simulated.isEmpty && simulated.map(\.id)==HistoryItem.load().map(\.id)
                 && FileManager.default.fileExists(atPath:item.primary.path)
                 && FileManager.default.fileExists(atPath:movieRecord.primary.path)

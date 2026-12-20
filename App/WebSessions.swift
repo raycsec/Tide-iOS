@@ -108,16 +108,27 @@ import WebKit
     @discardableResult func accept(_ site:Site)async->Bool{
         revisions[site,default:0]+=1
         let revision=revisions[site]
+        let names=AccountCheck.names(site)
         for i in 0..<3 {
             let list=await web.allCookies()
-            guard revision==revisions[site],!Task.isCancelled else{break}
-            if list.contains(where:{Self.belongs($0,to:site) && AccountCheck.names(site).contains($0.name) && !$0.value.isEmpty}) {
+            guard revision==revisions[site],paused.contains(site),!Task.isCancelled else{return false}
+            let sessions=list.filter{
+                Self.belongs($0,to:site) && names.contains($0.name) &&
+                !$0.value.isEmpty && ($0.expiresDate ?? .distantFuture)>Date()
+            }
+            if !sessions.isEmpty {
                 merge(list,site:site,manual:true)
-                resume(site);return true
+                let stored=native.cookies ?? []
+                if sessions.contains(where:{ session in
+                    stored.contains{
+                        $0.name==session.name && $0.domain==session.domain &&
+                        $0.path==session.path && $0.value==session.value
+                    }
+                }) {return true}
             }
             if i<2 {try? await Task.sleep(for:.milliseconds(500))}
         }
-        if revision==revisions[site] && site != .red {resume(site)}
+        // Keep automatic sync paused until the sheet is actually dismissed.
         return false
     }
     func signOut(_ site:Site)async{
