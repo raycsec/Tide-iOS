@@ -148,6 +148,10 @@ enum Resolver {
         return Page(url:final,body:String(decoding:data,as:UTF8.self),mime:mime)
     }
     static func resolve(_ u:URL,retries:Int=2) async throws -> Post {
+        #if MAIN_APP
+        let site=Site.detect(u)
+        if [.red,.bili,.douyin,.weibo].contains(site){await WebSessions.shared.synchronize(site)}
+        #endif
         var last:Error=Problem("无法解析此链接。")
         for i in 0...max(0,min(3,retries)) {
             try Task.checkCancellation()

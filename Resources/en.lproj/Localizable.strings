@@ -233,3 +233,14 @@
 "正在统计…" = "Calculating…";
 "已释放 %@" = "Freed %@";
 "登录后点「完成」同步，长按平台可清除登录状态。" = "Tap Done after signing in. Touch and hold a platform to sign out.";
+"正在解析…" = "Extracting…";
+"刷新失败，已保留上次结果。" = "Could not refresh. Showing the saved result.";
+"请填写 iOS 客户端 ID。" = "Enter an iOS client ID.";
+"无法开始授权。" = "Could not start authorization.";
+"授权未完成。" = "Authorization not completed.";
+"无法保存授权，请检查签名。" = "Could not save authorization. Check app signing.";
+"无法验证频道，请检查 YouTube Data API 是否已启用。" = "Could not verify the channel. Make sure the YouTube Data API is enabled.";
+"账号状态" = "Account status";
+"退出登录" = "Sign out";
+"使用 Google 账号登录" = "Sign in with Google";
+"使用与当前包名匹配的 iOS 客户端 ID，并启用 YouTube Data API。授权仅用于读取频道，不会解除下载限制。" = "Use the iOS client ID for this bundle and enable the YouTube Data API. Channel access does not unlock downloads.";

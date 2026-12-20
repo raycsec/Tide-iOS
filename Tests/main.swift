@@ -83,7 +83,7 @@ print("PASS: short links, declared length, incomplete headers, restricted pages"
 try verifyJPEGPair()
 precondition(AccountCheck.read(.bili,["data":["isLogin":true]]) == .signedIn)
 precondition(AccountCheck.read(.bili,["code":-101]) == .expired)
-precondition(AccountCheck.read(.red,["data":["guest":true]]) == .expired)
+precondition(AccountCheck.read(.red,["data":["guest":true]]) == .uncertain)
 precondition(AccountCheck.read(.douyin,["status_code":0,"user":["uid":"123"]]) == .signedIn)
 precondition(AccountCheck.read(.weibo,[:]) == .uncertain)
 print("PASS: account validation states")

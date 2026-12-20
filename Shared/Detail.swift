@@ -7,6 +7,9 @@ struct Detail:View {
     let post:Post
     let center:Transfers
     var shareClose:(()->Void)?=nil
+    var history:HistoryEntry?=nil
+    var historyPending=false
+    var historyError=""
     var onSubmit:([UUID])->Void
     @Environment(\.dismiss) var dismiss
     @AppStorage("album",store:Space.defaults) var album=true
@@ -66,6 +69,19 @@ struct Detail:View {
                     HStack{AuthorAvatar(post:post);Text(post.author.isEmpty ? post.site.label:post.author).font(.subheadline.bold());Spacer();Text(post.summary).font(.caption).foregroundStyle(.secondary)}
                     Text(post.title).font(.title2.bold()).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
                 }
+                #if MAIN_APP
+                if let entry=history {
+                    if !entry.files.isEmpty {LocalShelf(entry:entry)}
+                    Divider()
+                    HStack {
+                        Text("解析结果").font(.headline)
+                        Spacer()
+                        if historyPending {ProgressView()}
+                        if !entry.record.url.isFileURL {CopyLinkButton(url:entry.record.url)}
+                    }
+                    if !historyError.isEmpty {Text(historyError).font(.footnote).foregroundStyle(.secondary)}
+                }
+                #endif
                 if let warning=post.warning {
                     Label(warning,systemImage:"info.circle").font(.footnote).foregroundStyle(.secondary)
                     if post.site == .youtube,let u=URL(string:"https://studio.youtube.com/") {
@@ -77,10 +93,14 @@ struct Detail:View {
                 if !post.caption.isEmpty && !(post.warning != nil && post.text.isEmpty) {caption}
             }.frame(maxWidth:980).padding(18).frame(maxWidth:.infinity)
         }.background(TideBackground())
-        .navigationTitle("预览").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(tr(history == nil ? "预览":"作品详情")).navigationBarTitleDisplayMode(.inline)
         .toolbar{
-            ToolbarItem(placement:.topBarLeading){ShareLink(item:post.source)}
-            ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark"){if let close=shareClose {close()} else {dismiss()}}}
+            if history==nil {ToolbarItem(placement:.topBarLeading){ShareLink(item:post.source)}}
+            if history != nil {
+                ToolbarItem(placement:.topBarTrailing){ShareLink(item:post.source)}
+            }else{
+                ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark"){if let close=shareClose {close()} else {dismiss()}}}
+            }
         }
         .safeAreaInset(edge:.bottom){if post.warning==nil || !post.images.isEmpty || !post.videos.isEmpty {dock}}
         .onAppear{
@@ -89,7 +109,7 @@ struct Detail:View {
             if ProcessInfo.processInfo.arguments.contains("-FormatsProbe") {tracks=true}
             #endif
             guard !ready else{return};ready=true
-            HistoryItem.record(post)
+            if history==nil {HistoryItem.record(post)}
             withText=Space.defaults.bool(forKey:"copy") && !post.caption.isEmpty
             let maxEdge=Space.defaults.integer(forKey:"video")
             if maxEdge>0 {videoIndex=post.videos.firstIndex(where:{min($0.w,$0.h)<=maxEdge}) ?? max(0,post.videos.count-1)}

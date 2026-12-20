@@ -14,13 +14,23 @@ enum AccountState {
 }
 enum AccountCheck {
     static let sites:[Site]=[.red,.bili,.douyin,.weibo]
+    static func names(_ site:Site)->Set<String> {
+        switch site{
+        case .bili:return ["SESSDATA"]
+        case .red:return ["web_session"]
+        case .douyin:return ["sessionid","sessionid_ss"]
+        case .weibo:return ["SUB"]
+        default:return []
+        }
+    }
     static func state(_ site:Site) async ->AccountState {
-        let endpoint:String,keys:Set<String>
+        let endpoint:String
+        let keys=names(site)
         switch site {
-        case .bili:endpoint="https://api.bilibili.com/x/web-interface/nav";keys=["SESSDATA"]
-        case .red:endpoint="https://edith.xiaohongshu.com/api/sns/web/v2/user/me";keys=["web_session"]
-        case .weibo:endpoint="https://m.weibo.cn/api/config";keys=["SUB"]
-        case .douyin:endpoint="https://www.douyin.com/aweme/v1/web/user/profile/self/?aid=6383";keys=["sessionid","sessionid_ss"]
+        case .bili:endpoint="https://api.bilibili.com/x/web-interface/nav"
+        case .red:endpoint="https://edith.xiaohongshu.com/api/sns/web/v2/user/me"
+        case .weibo:endpoint="https://m.weibo.cn/api/config"
+        case .douyin:endpoint="https://www.douyin.com/aweme/v1/web/user/profile/self/?aid=6383"
         default:return .offline
         }
         guard let url=URL(string:endpoint),
@@ -47,12 +57,12 @@ enum AccountCheck {
             if let login=data["isLogin"] as? Bool {return login ? .signedIn:.expired}
         case .red:
             if let guest=data["guest"] as? Bool {
-                if guest {return .expired}
+                if guest {return .uncertain}
                 return !data.str("user_id").isEmpty || !data.str("userId").isEmpty ? .signedIn:.uncertain
             }
         case .douyin:
             if result.str("status_code")=="0",!result.obj("user").str("uid").isEmpty,result.obj("user").str("uid") != "0" {return .signedIn}
-            if result.num("status_code")==8 {return .expired}
+            if result.str("status_code")=="8" {return .uncertain}
         case .weibo:
             if let login=data["login"] as? Bool {return login ? .signedIn:.expired}
         default:break

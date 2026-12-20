@@ -7,6 +7,7 @@ import Combine
 final class Lifecycle:NSObject,UIApplicationDelegate {
     func application(_ application:UIApplication,didFinishLaunchingWithOptions launchOptions:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool {
         ProcessingWindow.shared.register()
+        WebSessions.shared.begin()
         return true
     }
     func application(_ application:UIApplication,handleEventsForBackgroundURLSession identifier:String,completionHandler:@escaping ()->Void) {
@@ -93,7 +94,7 @@ struct Root:View {
         .onReceive(incoming.$url){u in if let u=u{incoming.url=nil;open(u.absoluteString)}}
         .task{await LocalStorage.maintain()}
         .onChange(of:phase,initial:true){_,now in
-            if now == .active {center.reload();history=HistoryItem.load();readPasteboard()}
+            if now == .active {WebSessions.shared.begin();center.reload();history=HistoryItem.load();readPasteboard()}
         }
         .onChange(of:tab){_,current in if current==0 {readPasteboard()};if current==2 {history=HistoryItem.load()}}
         .onChange(of:autoClip){_,on in

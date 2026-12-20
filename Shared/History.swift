@@ -88,6 +88,14 @@ struct HistoryItem:Codable,Identifiable {
     static func write(_ items:[HistoryItem]){
         try? JSONEncoder().encode(Array(items.prefix(60))).write(to:path,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
     }
+    func updateSnapshot(_ post:Post) {
+        let file=snapshotURL
+        Self.snapshotQueue.async {
+            guard self.hiddenBefore==nil else{return}
+            try? FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try? JSONEncoder().encode(post).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
     static func record(_ post:Post){
         let item=HistoryItem(post)
         let previous=load().filter{$0.id != item.id}

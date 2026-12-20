@@ -92,30 +92,80 @@ struct HistoryDetail:View {
     let center:Transfers
     let onSubmit:()->Void
     @State private var stored:Post?
-    @State private var full:Post?
     @State private var pending=false
     @State private var error=""
+    @State private var request=0
+    @Environment(\.dismiss) private var dismiss
+    private var record:HistoryItem {entry.record}
+    private var canLoad:Bool {
+        guard record.url.scheme=="https",record.url.absoluteString.address != nil else{return false}
+        return record.url.path.count>1 || record.url.query != nil
+    }
+    var body:some View {
+        Group {
+            if let post=stored {
+                Detail(post:post,center:center,history:entry,historyPending:pending,historyError:error){_ in
+                    dismiss();onSubmit()
+                }
+                .id(post.id)
+            }else{
+                ScrollView {
+                    VStack(alignment:.leading,spacing:18){
+                        Text(record.title).font(.title2.bold()).textSelection(.enabled)
+                        if !entry.files.isEmpty {LocalShelf(entry:entry)}
+                        if pending {ProgressView("正在解析…")}
+                        if !error.isEmpty {Text(error).font(.footnote).foregroundStyle(.secondary)}
+                        if !pending && canLoad {Button("重新解析",systemImage:"arrow.clockwise"){request+=1}}
+                    }.frame(maxWidth:980,alignment:.leading).padding().frame(maxWidth:.infinity)
+                }.background(TideBackground())
+            }
+        }
+        .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
+        .refreshable{request+=1}
+        .task(id:request){await load()}
+    }
+    private func load() async {
+        pending=true;error=""
+        defer{if !Task.isCancelled {pending=false}}
+        if stored==nil {
+            let existing=await record.snapshot()
+            if Task.isCancelled {return}
+            stored=existing
+        }
+        guard canLoad else{return}
+        do {
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("-DetailProbe") && record.url.host=="example.org" {
+                try await Task.sleep(for:.milliseconds(220))
+                var updated=SimulatorProbe.example()
+                updated.text="自动解析测试"
+                stored=updated
+                return
+            }
+            #endif
+            let result=try await Resolver.resolve(record.url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2)
+            guard !Task.isCancelled else{return}
+            if let last=stored,(!last.images.isEmpty || !last.videos.isEmpty) &&
+                (result.warning != nil || (result.images.isEmpty && result.videos.isEmpty) || (!last.videos.isEmpty && result.videos.isEmpty)) {
+                error=tr("刷新失败，已保留上次结果。");return
+            }
+            stored=result
+            record.updateSnapshot(result)
+        }catch let failure{
+            if !Task.isCancelled {error=stored==nil ? failure.localizedDescription:tr("刷新失败，已保留上次结果。")}
+        }
+    }
+}
+struct LocalShelf:View {
+    let entry:HistoryEntry
     @State private var viewer=false
     @State private var index=0
     @State private var movie:Resource?
     @State private var others=Set<UUID>()
-    @State private var shown=false
-    @Environment(\.dismiss) private var dismiss
-    private var record:HistoryItem {entry.record}
     private var photos:[Resource]{entry.files.filter{$0.asset.kind != .video}.map(\.localPreview)}
     var body:some View {
-        List {
-            Section {
-                VStack(alignment:.leading,spacing:8){
-                    HStack{Text(record.site.label);Spacer();Text(entry.date,style:.date)}.font(.subheadline).foregroundStyle(.secondary)
-                    Text(record.title).font(.title2.bold()).textSelection(.enabled)
-                    if !record.url.isFileURL {
-                        HStack {CopyLinkButton(url:record.url);Spacer();ShareLink(item:record.url)}
-                    }
-                }.padding(.vertical,5)
-            }
-            if !entry.files.isEmpty {
-                Section {
+        VStack(alignment:.leading,spacing:12){
+            Label("已下载",systemImage:"checkmark.circle.fill").font(.headline).foregroundStyle(.green)
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:126,maximum:270),spacing:12)],spacing:16){
                         ForEach(entry.files){item in
                             VStack(alignment:.leading,spacing:6) {
@@ -144,62 +194,13 @@ struct HistoryDetail:View {
                             }
                         }
                     }.padding(.vertical,8)
-                }header:{Label("已下载",systemImage:"checkmark.circle.fill")}
-            }
-            Section("解析结果"){
-                if let stored=stored {
-                    Text(stored.summary).font(.subheadline).foregroundStyle(.secondary)
-                    if !stored.images.isEmpty {
-                        ScrollView(.horizontal,showsIndicators:false){
-                            LazyHStack(spacing:9){
-                                ForEach(stored.images){image in
-                                    PhotoTile(item:sourceForPreview(image),site:stored.site).frame(width:86,height:105)
-                                        .clipShape(.rect(cornerRadius:12)).onTapGesture{full=stored}
-                                }
-                            }
-                        }
-                    }
-                    if !stored.text.isEmpty {
-                        Text(stored.text).lineLimit(shown ? nil:5).textSelection(.enabled)
-                        HStack{
-                            if stored.text.count>96 {Button(shown ? tr("收起"):tr("展开全文")){shown.toggle()}}
-                            Spacer();Button("复制文案",systemImage:"doc.on.doc"){UIPasteboard.general.string=stored.caption}
-                        }.buttonStyle(.borderless)
-                    }
-                    Button("查看解析内容",systemImage:"rectangle.stack"){full=stored}
-                } else if !record.summary.isEmpty {Text(record.summary).foregroundStyle(.secondary)}
-                if !record.url.isFileURL && record.url.path.count>1 {
-                    Button {resolve()}label:{
-                        if pending {ProgressView()}else{Label("重新解析",systemImage:"arrow.clockwise")}
-                    }.disabled(pending)
-                }
-                if !error.isEmpty {Text(error).font(.footnote).foregroundStyle(.secondary)}
-            }
-        }.navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
-        .task(id:record.id){stored=await record.snapshot()}
-        .sheet(item:$full){post in
-            NavigationStack{Detail(post:post,center:center){_ in full=nil;dismiss();onSubmit()}}
         }
-        .fullScreenCover(isPresented:$viewer){PhotoViewer(items:photos,site:record.site,index:$index,picked:$others,readOnly:true)}
-        .sheet(item:$movie){resource in MoviePreview(resource:resource,site:record.site)}
-    }
-    func sourceForPreview(_ image:Resource)->Resource {
-        if let item=entry.files.first(where:{$0.asset.urls.first==image.urls.first && $0.asset.kind != .video}){return item.localPreview}
-        return image
+        .fullScreenCover(isPresented:$viewer){PhotoViewer(items:photos,site:entry.record.site,index:$index,picked:$others,readOnly:true)}
+        .sheet(item:$movie){resource in MoviePreview(resource:resource,site:entry.record.site)}
     }
     func play(_ item:Transfer) {
         if item.asset.kind == .video {movie=item.localPreview;return}
         index=photos.firstIndex{$0.id==item.asset.id} ?? 0
         viewer=true
-    }
-    func resolve(){
-        pending=true;error=""
-        Task{
-            defer{pending=false}
-            do{
-                let post=try await Resolver.resolve(record.url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2)
-                stored=post;full=post
-            }catch let problem{error=problem.localizedDescription}
-        }
     }
 }

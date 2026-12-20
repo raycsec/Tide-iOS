@@ -1,0 +1,92 @@
+import Foundation
+import WebKit
+
+/// The website store owns the login. Never erase a usable session because WebKit
+/// hasn't finished writing, or because a status endpoint timed out.
+@MainActor final class WebSessions:NSObject,WKHTTPCookieStoreObserver {
+    static let shared=WebSessions()
+    private let web=WKWebsiteDataStore.default().httpCookieStore
+    private let native=HTTPCookieStorage.shared
+    private let preferences=UserDefaults.standard
+    private var paused=Set<Site>()
+    private var task:Task<Void,Never>?
+    private var revisions=[Site:Int]()
+    private var observing=false
+    private func key(_ site:Site)->String {"login.sync."+site.rawValue}
+    private func enabled(_ site:Site)->Bool {
+        if let active=preferences.object(forKey:key(site)) as? Bool{return active}
+        return (native.cookies ?? []).contains{Self.belongs($0,to:site) && AccountCheck.names(site).contains($0.name)}
+    }
+    private static func belongs(_ cookie:HTTPCookie,to site:Site)->Bool {
+        let name=cookie.domain.trimmingCharacters(in:CharacterSet(charactersIn:"."))
+        guard let origin=URL(string:"https://"+name) else{return false}
+        return Site.detect(origin)==site
+    }
+    func begin(){
+        if !observing {web.add(self);observing=true}
+        schedule()
+    }
+    nonisolated func cookiesDidChange(in cookieStore:WKHTTPCookieStore){
+        Task{@MainActor in WebSessions.shared.schedule()}
+    }
+    private func schedule(){
+        task?.cancel()
+        task=Task{
+            try? await Task.sleep(for:.milliseconds(350))
+            if !Task.isCancelled {await synchronize()}
+        }
+    }
+    func pause(_ site:Site){paused.insert(site)}
+    func resume(_ site:Site){paused.remove(site)}
+    func synchronize(_ filter:Site?=nil)async{
+        let candidates=AccountCheck.sites.filter{(filter==nil || filter==$0) && enabled($0) && !paused.contains($0)}
+        guard !candidates.isEmpty else{return}
+        let version=revisions
+        let all=await web.allCookies()
+        guard !Task.isCancelled else{return}
+        for site in candidates where enabled(site) && !paused.contains(site) && version[site]==revisions[site] {
+            merge(all,site:site,manual:false)
+        }
+    }
+    private func merge(_ list:[HTTPCookie],site:Site,manual:Bool){
+        let scoped=list.filter{Self.belongs($0,to:site) && !$0.value.isEmpty && ($0.expiresDate ?? .distantFuture)>Date()}
+        let keys=AccountCheck.names(site)
+        guard scoped.contains(where:{keys.contains($0.name)}) else{return}
+        let existing=(native.cookies ?? []).filter{Self.belongs($0,to:site)}
+        for cookie in scoped {
+            if let local=existing.first(where:{$0.name==cookie.name && $0.domain==cookie.domain && $0.path==cookie.path}){
+                if local.value==cookie.value && local.expiresDate==cookie.expiresDate {continue}
+                if !manual,let later=local.expiresDate,let earlier=cookie.expiresDate,later>earlier {continue}
+            }
+            native.setCookie(cookie)
+        }
+        preferences.set(true,forKey:key(site))
+    }
+    func accept(_ site:Site)async{
+        revisions[site,default:0]+=1
+        let revision=revisions[site]
+        for i in 0..<3 {
+            let list=await web.allCookies()
+            guard revision==revisions[site],!Task.isCancelled else{return}
+            if list.contains(where:{Self.belongs($0,to:site) && AccountCheck.names(site).contains($0.name) && !$0.value.isEmpty}) {
+                merge(list,site:site,manual:true)
+                break
+            }
+            if i<2 {try? await Task.sleep(for:.milliseconds(500))}
+        }
+        resume(site)
+    }
+    func signOut(_ site:Site)async{
+        revisions[site,default:0]+=1
+        preferences.set(false,forKey:key(site))
+        paused.insert(site)
+        for c in native.cookies ?? [] where Self.belongs(c,to:site) {native.deleteCookie(c)}
+        for c in await web.allCookies() where Self.belongs(c,to:site){await web.deleteCookie(c)}
+        let store=WKWebsiteDataStore.default()
+        let types=WKWebsiteDataStore.allWebsiteDataTypes()
+        let records=await store.dataRecords(ofTypes:types)
+        let matches=records.filter{URL(string:"https://"+$0.displayName).map(Site.detect)==site}
+        await store.removeData(ofTypes:types,for:matches)
+        resume(site)
+    }
+}

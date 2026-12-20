@@ -12,6 +12,7 @@ struct Settings:View {
     @AppStorage("lanes",store:Space.defaults) var lanes=4
     @AppStorage("copy",store:Space.defaults) var copy=false
     @AppStorage("video",store:Space.defaults) var video=0
+    @StateObject private var google=YouTubeAccount.shared
     @State private var login:Site?
     @Environment(\.scenePhase) var phase
     @State private var accounts:[Site:AccountState]=[:]
@@ -53,16 +54,21 @@ struct Settings:View {
                 }
                 Section {
                     ForEach(AccountCheck.sites,id:\.self){site in
-                        Button {login=site} label:{
+                        Button {WebSessions.shared.pause(site);login=site} label:{
                             HStack{SiteBadge(site:site);Text(site.label).foregroundStyle(.primary);Spacer();Text((accounts[site] ?? .checking).text).font(.subheadline).foregroundStyle(accounts[site] == .signedIn ? Color.green:accounts[site] == .expired ? Color.orange:Color.secondary);Image(systemName:"chevron.right").font(.caption)}
                         }.contextMenu{Button("清除此平台登录状态",role:.destructive){clear(site)}}
+                    }
+                    NavigationLink {
+                        YouTubeAccountView()
+                    } label:{
+                        HStack{SiteBadge(site:.youtube);Text("YouTube");Spacer();Text(google.state.text).foregroundStyle(.secondary).font(.subheadline)}
                     }
                 } header:{Text("平台账号")}
                 Section {
                     Text("登录后点「完成」同步，长按平台可清除登录状态。").font(.footnote).foregroundStyle(.secondary).padding(.vertical,4)
                 }
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("设置")
-            .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {login=nil}})){
+            .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {if let s=login {WebSessions.shared.resume(s)};login=nil}})){
                 if let s=login {Browser(site:s){sync(s)}}
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
@@ -77,32 +83,24 @@ struct Settings:View {
     func refresh(){checkID+=1}
     func validate() async {
         let pass=checkID
+        await WebSessions.shared.synchronize()
+        guard !Task.isCancelled && pass==checkID else{return}
+        Task{await google.check()}
         for site in AccountCheck.sites {accounts[site] = .checking}
         await withTaskGroup(of:(Site,AccountState).self) { group in
             for s in AccountCheck.sites {group.addTask{(s,await AccountCheck.state(s))}}
             for await (s,result) in group where !Task.isCancelled && pass==checkID {accounts[s]=result}
         }
     }
-    static func site(_ cookie:HTTPCookie)->Site? {
-        let domain=cookie.domain.trimmingCharacters(in:CharacterSet(charactersIn:"."))
-        return URL(string:"https://"+domain).map(Site.detect)
-    }
-    func sync(_ s:Site){
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies{list in
-            let storage=HTTPCookieStorage.shared
-            for c in storage.cookies ?? [] where Self.site(c)==s {storage.deleteCookie(c)}
-            for c in list where Self.site(c)==s {storage.setCookie(c)}
-            login=nil;refresh()
+    func sync(_ site:Site){
+        Task {
+            await WebSessions.shared.accept(site)
+            if login==site {login=nil}
+            refresh()
         }
     }
-    func clear(_ s:Site){
-        let stage=WKWebsiteDataStore.default()
-        for c in HTTPCookieStorage.shared.cookies ?? [] where Self.site(c)==s {HTTPCookieStorage.shared.deleteCookie(c)}
-        stage.fetchDataRecords(ofTypes:WKWebsiteDataStore.allWebsiteDataTypes()){records in
-            let remove=records.filter{($0.displayName.isEmpty ? nil:URL(string:"https://"+$0.displayName)).map(Site.detect)==s}
-            stage.removeData(ofTypes:WKWebsiteDataStore.allWebsiteDataTypes(),for:remove){}
-        }
-        refresh()
+    func clear(_ site:Site){
+        Task{await WebSessions.shared.signOut(site);refresh()}
     }
 }
 struct Browser:View {
