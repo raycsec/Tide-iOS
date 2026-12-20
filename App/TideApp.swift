@@ -165,7 +165,7 @@ struct Root:View {
             }.padding(.bottom,6)
             Button {
                 if let post=card {selected=post} else {open(u.absoluteString)}
-            } label:{Label("直接预览",systemImage:"eye").frame(maxWidth:.infinity)}
+            } label:{Label("直接预览",systemImage:"eye").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
             .buttonStyle(.glassProminent).controlSize(.large).tint(.action).disabled(busy)
         }.panel()
     }
@@ -203,8 +203,8 @@ struct Root:View {
                 Button {
                     if busy {lookup?.cancel();busy=false} else {open(value)}
                 } label:{
-                    if busy {Label("取消解析",systemImage:"xmark").frame(maxWidth:.infinity)}
-                    else {Label("解析链接",systemImage:"arrow.right").frame(maxWidth:.infinity)}
+                    if busy {Label("取消解析",systemImage:"xmark").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
+                    else {Label("解析链接",systemImage:"arrow.right").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
                 }.buttonStyle(.glassProminent).controlSize(.large).tint(.action)
             }
         }.panel()

@@ -9,11 +9,12 @@ extension Color {
             return UIColor(red:CGFloat(c>>16)/255,green:CGFloat((c>>8)&255)/255,blue:CGFloat(c&255)/255,alpha:1)
         })
     }
-    static let tide=adaptive(0x006F68,0x62DDD0)
-    static let canvas=adaptive(0xF1F7F6,0x0B1213)
-    static let surface=adaptive(0xFFFFFF,0x182223)
-    static let well=adaptive(0xF0F5F5,0x243031)
-    static let action=adaptive(0x007A72,0x007C75)
+    static let tide=adaptive(0x007DA8,0x68D8FF)
+    static let canvas=adaptive(0xF3F7FC,0x0C1119)
+    static let surface=adaptive(0xFFFFFF,0x19202B)
+    static let well=adaptive(0xF0F5FB,0x252F3D)
+    static let action=adaptive(0x4ACBF7,0x60D3FF)
+    static let onAction=adaptive(0x062F49,0x06283F)
 }
 struct TideBackground:View {
     var body:some View { Color.canvas.ignoresSafeArea() }

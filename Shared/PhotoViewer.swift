@@ -61,7 +61,8 @@ struct PhotoViewer:View {
                         } label:{
                             Label(chosen ? tr("已选"):tr("选择"),systemImage:chosen ? "checkmark.circle.fill":"circle")
                                 .font(.subheadline.weight(.semibold)).padding(.horizontal,12).frame(minHeight:44)
-                        }.background(chosen ? Color.action.opacity(0.65):Color.black.opacity(0.45),in:.capsule)}
+                        }.foregroundStyle(chosen ? Color.onAction:Color.white)
+                        .background(chosen ? Color.action:Color.black.opacity(0.45),in:.capsule)}
                         Spacer()
                         Button {dismiss()}label:{Image(systemName:"xmark").font(.headline).frame(width:44,height:44)}
                             .background(.black.opacity(0.45),in:.circle).accessibilityLabel("关闭")
