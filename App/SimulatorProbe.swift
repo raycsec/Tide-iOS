@@ -7,6 +7,16 @@ import CoreImage
 import WebKit
 
 @MainActor enum SimulatorProbe {
+    // Screenshots use the actual navigation path, including a two-level pop.
+    static func awaitSignal(_ name:String)async->Bool {
+        let url=URL.documentsDirectory.appendingPathComponent(name)
+        for _ in 0..<600 {
+            if Task.isCancelled {return false}
+            if FileManager.default.fileExists(atPath:url.path) {return true}
+            try? await Task.sleep(for:.milliseconds(200))
+        }
+        return false
+    }
     static func example() -> Post {
         let file=URL.temporaryDirectory.appendingPathComponent("test-photo.jpg")
         let format=UIGraphicsImageRendererFormat()

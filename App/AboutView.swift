@@ -41,14 +41,17 @@ struct AboutView:View {
                         Image(systemName:"arrow.up.right").font(.footnote)
                     }.contentShape(.rect)
                 }
-                NavigationLink {
-                    ScrollView {
-                        Text(verbatim:Self.license).font(.body).textSelection(.enabled)
-                            .frame(maxWidth:680,alignment:.leading).padding(20)
-                    }.navigationTitle("MIT License").navigationBarTitleDisplayMode(.inline)
-                } label:{LabeledContent("开源协议",value:"MIT")}
+                NavigationLink(value:SettingsPage.license){LabeledContent("开源协议",value:"MIT")}
             } header:{Text("源码与许可")}
         }.navigationTitle("关于拾流").navigationBarTitleDisplayMode(.inline)
+    }
+}
+struct LicenseView:View {
+    var body:some View {
+        ScrollView {
+            Text(verbatim:Self.license).font(.body).textSelection(.enabled)
+                .frame(maxWidth:680,alignment:.leading).padding(20)
+        }.navigationTitle("MIT License").navigationBarTitleDisplayMode(.inline)
     }
     private static let license:String={
         guard let url=Bundle.main.url(forResource:"LICENSE",withExtension:"md"),

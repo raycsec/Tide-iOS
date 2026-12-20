@@ -17,8 +17,9 @@ struct Settings:View {
     @Environment(\.scenePhase) var phase
     @State private var accounts:[Site:AccountState]=[:]
     @State private var checkID=0
+    @State private var path:[SettingsPage]=[]
     var body:some View {
-        NavigationStack {
+        NavigationStack(path:$path) {
             Form {
                 Section("显示与语言") {
                     Picker("外观",selection:$theme){Text("跟随系统").tag(0);Text("浅色").tag(1);Text("深色").tag(2)}
@@ -34,9 +35,9 @@ struct Settings:View {
                     }
                 }
                 Section {
-                    NavigationLink {AutomationGuide()} label:{Label("Siri 与快捷指令",systemImage:"waveform")}
-                    NavigationLink {StorageView()} label:{Label("储存空间",systemImage:"internaldrive")}
-                    NavigationLink {PermissionsView()} label:{Label("权限管理",systemImage:"hand.raised")}
+                    NavigationLink(value:SettingsPage.guide){Label("Siri 与快捷指令",systemImage:"waveform")}
+                    NavigationLink(value:SettingsPage.storage){Label("储存空间",systemImage:"internaldrive")}
+                    NavigationLink(value:SettingsPage.permissions){Label("权限管理",systemImage:"hand.raised")}
                 }
                 Section("常用") {
                     TideToggle("剪贴板识别",isOn:$clip)
@@ -63,49 +64,51 @@ struct Settings:View {
                             }
                         }.contextMenu{Button("清除此平台登录状态",role:.destructive){clear(site)}}
                     }
-                    NavigationLink {
-                        YouTubeAccountView()
-                    } label:{
+                    NavigationLink(value:SettingsPage.youtube){
                         HStack{SiteBadge(site:.youtube);Text("YouTube");Spacer();Text(google.settingsStatus).foregroundStyle(.secondary).font(.subheadline)}
                     }
                 } header:{Text("平台账号")}
                 footer:{Text("长按清除登录状态。YouTube 单独管理。")}
                 Section("关于"){
-                    NavigationLink {AboutView()} label:{
+                    NavigationLink(value:SettingsPage.about){
                         LabeledContent {
                             Text(verbatim:AboutView.version)
                         } label:{Label("关于拾流",systemImage:"info.circle")}
                     }
                 }
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("设置")
+            .navigationDestination(for:SettingsPage.self){page in page.destination}
             .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {if let s=login {WebSessions.shared.resume(s)};login=nil;refresh()}})){
                 if login == .red {
                     RedLoginView {state in accounts[.red]=state;login=nil;refresh()}
                 } else if let s=login {Browser(site:s)}
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
-            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-AccessProbe"))){
-                NavigationStack {PermissionsView()}
-            }
-            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-AboutProbe"))){
-                NavigationStack {AboutView()}
-            }
             .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-PrefsProbe"))){
                 NavigationStack {Form {downloadPreferences}.navigationTitle("设置")}
-            }
-            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-GuideProbe"))){
-                NavigationStack {AutomationGuide()}
-            }
-            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-StorageProbe"))){
-                NavigationStack {StorageView()}
-            }
-            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-YouTubeProbe") || ProcessInfo.processInfo.arguments.contains("-AccountProbe"))){
-                NavigationStack {YouTubeAccountView()}
             }
             #endif
             .onChange(of:phase){_,new in if new == .active && login==nil {refresh()}}
             .refreshable{await validate(force:true)}
+        }.tabRoot(path.isEmpty && login==nil)
+        #if DEBUG && targetEnvironment(simulator)
+        .task {
+            let args=ProcessInfo.processInfo.arguments
+            guard args.contains("-TideUITest") else{return}
+            let targets:[String:[SettingsPage]]=[
+                "-AccessProbe":[.permissions],"-GuideProbe":[.guide],"-AboutProbe":[.about],
+                "-LicenseProbe":[.about,.license],"-StorageProbe":[.storage],
+                "-YouTubeProbe":[.youtube],"-AccountProbe":[.youtube]
+            ]
+            guard let selected=targets.first(where:{args.contains($0.key)}) else{return}
+            try? await Task.sleep(for:.milliseconds(350))
+            path=selected.value
+            if selected.key=="-LicenseProbe" {
+                if await SimulatorProbe.awaitSignal("licenseBack") {path=[.about]}
+                if await SimulatorProbe.awaitSignal("settingsBack") {path=[]}
+            }
         }
+        #endif
     }
     private var downloadPreferences:some View {
         Section("下载偏好"){

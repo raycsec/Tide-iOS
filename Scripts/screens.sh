@@ -57,7 +57,7 @@ shot() {
     for t in $(seq 1 16); do if [ -f "$data/Documents/youtube.txt" ]; then break; fi; sleep 1; done
     if [ -f "$data/Documents/youtube.txt" ]; then cat "$data/Documents/youtube.txt" | tee -a out/Build.txt; fi
     sleep 3
-  elif [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ]; then
+  elif [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ] || [ "$flag" = "-LicenseProbe" ]; then
     sleep 3
   fi
   if [ "$device" = "$DUO" ]; then
@@ -84,6 +84,18 @@ data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
 shot "$PHONE" zh-Hans dark -MixedProbe Mixed
+# Inspect the pushed pages and the same stack after popping. No modal test sheets.
+shot "$PHONE" zh-Hans dark -DetailProbe Detail
+touch "$data/Documents/historyBack"
+sleep 2
+xcrun simctl io "$PHONE" screenshot out/HistoryReturned.png
+shot "$PHONE" zh-Hans dark -LicenseProbe License
+touch "$data/Documents/licenseBack"
+sleep 2
+xcrun simctl io "$PHONE" screenshot out/About.png
+touch "$data/Documents/settingsBack"
+sleep 2
+xcrun simctl io "$PHONE" screenshot out/SettingsReturned.png
 shot "$PHONE" zh-Hans dark -ConfigProbe Settings
 # Keep the same selection while the OS switches display and contrast modes.
 if xcrun simctl ui "$PHONE" increase_contrast enabled; then
@@ -99,7 +111,6 @@ sleep 2
 xcrun simctl io "$PHONE" screenshot out/SettingsLight.png
 shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans dark -PrefsProbe Preferences
-shot "$PHONE" zh-Hans dark -AboutProbe About
 shot "$PHONE" zh-Hans light -GuideProbe Guide
 shot "$PHONE" zh-Hans dark -GuideProbe GuideNight
 shot "$PHONE" zh-Hans dark -DuplicateProbe Duplicates
@@ -113,7 +124,6 @@ shot "$PHONE" zh-Hans dark -FormatsProbe Formats
 shot "$PHONE" zh-Hans light -PhotoProbe PhotoOptions
 shot "$PHONE" zh-Hans light -HistoryProbe History
 shot "$PHONE" zh-Hans dark -HistoryProbe HistoryNight
-shot "$PHONE" zh-Hans dark -DetailProbe Detail
 shot "$PHONE" zh-Hans light -StorageProbe Storage
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true

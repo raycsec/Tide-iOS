@@ -76,7 +76,7 @@ struct Root:View {
     @FocusState private var focused:Bool
     var body:some View {
         TabView(selection:$tab) {
-            Tab("提取",systemImage:"link",value:0){home}
+            Tab("提取",systemImage:"link",value:0){home.tabRoot(selected==nil)}
             Tab("下载",systemImage:"arrow.down.circle",value:1){QueueView(center:center,windowWidth:windowWidth)}
                 .badge(badgeCount)
             Tab("历史",systemImage:"clock",value:2){
@@ -144,7 +144,7 @@ struct Root:View {
                 selected=sample
             }
             else if args.contains("-HistoryProbe"){tab=2}
-            else if ["-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe"].contains(where:args.contains){tab=3}
+            else if ["-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe","-LicenseProbe"].contains(where:args.contains){tab=3}
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe"){tab=1}
@@ -361,7 +361,7 @@ struct QueueView:View {
             .confirmationDialog("删除本地文件和下载记录？相册不受影响。",isPresented:Binding(get:{remove != nil},set:{if !$0 {remove=nil}}),titleVisibility:.visible){
                 Button("删除",role:.destructive){if let t=remove{center.remove(t)}}
             }
-        }
+        }.tabRoot(current==nil)
     }
     func row(_ item:Transfer)->some View {
         let compact=listWidth>0 && listWidth<375

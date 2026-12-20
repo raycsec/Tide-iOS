@@ -11,6 +11,11 @@ struct Timeline:View {
     @State private var search=""
     @State private var selection:HistoryEntry.ID?
     @State private var columns:NavigationSplitViewVisibility = .all
+    @Environment(\.horizontalSizeClass) private var horizontalSize
+    private var split:Bool {horizontalSize == .regular && UIDevice.current.userInterfaceIdiom == .pad}
+    private var path:Binding<[HistoryEntry.ID]> {
+        Binding(get:{selection.map{[$0]} ?? []},set:{selection=$0.last})
+    }
     var visible:[HistoryEntry] {
         if search.isEmpty {return groups}
         return groups.filter{$0.record.title.localizedCaseInsensitiveContains(search) || $0.record.site.label.localizedCaseInsensitiveContains(search)}
@@ -31,24 +36,34 @@ struct Timeline:View {
         HistoryItem.remove(entry.record)
         reload()
     }
-    var body:some View {
-        // One stable selection survives reordering and window resizing. SwiftUI
-        // collapses the same sidebar and detail into a stack in compact windows.
-        NavigationSplitView(columnVisibility:$columns) {
-            sidebar.navigationSplitViewColumnWidth(min:300,ideal:350,max:420)
-        } detail: {
-            if let selection,let entry=groups.first(where:{$0.id==selection}) {
-                HistoryDetail(entry:entry,center:center,onSubmit:{
-                    self.selection=nil
-                    onSubmit()
-                },dismissOnSubmit:false)
-                .id(selection)
-            }else{
-                ContentUnavailableView("请选择内容",systemImage:"rectangle.split.2x1")
-                    .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
+    @ViewBuilder private func details(_ id:HistoryEntry.ID?)->some View {
+        if let id,let entry=groups.first(where:{$0.id==id}) {
+            HistoryDetail(entry:entry,center:center,onSubmit:{
+                selection=nil
+                onSubmit()
+            },dismissOnSubmit:false)
+            .id(id)
+        }else{
+            ContentUnavailableView("请选择内容",systemImage:"rectangle.split.2x1")
+                .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
+        }
+    }
+    @ViewBuilder private var navigation:some View {
+        if split {
+            NavigationSplitView(columnVisibility:$columns) {
+                sidebar.navigationSplitViewColumnWidth(min:300,ideal:350,max:420)
+            } detail: {
+                details(selection)
+            }.navigationSplitViewStyle(.balanced)
+        }else{
+            NavigationStack(path:path) {
+                sidebar.navigationDestination(for:HistoryEntry.ID.self){id in details(id)}
             }
         }
-        .navigationSplitViewStyle(.balanced)
+    }
+    var body:some View {
+        navigation
+        .tabRoot(selection==nil)
         .onAppear{reload()}
         .onChange(of:finished){_,_ in refresh()}
         .onChange(of:records.map(\.date)){_,_ in refresh()}
@@ -56,20 +71,22 @@ struct Timeline:View {
         .onChange(of:selection){_,id in if id==nil {columns = .all}}
         #if DEBUG && targetEnvironment(simulator)
         .task(id:groups.first?.id) {
-            if ProcessInfo.processInfo.arguments.contains("-PadHistoryProbe") {
+            let args=ProcessInfo.processInfo.arguments
+            guard !groups.isEmpty,args.contains("-TideUITest") else{return}
+            if args.contains("-PadHistoryProbe") {
                 selection=groups.first?.id
-            }
-        }
-        .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-DetailProbe"))){
-            if let entry=groups.first(where:{$0.files.count>1}) {
-                NavigationStack {HistoryDetail(entry:entry,center:center,onSubmit:{})}
+            }else if args.contains("-DetailProbe") {
+                try? await Task.sleep(for:.milliseconds(450))
+                guard !Task.isCancelled else{return}
+                selection=groups.first(where:{$0.files.count>1})?.id ?? groups.first?.id
+                if await SimulatorProbe.awaitSignal("historyBack") {selection=nil}
             }
         }
         #endif
     }
     private var sidebar:some View {
         let entries=visible
-        return List(selection:$selection) {
+        return List(selection:split ? $selection:nil) {
             ForEach(entries){entry in
                 Section {
                     NavigationLink(value:entry.id) {HistoryRow(entry:entry)}
