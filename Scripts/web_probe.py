@@ -167,7 +167,20 @@ def test(device, bundle):
                     raise RuntimeError("Unexpected retries, key fetch or segment count")
                 print("PASS: two identity keys, one isolated retry, exact DASH ranges, no protected requests", flush=True)
                 time.sleep(13)
-                simctl("io", device, "screenshot", "out/WebGallery.png")
+                # Capture the existing UI. Do not relaunch the fixture or
+                # repeat any downloads if the host's screenshot tool stalls.
+                for attempt in range(2):
+                    try:
+                        simctl("io", device, "screenshot", "out/WebGallery.png")
+                        if Path("out/WebGallery.png").stat().st_size > 84000:
+                            break
+                    except (OSError, subprocess.TimeoutExpired, RuntimeError):
+                        if attempt:
+                            raise
+                    if attempt:
+                        raise RuntimeError("Web preview did not appear in the simulator")
+                    print("Waiting for the simulator screenshot service", flush=True)
+                    time.sleep(3)
             finally:
                 server.shutdown()
     finally:

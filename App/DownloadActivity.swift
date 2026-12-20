@@ -31,6 +31,10 @@ extension ActivityTotals {
     private var members = Set<UUID>()
     private var pending = Set<UUID>()
     private var current: Card?
+    #if DEBUG && targetEnvironment(simulator)
+    var probeCard: Card? { current }
+    private(set) var probeFailure = ""
+    #endif
     private var writing: Task<Void, Never>?
     private var lastState: State?
     private var lastSent = Date.distantPast
@@ -63,9 +67,16 @@ extension ActivityTotals {
         let attributes = TransferAttributes(title: text.isEmpty ? tr("拾流") : text, batchID: batchID)
         let state = State(progress: 0, detail: tr("正在下载"), total: members.count, ended: false,
                           result: .running, completed: 0)
-        current = try? Card.request(attributes: attributes,
-                                    content: ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 1800)),
-                                    pushType: nil)
+        do {
+            current = try Card.request(attributes: attributes,
+                                       content: ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 1800)),
+                                       pushType: nil)
+        } catch {
+            #if DEBUG && targetEnvironment(simulator)
+            probeFailure = String(describing: error).prefix(100).description
+            #endif
+            return
+        }
         lastState = state
         lastSent = .distantPast
     }

@@ -15,9 +15,9 @@ from pathlib import Path
 
 def simctl(*args):
     # CoreSimulator may take tens of seconds to attach to a running app on
-    # a busy host. This deadline only covers the host-side launch command.
+    # a busy host. This deadline only covers the host-side simctl operation.
     # The GET, completion, and cold-start deadlines are measured separately.
-    deadline = 85 if args[0] == "launch" else 30
+    deadline = 85 if args[0] in ("launch", "io") else 30
     result = subprocess.run(["xcrun", "simctl", *args], text=True, capture_output=True, timeout=deadline)
     if result.returncode:
         raise RuntimeError(f"simctl {args[0]} failed ({result.returncode})")

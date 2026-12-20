@@ -122,8 +122,14 @@ if [ "$mode" = "pad" ]; then
   xcrun simctl shutdown "$deviceID" || true
   exit 0
 fi
-shot "$PHONE" zh-Hans light -URLProbe Tide
 data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
+# Run in a fresh foreground app before any other task requests an activity.
+xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -TideUITest -ActivityProbe -AppleLanguages "(zh-Hans)"
+for t in $(seq 1 48); do if [ -f "$data/Documents/activity-test.txt" ]; then break; fi; sleep 1; done
+cat "$data/Documents/activity-test.txt" | tee -a out/Build.txt
+grep -q '^PASS: native Live Activity views' out/Build.txt
+cp "$data/Documents/ActivityLight.png" "$data/Documents/ActivityDark.png" out/
+shot "$PHONE" zh-Hans light -URLProbe Tide
 for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
 grep -q 'PASS: QueueBatch export native PHLivePhoto' out/Build.txt
@@ -134,11 +140,6 @@ shot "$PHONE" zh-Hans dark -QueuePauseProbe DownloadsPaused
 shot "$PHONE" zh-Hans dark -LogsProbe Logs
 shot "$PHONE" zh-Hans light -LogDetailProbe LogDetail
 python3 -u Scripts/web_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
-xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -TideUITest -ActivityProbe -AppleLanguages "(zh-Hans)"
-for t in $(seq 1 48); do if [ -f "$data/Documents/activity-test.txt" ]; then break; fi; sleep 1; done
-cat "$data/Documents/activity-test.txt" | tee -a out/Build.txt
-grep -q '^PASS: native Live Activity views' out/Build.txt
-cp "$data/Documents/ActivityLight.png" "$data/Documents/ActivityDark.png" out/
 if [ "$mode" = "transport" ]; then
   printf '%s' "$background_status" > build/background-status
   exit 0

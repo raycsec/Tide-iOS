@@ -1,6 +1,7 @@
 #if DEBUG && targetEnvironment(simulator)
 import ActivityKit
 import SwiftUI
+import UIKit
 
 /// Render the actual widget views. These are component previews, not screenshots
 /// of SpringBoard. No media, user data, or notification permissions are needed.
@@ -11,6 +12,20 @@ import SwiftUI
         var lines = [String]()
         defer {
             try? (lines.joined(separator: "\n") + "\n").write(to: file, atomically: true, encoding: .utf8)
+        }
+        // SwiftUI can start a view task before the first active scene.
+        // ActivityKit rejects foreground requests during that window.
+        for _ in 0..<180 {
+            if UIApplication.shared.applicationState == .active { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard UIApplication.shared.applicationState == .active,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+              let window = scene.windows.first(where: { $0.isKeyWindow }),
+              let parent = window.rootViewController else {
+            lines.append("FAIL: no foreground window for real widget components")
+            return
         }
         let now = Date()
         let phases: [[TransferAttributes.Phase]] = [
@@ -47,9 +62,29 @@ import SwiftUI
                 .frame(width: 358).padding(16)
                 .background(dark ? Color(white: 0.05) : Color(white: 0.93))
                 .environment(\.colorScheme, dark ? .dark : .light)
-                let renderer = ImageRenderer(content: screen)
-                renderer.scale = 3
-                guard let bytes = renderer.uiImage?.pngData(), bytes.count > 5000 else {
+                // ImageRenderer substitutes a yellow placeholder for UIKit's
+                // progress view. Render the real control in an attached host.
+                let controller = UIHostingController(rootView: screen)
+                controller.safeAreaRegions = []
+                controller.overrideUserInterfaceStyle = dark ? .dark : .light
+                let size = controller.sizeThatFits(in: CGSize(width: 390, height: 740))
+                parent.addChild(controller)
+                controller.view.frame = CGRect(origin: .zero, size: size)
+                parent.view.addSubview(controller.view)
+                controller.didMove(toParent: parent)
+                defer {
+                    controller.willMove(toParent: nil)
+                    controller.view.removeFromSuperview()
+                    controller.removeFromParent()
+                }
+                controller.view.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(450))
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 3
+                let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    controller.view.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
+                }
+                guard let bytes = image.pngData(), bytes.count > 5000 else {
                     lines.append("FAIL: empty Live Activity component render")
                     return
                 }
@@ -71,17 +106,12 @@ import SwiftUI
         var row = Transfer(title: "Sunset", site: .web, asset: Resource(kind: .image, urls: [url]), album: true, retries: 0)
         subject.include(&row)
         subject.start(row.title)
-        typealias Card = Activity<TransferAttributes>
-        var card: Card?
-        for _ in 0..<30 {
-            card = Card.activities.first { $0.attributes.batchID == row.liveBatch }
-            if card != nil { break }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        guard let card else {
-            lines.append("SKIP: simulator did not supply a Live Activity")
+        guard let card = subject.probeCard else {
+            let failure = subject.probeFailure.isEmpty ? "not eligible" : subject.probeFailure
+            lines.append("SKIP: simulator did not supply a Live Activity (\(failure))")
             return
         }
+        lines.append("ActivityKit accepted a foreground request")
         row.phase = .running
         row.progress = 0.60
         subject.changed(row, rows: [row])
