@@ -26,8 +26,6 @@
 "网页登录" = "Sign in";
 "清除此平台登录状态" = "Clear session";
 "平台账号" = "Accounts";
-"在平台官方网页完成登录，点「完成」同步到主应用。长按平台可清除会话。登录状态不代表拥有所有画质权限。分享扩展独立运行。" = "Sign in on the official site and tap Done. Touch and hold to sign out. Availability varies by account. The share extension has a separate session.";
-"仅下载你有权保存的内容。后台传输由 iOS 调度，强制退出会中止传输。下载记录保留本机原件，删除记录可释放空间。" = "Only save content you are allowed to download. iOS manages background transfers. Force quitting stops them. Remove local files from Downloads to free up space.";
 "设置" = "Settings";
 "取消" = "Cancel";
 "完成" = "Done";
@@ -92,7 +90,6 @@
 "取消选择" = "Deselect";
 "选择视频" = "Select video";
 "播放" = "Play";
-"分轨视频预览不含声音，保存时合并音轨。" = "This preview is silent. The audio track is merged when saving.";
 "文案" = "Caption";
 "标题和正文" = "Title and text";
 "仅标题" = "Title only";
@@ -221,3 +218,18 @@
 "正在缓存预览…" = "Buffering preview…";
 "正在载入视频…" = "Loading video…";
 "预览失败，请切换清晰度或重新解析。" = "Try another quality or refresh the source.";
+"储存空间" = "Storage";
+"应用占用" = "Storage used";
+"设备可用空间 %@" = "%@ available on device";
+"应用程序" = "App";
+"下载文件" = "Downloaded files";
+"图片与视频缓存" = "Photo & video cache";
+"网络缓存" = "Network cache";
+"历史与其他数据" = "History & other data";
+"清除缓存" = "Clear cache";
+"清除缓存？" = "Clear cache?";
+"仅清除缩略图、实况预览、临时视频和网络缓存。保留相册、下载文件、历史记录和登录状态。" = "Removes thumbnails, Live Photo previews, temporary videos and network cache. Your photos, downloads, history and sessions stay intact.";
+"可清理缓存" = "Clearable cache";
+"正在统计…" = "Calculating…";
+"已释放 %@" = "Freed %@";
+"登录后点「完成」同步，长按平台可清除登录状态。" = "Tap Done after signing in. Touch and hold a platform to sign out.";

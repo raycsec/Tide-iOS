@@ -32,6 +32,9 @@ struct Settings:View {
                         }
                     }
                 }
+                Section {
+                    NavigationLink {StorageView()} label:{Label("储存空间",systemImage:"internaldrive")}
+                }
                 Section("常用") {
                     Toggle("剪贴板识别",isOn:$clip)
                     Toggle("保存到相册",isOn:$album)
@@ -54,12 +57,19 @@ struct Settings:View {
                             HStack{SiteBadge(site:site);Text(site.label).foregroundStyle(.primary);Spacer();Text((accounts[site] ?? .checking).text).font(.subheadline).foregroundStyle(accounts[site] == .signedIn ? Color.green:accounts[site] == .expired ? Color.orange:Color.secondary);Image(systemName:"chevron.right").font(.caption)}
                         }.contextMenu{Button("清除此平台登录状态",role:.destructive){clear(site)}}
                     }
-                } header:{Text("平台账号")} footer:{Text("在平台官方网页完成登录，点「完成」同步到主应用。长按平台可清除会话。登录状态不代表拥有所有画质权限。分享扩展独立运行。")}
-                Section {Text("仅下载你有权保存的内容。后台传输由 iOS 调度，强制退出会中止传输。下载记录保留本机原件，删除记录可释放空间。").font(.footnote).foregroundStyle(.secondary)}
+                } header:{Text("平台账号")}
+                Section {
+                    Text("登录后点「完成」同步，长按平台可清除登录状态。").font(.footnote).foregroundStyle(.secondary).padding(.vertical,4)
+                }
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("设置")
             .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {login=nil}})){
                 if let s=login {Browser(site:s){sync(s)}}
             }.task(id:checkID){await validate()}
+            #if DEBUG && targetEnvironment(simulator)
+            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-StorageProbe"))){
+                NavigationStack {StorageView()}
+            }
+            #endif
             .onChange(of:phase){_,new in if new == .active && login==nil {refresh()}}
             .refreshable{await validate()}
         }

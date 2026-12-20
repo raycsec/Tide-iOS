@@ -17,10 +17,11 @@ struct Timeline:View {
         NavigationStack {
             List {
                 ForEach(visible){entry in
+                    Section {
                     NavigationLink {
                         HistoryDetail(entry:entry,center:center,onSubmit:onSubmit)
                     } label:{ HistoryRow(entry:entry) }
-                    .swipeActions {
+                    .swipeActions(edge:.trailing,allowsFullSwipe:true) {
                         Button("删除记录",systemImage:"trash",role:.destructive){
                             HistoryItem.remove(entry.record)
                             records=HistoryItem.load();refresh()
@@ -34,8 +35,9 @@ struct Timeline:View {
                             HistoryItem.remove(entry.record);records=HistoryItem.load();refresh()
                         }
                     }
+                    }
                 }
-            }.listStyle(.insetGrouped).navigationTitle("历史")
+            }.listStyle(.insetGrouped).listSectionSpacing(12).navigationTitle("历史")
             .searchable(text:$search,prompt:"搜索标题或平台")
             .overlay{
                 if groups.isEmpty {ContentUnavailableView("暂无记录",systemImage:"clock")}
@@ -45,6 +47,13 @@ struct Timeline:View {
             .onAppear{refresh()}
             .onChange(of:finished){_,_ in refresh()}
             .onChange(of:records.map(\.date)){_,_ in refresh()}
+            #if DEBUG && targetEnvironment(simulator)
+            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-DetailProbe"))){
+                if let entry=groups.first(where:{$0.files.count>1}) {
+                    NavigationStack {HistoryDetail(entry:entry,center:center,onSubmit:{})}
+                }
+            }
+            #endif
         }
     }
 }

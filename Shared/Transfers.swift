@@ -337,6 +337,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         var t=item
         t.phase = .cancelled;t.message=tr("已停止");put(t)
         stopTasks(item)
+        clearParts(item)
     }
     func remove(_ item:Transfer){
         guard !item.active else{return}

@@ -131,7 +131,7 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
                 guard let u=resource.urls.first else{throw Problem("视频无法读取。")}
                 if local {source=AVURLAsset(url:u)}
                 else if buffer {
-                    let dir=URL.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+                    let dir=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
                     scratch=dir
                     try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
                     let movie=dir.appendingPathComponent("preview.mp4")

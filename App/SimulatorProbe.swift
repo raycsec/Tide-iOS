@@ -69,6 +69,15 @@ import CoreImage
             if await RecordCoverStore.shared.image(for:movieRecord) != nil {lines.append("Local video thumbnail ready")}
             let joined=HistoryEntry.joined(records:[HistoryItem(example())],transfers:[item,item,movieRecord])
             if joined.count==1 && joined[0].files.count==2 {lines.append("PASS: history and downloads joined, duplicate hidden")}
+            HistoryItem.record(example())
+            let simulated=HistoryItem.load()
+            await LocalStorage.clear()
+            if !simulated.isEmpty && simulated.map(\.id)==HistoryItem.load().map(\.id)
+                && FileManager.default.fileExists(atPath:item.primary.path)
+                && FileManager.default.fileExists(atPath:movieRecord.primary.path)
+                && !FileManager.default.fileExists(atPath:movieRecord.file("thumbnail.png").path){
+                lines.append("PASS: clear cache kept history, JPEG and movie")
+            }
             queue.reload()
         } catch {lines.append("Pair error "+String(describing:error))}
         for _ in 0..<40 {

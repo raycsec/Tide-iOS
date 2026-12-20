@@ -41,6 +41,8 @@ shot "$PHONE" zh-Hans light -PreviewProbe Preview
 shot "$PHONE" zh-Hans dark -FormatsProbe Formats
 shot "$PHONE" zh-Hans light -HistoryProbe History
 shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
+shot "$PHONE" zh-Hans dark -DetailProbe Detail
+shot "$PHONE" zh-Hans light -StorageProbe Storage
 shot "$PHONE" en dark -ConfigProbe Settings
 xcrun simctl shutdown "$PHONE" || true
 boot "$DUO"

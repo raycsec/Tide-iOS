@@ -48,13 +48,22 @@ actor PairCache {
         if !backlog.isEmpty {backlog.removeFirst().resume()}
         else {inUse-=1}
     }
-    private func prune() {
+    func purge(){prune(all:true)}
+    func trim(){prune()}
+    private func prune(all:Bool=false) {
         let fm=FileManager.default
         let urls=(try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
         let now=Date()
-        for u in urls {
-            let date=(try? u.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if now.timeIntervalSince(date)>24*3600 {try? fm.removeItem(at:u)}
+        let dirs=urls.map{($0,(try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast)}
+        var budget=256*1024*1024
+        for (u,date) in dirs.sorted(by:{$0.1>$1.1}) {
+            guard flights[u.lastPathComponent]==nil,u.lastPathComponent.count==64 else{continue}
+            let size=["paired.mov","still.jpg"].reduce(0){total,name in
+                total+((try? u.appendingPathComponent(name).resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)
+            }
+            if all || now.timeIntervalSince(date)>24*3600 || size>budget || size==0 {
+                try? fm.removeItem(at:u)
+            } else {budget-=size}
         }
     }
     private static func get(_ urls:[URL],site:Site,to file:URL) async throws {
@@ -105,6 +114,7 @@ actor PairCache {
         flights[key]=job
         let pair=await job.value
         flights[key]=nil
+        if flights.isEmpty {prune()}
         return pair
     }
 }

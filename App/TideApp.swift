@@ -91,6 +91,7 @@ struct Root:View {
         }
         .alert("无法接收任务",isPresented:Binding(get:{!importError.isEmpty},set:{if !$0 {importError=""}})){}message:{Text(importError)}
         .onReceive(incoming.$url){u in if let u=u{incoming.url=nil;open(u.absoluteString)}}
+        .task{await LocalStorage.maintain()}
         .onChange(of:phase,initial:true){_,now in
             if now == .active {center.reload();history=HistoryItem.load();readPasteboard()}
         }
@@ -118,7 +119,9 @@ struct Root:View {
             }
             else if args.contains("-HistoryProbe"){tab=2}
             else if args.contains("-ConfigProbe"){tab=3}
+            else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe"){tab=1}
+            else if args.contains("-DetailProbe"){tab=2}
             else if args.contains("-URLProbe"){await SimulatorProbe.run()}
         }
         #endif
@@ -266,6 +269,9 @@ struct QueueView:View {
     @State private var remove:Transfer?
     @State private var completed=[Transfer]()
     @State private var current:Transfer?
+    private var recordStamp:[String] {
+        center.rows.filter{!$0.active}.map{$0.generation.uuidString+$0.phase.rawValue}
+    }
     var body:some View {
         NavigationStack {
             List {
@@ -277,8 +283,8 @@ struct QueueView:View {
                 }
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("下载")
             .overlay{if center.rows.isEmpty {ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))}}
-            .onReceive(center.$rows.map{$0.filter{!$0.active}}.removeDuplicates(by:{$0.map(\.generation)==$1.map(\.generation) && $0.map(\.phase)==$1.map(\.phase)})){
-                completed=Transfer.deduplicated($0)
+            .onChange(of:recordStamp,initial:true){_,_ in
+                completed=Transfer.deduplicated(center.rows.filter{!$0.active})
             }
             .sheet(item:$current){ t in NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})} }
             .refreshable{center.reload()}

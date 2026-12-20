@@ -59,6 +59,11 @@ actor ImagePipeline {
         config.timeoutIntervalForRequest=12
         network=URLSession(configuration:config)
     }
+    func purge(){
+        cache.removeAllObjects()
+        for t in flights.values {t.cancel()}
+        flights.removeAll()
+    }
     func cached(_ url:URL,pixels:Int)->UIImage? {
         cache.object(forKey:(url.absoluteString+"#"+String(pixels)) as NSString)
     }

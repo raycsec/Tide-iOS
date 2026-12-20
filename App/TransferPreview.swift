@@ -7,6 +7,7 @@ actor RecordCoverStore {
     private var work=[UUID:Task<UIImage?,Never>]()
     private let memory=NSCache<NSUUID,UIImage>()
     init(){memory.totalCostLimit=18*1024*1024}
+    func purge(){memory.removeAllObjects()}
     private func remember(_ image:UIImage,id:UUID){
         memory.setObject(image,forKey:id as NSUUID,cost:Int(image.size.width*image.size.height*4))
     }
