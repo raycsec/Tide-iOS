@@ -12,7 +12,7 @@ enum Site:String, Codable, CaseIterable {
         let host=u.host?.lowercased() ?? ""
         func isHost(_ d:String)->Bool { host==d || host.hasSuffix("."+d) }
         if isHost("youtube.com") || isHost("youtu.be") || isHost("youtube-nocookie.com") {return .youtube}
-        if isHost("xiaohongshu.com") || isHost("xhslink.com") {return .red}
+        if isHost("xiaohongshu.com") || isHost("rednote.com") || isHost("xhslink.com") {return .red}
         if isHost("bilibili.com") || isHost("b23.tv") || isHost("bili2233.cn") {return .bili}
         if isHost("douyin.com") || isHost("iesdouyin.com") {return .douyin}
         if isHost("weibo.com") || isHost("weibo.cn") {return .weibo}
@@ -59,7 +59,8 @@ struct Resource: Codable, Identifiable, Hashable {
     }
     var fpsLabel:String {
         guard let fps=fps,fps.isFinite,fps>0 else{return ""}
-        return String(format:fps.rounded()==fps ? "%.0f fps":"%.2f fps",fps)
+        let precise=String(format:"%.3f",locale:Locale(identifier:"en_US_POSIX"),fps)
+        return precise.replacingOccurrences(of:#"\.?0+$"#,with:"",options:.regularExpression)+" fps"
     }
     var thumb:URL? {preview ?? (kind == .image ? urls.first : nil)}
 }
@@ -113,11 +114,42 @@ extension Dictionary where Key==String,Value==Any {
     func rows(_ k:String)->[Object] {self[k] as? [Object] ?? []}
     func urls(_ k:String="url_list")->[URL] {(self[k] as? [String] ?? []).compactMap{$0.address}}
 }
+enum RetryPolicy {
+    static let limit=9
+    static func count(_ value:Int)->Int {min(limit,max(0,value))}
+}
+enum VideoProfile {
+    static let limits=[0,8640,6480,5400,4320,3240,2880,2160,1440,1080,720,480,360]
+    static func label(_ n:Int)->String {
+        if n==0 {return "AUTO"}
+        let name=[8640:"16K",6480:"12K",5400:"10K",4320:"8K",3240:"6K",2880:"5K",2160:"4K"]
+        return (name[n].map{$0+" · "} ?? "")+String(n)+"p"
+    }
+    static func higher(_ a:Resource,_ b:Resource)->Bool {
+        let ap=Int64(a.w)*Int64(a.h),bp=Int64(b.w)*Int64(b.h)
+        if ap != bp {return ap>bp}
+        if (a.fps ?? 0) != (b.fps ?? 0){return (a.fps ?? 0)>(b.fps ?? 0)}
+        return a.rate>b.rate
+    }
+    static func index(_ list:[Resource],limit:Int)->Int? {
+        guard !list.isEmpty else{return nil}
+        let known=list.indices.filter{list[$0].w>0 && list[$0].h>0}
+        let all=known.isEmpty ? Array(list.indices):known
+        var pool=all
+        if limit>0 && !known.isEmpty {
+            let eligible=known.filter{min(list[$0].w,list[$0].h)<=limit}
+            if let minimum=known.map({min(list[$0].w,list[$0].h)}).min(),eligible.isEmpty {
+                pool=known.filter{min(list[$0].w,list[$0].h)==minimum}
+            } else {pool=eligible}
+        }
+        return pool.min{higher(list[$0],list[$1])}
+    }
+}
 enum Resolver {
     static let mobile="Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     static let desktop="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
     static func link(_ text:String)->URL? {
-        let input=String(text.prefix(65536)).replacingOccurrences(of:#"(?i)(?<![a-z0-9_./:@-])((?:(?:www|m)\.)?(?:youtube\.com|youtu\.be|xhslink\.com|xiaohongshu\.com|bilibili\.com|b23\.tv|douyin\.com|v\.douyin\.com|weibo\.com)/)"#,with:"https://$1",options:.regularExpression)
+        let input=String(text.prefix(65536)).replacingOccurrences(of:#"(?i)(?<![a-z0-9_./:@-])((?:(?:www|m)\.)?(?:youtube\.com|youtu\.be|xhslink\.com|xiaohongshu\.com|rednote\.com|bilibili\.com|b23\.tv|douyin\.com|v\.douyin\.com|weibo\.com)/)"#,with:"https://$1",options:.regularExpression)
         let links=input.hits(#"(?i)(https?://[a-z0-9._~-]+(?::\d+)?(?:/[a-z0-9_./?%&=+#~:@!$*'()-]*)?)"#)
             .compactMap{$0.trimmingCharacters(in:CharacterSet(charactersIn:".!')")).address}
         return links.first{Site.detect($0) != .web} ?? links.first
@@ -125,7 +157,9 @@ enum Resolver {
     static func request(_ u:URL,site:Site)->URLRequest {
         var r=URLRequest(url:u,timeoutInterval:20)
         r.setValue((site == .bili || site == .youtube) ? desktop:mobile,forHTTPHeaderField:"User-Agent")
-        if let ref=site.ref {r.setValue(ref,forHTTPHeaderField:"Referer")}
+        if site == .red,let host=u.host?.lowercased(),host=="rednote.com" || host.hasSuffix(".rednote.com"){
+            r.setValue("https://www.rednote.com/",forHTTPHeaderField:"Referer")
+        } else if let ref=site.ref {r.setValue(ref,forHTTPHeaderField:"Referer")}
         return r
     }
     struct Page {
@@ -154,24 +188,20 @@ enum Resolver {
         if [.red,.bili,.douyin,.weibo].contains(site){await WebSessions.shared.synchronize(site)}
         #endif
         var last:Error=Problem("无法解析此链接。")
-        for i in 0...max(0,min(3,retries)) {
+        let allowed=RetryPolicy.count(retries)
+        for i in 0...allowed {
             try Task.checkCancellation()
             do {
                 var post=try await load(u)
                 post.images=post.images.filter{!$0.urls.isEmpty}
-                post.videos=post.videos.filter{!$0.urls.isEmpty}.sorted{
-                    let a=$0.w*$0.h,b=$1.w*$1.h
-                    if a != b {return a>b}
-                    if ($0.fps ?? 0) != ($1.fps ?? 0) {return ($0.fps ?? 0)>($1.fps ?? 0)}
-                    return $0.rate>$1.rate
-                }
+                post.videos=post.videos.filter{!$0.urls.isEmpty}.sorted(by:VideoProfile.higher)
                 guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty || post.warning != nil else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
                 if post.title.isEmpty {post.title=String(post.text.prefix(36))}
                 if post.title.isEmpty {post.title=post.site.label+tr("作品")}
                 return post
             } catch {
                 last=error
-                if i<retries {try await Task.sleep(nanoseconds:UInt64(i+1)*350_000_000)}
+                if i<allowed {try await Task.sleep(nanoseconds:UInt64(i+1)*350_000_000)}
             }
         }
         throw last
@@ -297,7 +327,7 @@ enum Resolver {
             for row in list as? [Object] ?? [] {
                 let urls=([row.str("masterUrl").address].compactMap{$0}+row.urls("backupUrls")).filter{$0.pathExtension != "m3u8"}
                 SizeHeader.record(urls.first,metadata:row)
-                if !urls.isEmpty {p.videos.append(Resource(kind:.video,urls:urls,preview:p.cover,w:row.num("width"),h:row.num("height"),rate:row.num("videoBitrate"),fps:row.frames,codec:row.encoding))}
+                if !urls.isEmpty {p.videos.append(Resource(kind:.video,urls:urls,preview:p.cover,w:row.num("width"),h:row.num("height"),rate:row.num("videoBitrate"),fps:row.frames ?? video.frames,codec:row.encoding))}
             }
         }
         let orig=video.obj("consumer").str("originVideoKey")
@@ -330,7 +360,7 @@ enum Resolver {
             SizeHeader.record(urls.first,metadata:a)
             SizeHeader.record(urls.first,metadata:stream)
             if let url=urls.first,seen.insert(url).inserted {
-                p.videos.append(Resource(kind:.video,urls:urls,preview:cover,w:a.num("width")>0 ? a.num("width"):v.num("width"),h:a.num("height")>0 ? a.num("height"):v.num("height"),rate:stream.num("bit_rate"),fps:stream.frames ?? v.frames,codec:stream.encoding,tag:stream.str("gear_name")))
+                p.videos.append(Resource(kind:.video,urls:urls,preview:cover,w:a.num("width")>0 ? a.num("width"):v.num("width"),h:a.num("height")>0 ? a.num("height"):v.num("height"),rate:stream.num("bit_rate"),fps:stream.frames ?? a.frames ?? v.frames,codec:stream.encoding,tag:stream.str("gear_name")))
             }
         }
         if p.images.isEmpty,let c=cover {p.images=[Resource(kind:.image,urls:[c],tag:"封面")]}
@@ -363,7 +393,7 @@ enum Resolver {
         let info=d.obj("page_info"),media=info.obj("media_info")
         for k in ["mp4_1080p_mp4","mp4_720p_mp4","stream_url_hd","stream_url"] {
             if let u=media.str(k).address,!p.videos.contains(where:{$0.urls.first==u}){
-                p.videos.append(Resource(kind:.video,urls:[u],preview:info.obj("page_pic").str("url").address,tag:k.contains("1080") ? "1080p":k.contains("720") ? "720p":k.contains("hd") ? "高清":"标清"))
+                p.videos.append(Resource(kind:.video,urls:[u],preview:info.obj("page_pic").str("url").address,w:media.num("width"),h:media.num("height"),fps:media.frames,tag:k.contains("1080") ? "1080p":k.contains("720") ? "720p":k.contains("hd") ? "高清":"标清"))
             }
         }
         return p
@@ -432,7 +462,7 @@ enum Resolver {
         }
         if play.rows("durl").count==1,let v=play.rows("durl").first,!sources(v).isEmpty {
             let size=info.obj("dimension")
-            p.videos.append(Resource(kind:.video,urls:sources(v),preview:cover,w:size.num("width"),h:size.num("height"),tag:"MP4"))
+            p.videos.append(Resource(kind:.video,urls:sources(v),preview:cover,w:size.num("width"),h:size.num("height"),fps:v.frames ?? play.frames,tag:"MP4"))
         }
         return p
     }
@@ -455,7 +485,7 @@ enum Resolver {
         let urls=(tags["og:video:secure_url"] ?? [])+(tags["og:video"] ?? [])+(tags["og:video:url"] ?? [])+src
         for a in urls {
             if let u=target(a),seen.insert(u).inserted,["mp4","mov","m4v"].contains(u.pathExtension.lowercased()) || tags["og:video:type"]?.first=="video/mp4" {
-                p.videos.append(Resource(kind:.video,urls:[u],preview:p.cover,tag:"MP4"))
+                p.videos.append(Resource(kind:.video,urls:[u],preview:p.cover,w:Int(tags["og:video:width"]?.first ?? "") ?? 0,h:Int(tags["og:video:height"]?.first ?? "") ?? 0,fps:tags["og:video:fps"]?.first.flatMap{Object(dictionaryLiteral:("fps",$0)).frames},tag:"MP4"))
             }
         }
         return p

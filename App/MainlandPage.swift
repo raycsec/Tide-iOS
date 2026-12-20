@@ -2,12 +2,12 @@ import SwiftUI
 import WebKit
 import Combine
 
-/// Use the domestic website's own sign-in UI and website data store. The page
+/// Use the official website's own sign-in UI and website data store. The page
 /// check returns one status only. It never reads form fields or returns an ID.
-@MainActor final class MainlandPage:NSObject,ObservableObject,WKNavigationDelegate {
+@MainActor final class RedPage:NSObject,ObservableObject,WKNavigationDelegate {
     let view:WKWebView
     @Published private(set) var status:AccountState = .checking
-    @Published private(set) var host=MainlandSite.entry.host ?? ""
+    @Published private(set) var host=RedSite.entry.host ?? ""
     @Published private(set) var saving=false
     private var committed=false
     private var navigationID=0
@@ -27,8 +27,8 @@ import Combine
     func start(){
         navigationID+=1
         failure=nil;committed=false;status = .checking
-        var request=URLRequest(url:MainlandSite.entry,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:12)
-        request.setValue("zh-CN,zh;q=0.9",forHTTPHeaderField:"Accept-Language")
+        var request=URLRequest(url:RedSite.entry,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:12)
+        if RedSite.entry==RedSite.domestic {request.setValue("zh-CN,zh;q=0.9",forHTTPHeaderField:"Accept-Language")}
         view.load(request)
     }
     func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,
@@ -38,10 +38,8 @@ import Combine
             decisionHandler(["https","about","data","blob"].contains(u.scheme ?? "") ? .allow:.cancel)
             return
         }
-        let h=u.host?.lowercased() ?? ""
-        guard u.scheme=="https",u.user==nil,u.password==nil,u.port==nil || u.port==443,
-              h=="xiaohongshu.com" || h.hasSuffix(".xiaohongshu.com") else{
-            if h=="rednote.com" || h.hasSuffix(".rednote.com"){failure = .mainlandOnly}
+        guard RedSite.permits(u) else {
+            if u.scheme=="https" {failure = .foreignHost}
             decisionHandler(.cancel);return
         }
         if action.targetFrame==nil {decisionHandler(.cancel);webView.load(action.request);return}
@@ -65,7 +63,7 @@ import Combine
     // the guest identity issued on first visit must never count as sign-in.
     static let script = #"""
     (() => {
-        if (!['https://www.xiaohongshu.com','https://xiaohongshu.com'].includes(location.origin)) return 'unknown';
+        if (!['https://www.xiaohongshu.com','https://xiaohongshu.com','https://www.rednote.com','https://rednote.com'].includes(location.origin)) return 'unknown';
         const visible = el => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
         const shown = selector => Array.from(document.querySelectorAll(selector)).some(visible);
         if (/\/(captcha|website-login\/verify|security\/verify)(\/|$)/.test(location.pathname) ||
@@ -75,25 +73,29 @@ import Combine
             if (!visible(a) || a.origin !== location.origin || !/^\/user\/profile\/[a-z0-9_-]{6,}\/?$/i.test(a.pathname)) return false;
             return !!a.querySelector('img, .avatar') || /^(我|我的|个人中心|個人中心|Me|Profile)$/i.test(a.textContent.trim());
         });
-        const user = window.__INITIAL_STATE__?.user;
-        const info = user?.userInfo;
-        const identified = [info?.userId,info?.user_id,info?.redId].some(v =>
+        const read = v => v?.__v_isRef === true ? (v.value ?? v._value) : v;
+        const user = read(window.__INITIAL_STATE__?.user);
+        const info = read(user?.userInfo);
+        const loggedIn = read(user?.loggedIn);
+        const guest = read(info?.guest);
+        const identified = [info?.userId,info?.user_id,info?.redId].map(read).some(v =>
             (typeof v === 'string' || typeof v === 'number') && !/^(0|null|undefined)?$/i.test(String(v).trim()));
         if (Array.from(document.querySelectorAll('.side-bar button, header button, .side-bar .login-btn')).some(b =>
             visible(b) && /^(登录|登入|登錄|Log in|Sign in)$/i.test(b.textContent.trim()))) return 'guest';
+        if (guest === true && !mine) return 'guest';
         if (mine || shown('.side-bar .user.side-bar-component img, .side-bar .user.side-bar-component .avatar')) return 'member';
-        if (user?.loggedIn === true && identified && info?.guest !== true) return 'member';
-        return user?.loggedIn === false || info?.guest === true ? 'guest' : 'unknown';
+        if (loggedIn === true && identified && guest !== true) return 'member';
+        return loggedIn === false || guest === true ? 'guest' : 'unknown';
     })()
     """#
     private func sample()async->AccountState {
         if let failure {return failure}
         guard committed,let url=view.url else{return .checking}
-        guard MainlandSite.accepts(url) else{return .challenge}
+        guard RedSite.accepts(url) else{return .challenge}
         let revision=navigationID
         let signal=try? await view.evaluateJavaScript(Self.script)
         guard revision==navigationID,view.url==url else{return .checking}
-        return MainlandSite.result(signal as? String ?? "",at:url)
+        return RedSite.result(signal as? String ?? "",at:url)
     }
     func watch()async{
         if view.url==nil {start()}
@@ -116,14 +118,17 @@ import Combine
             guard !Task.isCancelled else{return false}
             if now == .signedIn {
                 let revision=navigationID
-                let synced=await WebSessions.shared.accept(.red)
-                if synced && revision==navigationID && !Task.isCancelled {
-                    status = .signedIn;Self.verified = .now;return true
+                guard let url=view.url,RedSite.accepts(url) else{return false}
+                let synced=await WebSessions.shared.acceptRed(at:url)
+                if (synced == .signedIn || synced == .webOnly),await sample() == .signedIn,
+                   revision==navigationID,view.url==url,!Task.isCancelled {
+                    WebSessions.shared.confirmRed(at:url)
+                    status=synced;Self.verified = synced == .signedIn ? .now:nil;return true
                 }
                 if !Task.isCancelled {WebSessions.shared.pause(.red);status = .syncPending}
                 return false
             }
-            if now == .challenge || now == .networkError || now == .mainlandOnly {status=now;return false}
+            if now == .challenge || now == .networkError || now == .foreignHost {status=now;return false}
             status=now
             try? await Task.sleep(for:.milliseconds(350))
         }
@@ -135,8 +140,8 @@ import Combine
         let sessions=WebSessions.shared
         guard sessions.mayValidate(.red) else{return .offline}
         if !force,let verified,verified.duration(to:.now) < Duration.seconds(45),
-           await sessions.mainlandSynced(){return .signedIn}
-        let page=MainlandPage()
+           await sessions.redSynced(at:RedSite.entry){return .signedIn}
+        let page=RedPage()
         page.start()
         defer {page.view.stopLoading()}
         var guests=0
@@ -147,14 +152,16 @@ import Combine
             guard !Task.isCancelled,sessions.mayValidate(.red) else{return .offline}
             switch value {
             case .signedIn:
+                guard let url=page.view.url,RedSite.accepts(url),sessions.mayValidate(.red) else{return .confirmWeb}
+                RedSite.record(url)
                 await sessions.synchronize(.red)
-                guard await sessions.mainlandSynced() else{return .syncPending}
+                guard await sessions.redSynced(at:url) else{return .webOnly}
                 verified = .now
                 return .signedIn
             case .guest:
                 guests = page.view.isLoading ? 0 : guests+1
                 if guests>=5 {invalidate();return .guest}
-            case .mainlandOnly,.networkError,.challenge:invalidate();return value
+            case .foreignHost,.networkError,.challenge:invalidate();return value
             default:guests=0
             }
         }
@@ -164,24 +171,24 @@ import Combine
     }
 }
 
-private struct MainlandWebView:UIViewRepresentable {
-    let page:MainlandPage
+private struct RedWebView:UIViewRepresentable {
+    let page:RedPage
     func makeUIView(context:Context)->WKWebView {page.view}
     func updateUIView(_ view:WKWebView,context:Context){}
     static func dismantleUIView(_ view:WKWebView,coordinator:()){view.stopLoading()}
 }
 
-struct MainlandLoginView:View {
-    @StateObject private var page=MainlandPage()
+struct RedLoginView:View {
+    @StateObject private var page=RedPage()
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var confirmation:Task<Void,Never>?
-    let completed:()->Void
+    let completed:(AccountState)->Void
     var body:some View {
         NavigationStack {
             VStack(spacing:0){
                 HStack(spacing:10){
-                    Text("中国大陆 +86").foregroundStyle(.secondary)
+                    Text(RedSite.label(page.view.url ?? RedSite.entry)).foregroundStyle(.secondary)
                     Spacer()
                     if page.saving || page.status == .checking {ProgressView().controlSize(.small)}
                     Text(page.status.text).foregroundStyle(page.status == .signedIn ? Color.green:Color.primary)
@@ -189,14 +196,14 @@ struct MainlandLoginView:View {
                         .accessibilityLabel("重新加载").disabled(page.saving)
                 }.font(.subheadline).padding(.horizontal).padding(.vertical,10)
                 Divider()
-                MainlandWebView(page:page)
+                RedWebView(page:page)
             }
             .navigationTitle(page.host).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction){Button("取消"){dismiss()}.disabled(page.saving)}
                 ToolbarItem(placement:.confirmationAction){
                     Button("完成"){
-                        confirmation=Task {if await page.confirm(),!Task.isCancelled {completed()}}
+                        confirmation=Task {if await page.confirm(),!Task.isCancelled {completed(page.status)}}
                     }.disabled(page.saving)
                 }
             }

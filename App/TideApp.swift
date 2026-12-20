@@ -24,15 +24,6 @@ struct TideApp:App {
         }
     }
 }
-struct ImportLink:AppIntent {
-    static var title:LocalizedStringResource="用拾流打开链接"
-    static var openAppWhenRun:Bool=true
-    @Parameter(title:"分享内容") var link:String
-    @MainActor func perform() async throws -> some IntentResult {
-        if let url=Resolver.link(link){Incoming.shared.url=url}
-        return .result()
-    }
-}
 @MainActor final class Incoming:ObservableObject {
     static let shared=Incoming()
     @Published var url:URL?
@@ -57,9 +48,6 @@ struct Root:View {
     @State private var lastChange = -1
     @State private var lookup:Task<Void,Never>?
     @State private var clipTask:Task<Void,Never>?
-    @AppStorage("liveImport",store:Space.defaults) private var liveImport=false
-    @State private var pending:LiveImport?
-    @State private var importError=""
     @FocusState private var focused:Bool
     var body:some View {
         TabView(selection:$tab) {
@@ -83,15 +71,7 @@ struct Root:View {
         .onOpenURL {url in
             route(url)
         }
-        .alert("允许自动保存实况？",isPresented:Binding(get:{pending != nil},set:{if !$0 {pending=nil}}),presenting:pending){task in
-            Button("允许并保存"){liveImport=true;accept(task)}
-            Button("仅本次"){accept(task)}
-            Button("取消",role:.cancel){}
-        }message:{task in
-            Text("这次共 \(task.items.count) 项。允许后，快捷指令或其他应用可通过拾流链接提交小红书实况任务。可在设置中关闭。")
-        }
-        .alert("无法接收任务",isPresented:Binding(get:{!importError.isEmpty},set:{if !$0 {importError=""}})){}message:{Text(importError)}
-        .onReceive(incoming.$url){u in if let u=u{incoming.url=nil;open(u.absoluteString)}}
+        .onReceive(incoming.$url){u in if let u=u{incoming.url=nil;selected=nil;open(u.absoluteString)}}
         .task{await LocalStorage.maintain()}
         .onChange(of:phase,initial:true){_,now in
             if now == .active {WebSessions.shared.begin();center.reload();history=HistoryItem.load();readPasteboard()}
@@ -112,10 +92,12 @@ struct Root:View {
             else if args.contains("-PreviewProbe"){selected=sample}
             else if args.contains("-FormatsProbe"){
                 let cover=sample.cover
-                sample.videos=[30,60,120].map{fps in
-                    let url=URL(string:"https://media.example.org/debug-\(fps).mp4")!
-                    SizeHeader.record(url,metadata:["contentLength":fps*427000])
-                    return Resource(kind:.video,urls:[url],preview:cover,w:1920,h:1080,rate:fps*110000,fps:Double(fps),codec:"HEVC")
+                let specs:[(Int,Int,Double)]=[(15360,8640,50),(3840,2160,60000.0/1001),(3840,2160,50),(1920,1080,30000.0/1001),(1920,1080,24000.0/1001),(1080,1920,25)]
+                sample.videos=specs.enumerated().map{index,spec in
+                    let url=URL(string:"https://media.example.org/debug-\(index).mp4")!
+                    let rate=[88000000,26600000,22500000,9900000,7200000,5200000][index]
+                    SizeHeader.record(url,metadata:["contentLength":rate*10])
+                    return Resource(kind:.video,urls:[url],preview:cover,w:spec.0,h:spec.1,rate:rate,fps:spec.2,codec:"HEVC")
                 }
                 selected=sample
             }
@@ -214,27 +196,8 @@ struct Root:View {
     func route(_ url:URL){
         let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
         if url.host=="downloads" {selected=nil;tab=1;return}
-        if url.host=="live",let raw=args.first(where:{$0.name=="job"})?.value {
-            do {
-                let task=try LiveImport.parse(raw)
-                selected=nil
-                if liveImport {accept(task)} else {pending=task}
-            } catch {importError=error.localizedDescription}
-            return
-        }
+        guard url.scheme=="tide",url.host=="download" else{return}
         if let text=args.first(where:{$0.name=="url" || $0.name=="text"})?.value {open(text)}
-    }
-    func accept(_ task:LiveImport){
-        pending=nil
-        Task {
-            do {
-                let assets=try task.assets()
-                _=await Library.prepare()
-                let post=Post(source:URL(string:"https://www.xiaohongshu.com/")!,site:.red,title:task.title.isEmpty ? tr("小红书实况"):task.title)
-                _=center.enqueue(assets,post:post,album:true,retries:task.retries)
-                tab=1
-            } catch {importError=error.localizedDescription}
-        }
     }
     func open(_ text:String){
         guard let url=Resolver.link(text) else {hint=tr("没有识别到有效链接");return}
@@ -251,7 +214,7 @@ struct Root:View {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-TideUITest") || ProcessInfo.processInfo.arguments.contains("-GalleryProbe"){return}
         #endif
-        guard autoClip,tab==0,selected==nil,!busy,pending==nil else{return}
+        guard autoClip,tab==0,selected==nil,!busy else{return}
         let pb=UIPasteboard.general
         guard lastChange != pb.changeCount else{return}
         lastChange=pb.changeCount

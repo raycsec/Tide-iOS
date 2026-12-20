@@ -174,7 +174,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int)->[UUID] {
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
-        let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:retries,source:post.source,expectedCount:total)}
+        let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total)}
         for item in new {batch.insert(item.id);put(item)}
         beginActivity(post.title)
         for item in new {start(item)}

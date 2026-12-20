@@ -5,7 +5,6 @@ struct Settings:View {
     @Environment(\.openURL) private var openURL
     @AppStorage("theme",store:Space.defaults) var theme=0
     @AppStorage("autoClip",store:Space.defaults) var clip=true
-    @AppStorage("liveImport",store:Space.defaults) var liveImport=false
     @AppStorage("activity",store:Space.defaults) var activity=true
     @AppStorage("album",store:Space.defaults) var album=true
     @AppStorage("retries",store:Space.defaults) var retries=2
@@ -41,7 +40,6 @@ struct Settings:View {
                     Toggle("剪贴板识别",isOn:$clip)
                     Toggle("保存到相册",isOn:$album)
                     Toggle("实时活动",isOn:$activity)
-                    Toggle("自动接收实况下载链接",isOn:$liveImport)
                     Toggle("默认勾选文案",isOn:$copy)
                 }
                 Section("下载偏好"){
@@ -49,8 +47,11 @@ struct Settings:View {
                         ForEach(PhotoVersion.preferences,id:\.self){name in Text(verbatim:name).tag(name)}
                     }
                     Text("AUTO 优先最高分辨率。没有偏好格式时自动回退，保留源文件。").font(.footnote).foregroundStyle(.secondary)
-                    Picker("视频",selection:$video){ForEach([0,4320,2160,1440,1080,720,480],id:\.self){v in Text(v==0 ? tr("最高"):"\(v)p").tag(v)}}
-                    Stepper("失败重试 \(retries) 次",value:$retries,in:0...3)
+                    Picker("视频分辨率偏好",selection:$video) {
+                        ForEach(VideoProfile.limits,id:\.self){v in Text(verbatim:VideoProfile.label(v)).tag(v)}
+                    }
+                    Text("AUTO 优先最高分辨率，同分辨率优先高帧率。指定档位时，优先选短边不超过该值的最高规格，若都超出则选最低档。").font(.footnote).foregroundStyle(.secondary)
+                    Stepper("失败重试 \(retries) 次",value:$retries,in:0...RetryPolicy.limit)
                     Picker("并行下载",selection:$lanes){
                         ForEach([1,2,4,6,8],id:\.self){n in Text(n==1 ? tr("单路"):fmt("%ld 路",n)).tag(n)}
                     }
@@ -59,14 +60,14 @@ struct Settings:View {
                 Section {
                     ForEach(AccountCheck.sites,id:\.self){site in
                         Button {
-                            if site == .red {MainlandPage.invalidate()}
+                            if site == .red {RedPage.invalidate()}
                             WebSessions.shared.pause(site);login=site
                         } label:{
                             HStack{
                                 SiteBadge(site:site)
                                 VStack(alignment:.leading,spacing:2){
                                     Text(site.label).foregroundStyle(.primary)
-                                    if site == .red {Text("中国大陆 +86").font(.caption).foregroundStyle(.secondary)}
+                                    if site == .red {Text(RedSite.label(RedSite.entry)).font(.caption).foregroundStyle(.secondary)}
                                 }
                                 Spacer()
                                 Text((accounts[site] ?? .checking).text).font(.subheadline).foregroundStyle(accounts[site] == .signedIn ? Color.green:accounts[site] == .expired ? Color.orange:Color.secondary)
@@ -86,7 +87,7 @@ struct Settings:View {
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("设置")
             .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {if let s=login {WebSessions.shared.resume(s)};login=nil;refresh()}})){
                 if login == .red {
-                    MainlandLoginView {accounts[.red] = .signedIn;login=nil;refresh()}
+                    RedLoginView {state in accounts[.red]=state;login=nil;refresh()}
                 } else if let s=login {Browser(site:s){sync(s)}}
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
@@ -121,7 +122,7 @@ struct Settings:View {
         }
     }
     func clear(_ site:Site){
-        if site == .red {MainlandPage.invalidate()}
+        if site == .red {RedPage.invalidate()}
         Task{await WebSessions.shared.signOut(site);refresh()}
     }
 }

@@ -2,13 +2,20 @@ import Foundation
 
 extension Dictionary where Key==String, Value==Any {
     var frames:Double? {
-        for k in ["fps","frameRate","frame_rate","videoFps","video_fps","avg_frame_rate","frameRateNum"] {
-            let parts=str(k).split(separator:"/")
-            guard let first=parts.first,let n=Double(first) else{continue}
-            let divisor=parts.count==2 ? (Double(parts[1]) ?? 0):1
-            guard divisor>0 else{continue}
-            let f=n/divisor
-            if f.isFinite,f>0,f<=1000 {return f}
+        func number(_ raw:String)->Double? {
+            let text=raw.lowercased().replacingOccurrences(of:"fps",with:"").trimmingCharacters(in:.whitespacesAndNewlines)
+            guard let value=Double(text),value.isFinite,value>0 else{return nil}
+            return value
+        }
+        for (n,d) in [("frameRateNum","frameRateDen"),("frameRateNumerator","frameRateDenominator"),("fps_num","fps_den"),("frame_rate_num","frame_rate_den")] {
+            if let a=number(str(n)),let b=number(str(d)),a/b>0,(a/b).isFinite{return a/b}
+        }
+        for k in ["frameRate","frame_rate","avg_frame_rate","avgFrameRate","r_frame_rate","fps","videoFps","video_fps","videoFrameRate"] {
+            let parts=str(k).components(separatedBy:"/")
+            if parts.count==2,let n=number(parts[0]),let d=number(parts[1]),(n/d).isFinite,n/d>0 {return n/d}
+            if parts.count==1,let f=number(parts[0]){return f}
+            let spec=obj(k)
+            if let n=number(spec.str("numerator")),let d=number(spec.str("denominator")),(n/d).isFinite,n/d>0 {return n/d}
         }
         return nil
     }

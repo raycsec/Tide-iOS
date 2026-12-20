@@ -121,7 +121,7 @@ struct Detail:View {
             }
             withText=Space.defaults.bool(forKey:"copy") && !post.caption.isEmpty
             let maxEdge=Space.defaults.integer(forKey:"video")
-            if maxEdge>0 {videoIndex=post.videos.firstIndex(where:{min($0.w,$0.h)<=maxEdge}) ?? max(0,post.videos.count-1)}
+            videoIndex=VideoProfile.index(post.videos,limit:maxEdge) ?? 0
         }
         .fullScreenCover(isPresented:$viewer) {
             PhotoViewer(items:post.images.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options)

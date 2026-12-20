@@ -2,7 +2,7 @@ import Foundation
 
 enum AccountState {
     case offline, checking, signedIn, expired, uncertain
-    case guest, challenge, networkError, confirmWeb, mainlandOnly, syncPending
+    case guest, challenge, networkError, confirmWeb, foreignHost, syncPending, webOnly
     var text:String {
         switch self {
         case .offline:return tr("网页登录")
@@ -14,7 +14,8 @@ enum AccountState {
         case .challenge:return tr("请完成网页验证")
         case .networkError:return tr("网络异常")
         case .confirmWeb:return tr("请打开网页确认")
-        case .mainlandOnly:return tr("请返回国内站")
+        case .foreignHost:return tr("请返回小红书")
+        case .webOnly:return tr("网页已登录")
         case .syncPending:return tr("请重新同步")
         }
     }
@@ -32,7 +33,7 @@ enum AccountCheck {
     }
     static func state(_ site:Site,force:Bool=false) async ->AccountState {
         #if MAIN_APP
-        if site == .red {return await MainlandPage.check(force:force)}
+        if site == .red {return await RedPage.check(force:force)}
         #endif
         let endpoint:String
         let keys=names(site)
@@ -75,15 +76,35 @@ enum AccountCheck {
     }
 }
 
-enum MainlandSite {
-    static let entry=URL(string:"https://www.xiaohongshu.com/explore")!
+enum RedSite {
+    static let domestic=URL(string:"https://www.xiaohongshu.com/explore")!
+    static let international=URL(string:"https://www.rednote.com/explore")!
+    static let key="red.lastVerifiedSite"
+    static var entry:URL {
+        UserDefaults.standard.string(forKey:key)=="rednote.com" ? international:domestic
+    }
+    static func family(_ raw:String)->String? {
+        let host=raw.lowercased().trimmingCharacters(in:CharacterSet(charactersIn:"."))
+        for domain in ["xiaohongshu.com","rednote.com"] where host==domain || host.hasSuffix("."+domain) {return domain}
+        return nil
+    }
+    static func label(_ address:URL)->String {
+        family(address.host ?? "")=="rednote.com" ? tr("国际版 rednote"):tr("中国大陆 +86")
+    }
+    static func permits(_ url:URL)->Bool {
+        url.scheme?.lowercased()=="https" && url.user==nil && url.password==nil &&
+        (url.port==nil || url.port==443) && family(url.host ?? "") != nil
+    }
     static func accepts(_ url:URL)->Bool {
-        guard url.scheme?.lowercased()=="https",url.user==nil,url.password==nil,
-              url.port==nil || url.port==443,let host=url.host?.lowercased() else{return false}
-        return host=="www.xiaohongshu.com" || host=="xiaohongshu.com"
+        guard permits(url),let host=url.host?.lowercased(),let family=family(host) else{return false}
+        return host==family || host=="www."+family
+    }
+    static func record(_ url:URL){
+        guard accepts(url),let family=family(url.host ?? "") else{return}
+        UserDefaults.standard.set(family,forKey:key)
     }
     static func result(_ signal:String,at address:URL)->AccountState {
-        guard accepts(address) else{return .mainlandOnly}
+        guard accepts(address) else{return .foreignHost}
         switch signal {
         case "member":return .signedIn
         case "guest":return .guest

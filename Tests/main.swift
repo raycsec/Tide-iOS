@@ -26,14 +26,14 @@ precondition(duration?.images.map(\.motionMillis)==[6000,2207] && duration?.imag
 let post=Resolver.generic(page(#"<meta content="Title" property="og:title"><meta property="og:image" content="/test.png"><video src="https://media.example.com/clip.mp4"></video>"#),site:.web)
 precondition(post.title=="Title" && post.images.count==1 && post.videos.count==1)
 print("PASS: share text, byte-preserving source selection, XHS, Douyin, Bilibili DASH, Weibo, HTML video and image")
-func linkTask(_ host:String)->String {
-    let raw:[String:Any]=["version":1,"title":"配对测试","retries":2,"items":[["index":2,"kind":"live","url":"https://ci.xiaohongshu.com/demo","motion":["https://"+host+"/demo.mp4"],"duration":6000]]]
-    return try! JSONSerialization.data(withJSONObject:raw).base64EncodedString().replacingOccurrences(of:"+",with:"-").replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
-}
-let bridge=try! LiveImport.parse(linkTask("sns-video-v3.xhscdn.com")).assets()
-precondition(bridge.count==1 && bridge[0].kind == .live && bridge[0].motionMillis==6000)
-precondition((try? LiveImport.parse(linkTask("sns-video-v3.xhscdn.com.invalid"))) == nil)
-print("PASS: native Live Photo handoff validation")
+let actionLive=ShortcutMedia.select(live,kind:"live",videoLimit:0)
+precondition(actionLive.count==1 && actionLive.first?.kind == .live && actionLive[0].motion.first?.lastPathComponent=="live.mp4")
+precondition(ShortcutMedia.select(live,kind:"images",videoLimit:0).isEmpty)
+precondition(ShortcutMedia.select(red,kind:"all",videoLimit:0).count==2)
+let actionCaption=try ShortcutMedia.text(red,field:"caption")
+let actionData=try ShortcutMedia.text(live,field:"json")
+precondition(actionCaption.contains("示例") && actionData.contains("live.mp4"))
+print("PASS: native shortcut outputs, independent still, movie and Live Photo selection")
 func checkParts() throws {
     let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
@@ -88,14 +88,31 @@ print("PASS: short links, declared length, incomplete headers, restricted pages"
 try verifyJPEGPair()
 precondition(AccountCheck.read(.bili,["data":["isLogin":true]]) == .signedIn)
 precondition(AccountCheck.read(.bili,["code":-101]) == .expired)
-precondition(MainlandSite.result("member",at:MainlandSite.entry) == .signedIn)
-precondition(MainlandSite.result("guest",at:MainlandSite.entry) == .guest)
-precondition(MainlandSite.result("challenge",at:MainlandSite.entry) == .challenge)
-precondition(MainlandSite.result("unknown",at:MainlandSite.entry) == .confirmWeb)
-for site in ["http://www.xiaohongshu.com","https://xiaohongshu.com.invalid","https://www.rednote.com","https://www.xiaohongshu.com:1234","https://xhslink.com/"] {
-    precondition(MainlandSite.result("member",at:URL(string:site)!) == .mainlandOnly)
+precondition(RedSite.result("member",at:RedSite.entry) == .signedIn)
+precondition(RedSite.result("guest",at:RedSite.entry) == .guest)
+precondition(RedSite.result("challenge",at:RedSite.entry) == .challenge)
+precondition(RedSite.result("unknown",at:RedSite.entry) == .confirmWeb)
+for site in ["http://www.xiaohongshu.com","https://xiaohongshu.com.invalid","https://www.rednote.com.invalid","https://www.xiaohongshu.com.cn","https://www.xiaohongshu.com:1234","https://xhslink.com/"] {
+    precondition(RedSite.result("member",at:URL(string:site)!) == .foreignHost)
 }
-print("PASS: mainland website origin and login states")
+precondition(RedSite.result("member",at:RedSite.international) == .signedIn)
+precondition(Site.detect(RedSite.international) == .red && Site.detect(RedSite.domestic) == .red)
+precondition(RedSite.family(".rednote.com") != RedSite.family(".xiaohongshu.com"))
+precondition(Resolver.link("文字 www.rednote.com/explore/post")?.host=="www.rednote.com")
+print("PASS: domestic and international website origins and login states")
 precondition(AccountCheck.read(.douyin,["status_code":0,"user":["uid":"123"]]) == .signedIn)
 precondition(AccountCheck.read(.weibo,[:]) == .uncertain)
 print("PASS: account validation states")
+
+let sixteenk=Resource(kind:.video,urls:[url],w:15360,h:8640,fps:50)
+let lower=Resource(kind:.video,urls:[url],w:1080,h:1920,fps:24000.0/1001)
+let faster=Resource(kind:.video,urls:[url],w:1080,h:1920,fps:60000.0/1001)
+let tracks=[lower,Resource(kind:.video,urls:[url]),sixteenk,faster]
+precondition(VideoProfile.index(tracks,limit:0)==2 && VideoProfile.index(tracks,limit:8640)==2)
+precondition(VideoProfile.index(tracks,limit:2160)==3 && VideoProfile.index(tracks,limit:480)==3)
+precondition(lower.fpsLabel=="23.976 fps" && faster.fpsLabel=="59.94 fps" && sixteenk.fpsLabel=="50 fps")
+let ratio:Object=["frameRateNum":60000,"frameRateDen":1001]
+let odd:Object=["fps":"47.952 fps"]
+precondition(ratio.frames==faster.fps && odd.frames==47.952)
+precondition(RetryPolicy.count(16)==9 && RetryPolicy.count(-1)==0 && RetryPolicy.count(2)==2)
+print("PASS: AUTO, 16K, portrait fallback, fractional frame rates and up to nine retries")

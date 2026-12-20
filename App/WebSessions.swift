@@ -18,22 +18,49 @@ import WebKit
         return (native.cookies ?? []).contains{Self.belongs($0,to:site) && AccountCheck.names(site).contains($0.name)}
     }
     func mayValidate(_ site:Site)->Bool {enabled(site) && !paused.contains(site)}
-    func mainlandSynced()async->Bool {
-        let cookies=await web.allCookies()
-        let local=native.cookies(for:MainlandSite.entry) ?? []
-        return cookies.contains { cookie in
-            Self.mainlandSession(cookie) && local.contains {
+    func redSynced(at address:URL)async->Bool {
+        guard RedSite.accepts(address) else{return false}
+        let all=await web.allCookies()
+        let local=native.cookies(for:address) ?? []
+        return all.contains { cookie in
+            Self.redSession(cookie,at:address) && local.contains {
                 $0.name==cookie.name && $0.domain==cookie.domain && $0.path==cookie.path && $0.value==cookie.value
             }
         }
     }
-    private static func mainlandSession(_ cookie:HTTPCookie)->Bool {
+    private static func redSession(_ cookie:HTTPCookie,at address:URL)->Bool {
         let host=cookie.domain.lowercased().trimmingCharacters(in:CharacterSet(charactersIn:"."))
+        guard let family=RedSite.family(address.host ?? "") else{return false}
         return cookie.name=="web_session" && !cookie.value.isEmpty &&
-            (host=="xiaohongshu.com" || host=="www.xiaohongshu.com") && (cookie.expiresDate ?? .distantFuture)>Date()
+            (host==family || host==address.host?.lowercased()) && (cookie.expiresDate ?? .distantFuture)>Date()
+    }
+    func acceptRed(at address:URL)async->AccountState {
+        guard RedSite.accepts(address) else{return .foreignHost}
+        revisions[.red,default:0]+=1
+        let revision=revisions[.red]
+        for i in 0..<5 {
+            let all=await web.allCookies()
+            guard revision==revisions[.red],!Task.isCancelled else{return .syncPending}
+            let scoped=all.filter{RedSite.family($0.domain)==RedSite.family(address.host ?? "")}
+            if scoped.contains(where:{Self.redSession($0,at:address)}) {
+                merge(scoped,site:.red,manual:true)
+                if await redSynced(at:address),revision==revisions[.red],!Task.isCancelled {
+                    return .signedIn
+                }
+            }
+            if i<4 {try? await Task.sleep(for:.milliseconds(400))}
+        }
+        return .webOnly
+    }
+    func confirmRed(at url:URL){
+        guard RedSite.accepts(url) else{return}
+        RedSite.record(url)
+        preferences.set(true,forKey:key(.red))
+        resume(.red)
     }
     private static func belongs(_ cookie:HTTPCookie,to site:Site)->Bool {
         let name=cookie.domain.trimmingCharacters(in:CharacterSet(charactersIn:"."))
+        if site == .red {return RedSite.family(name) != nil}
         guard let origin=URL(string:"https://"+name) else{return false}
         return Site.detect(origin)==site
     }
@@ -60,7 +87,8 @@ import WebKit
         let all=await web.allCookies()
         guard !Task.isCancelled else{return}
         for site in candidates where enabled(site) && !paused.contains(site) && version[site]==revisions[site] {
-            merge(all,site:site,manual:false)
+            let scoped=site == .red ? all.filter{RedSite.family($0.domain)==RedSite.family(RedSite.entry.host ?? "")}:all
+            merge(scoped,site:site,manual:false)
         }
     }
     private func merge(_ list:[HTTPCookie],site:Site,manual:Bool){
@@ -83,10 +111,9 @@ import WebKit
         for i in 0..<3 {
             let list=await web.allCookies()
             guard revision==revisions[site],!Task.isCancelled else{break}
-            if list.contains(where:{site == .red ? Self.mainlandSession($0) : Self.belongs($0,to:site) && AccountCheck.names(site).contains($0.name) && !$0.value.isEmpty}) {
+            if list.contains(where:{Self.belongs($0,to:site) && AccountCheck.names(site).contains($0.name) && !$0.value.isEmpty}) {
                 merge(list,site:site,manual:true)
-                if site != .red {resume(site);return true}
-                if await mainlandSynced(),revision==revisions[site],!Task.isCancelled {resume(site);return true}
+                resume(site);return true
             }
             if i<2 {try? await Task.sleep(for:.milliseconds(500))}
         }
@@ -95,6 +122,7 @@ import WebKit
     }
     func signOut(_ site:Site)async{
         revisions[site,default:0]+=1
+        if site == .red {preferences.removeObject(forKey:RedSite.key)}
         preferences.set(false,forKey:key(site))
         paused.insert(site)
         for c in native.cookies ?? [] where Self.belongs(c,to:site) {native.deleteCookie(c)}

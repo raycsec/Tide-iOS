@@ -161,6 +161,8 @@ import WebKit
             try await Task.sleep(for:.milliseconds(100))
         }
         let cases:[(String,String,String)]=[
+            ("{loggedIn:{__v_isRef:true,value:true},userInfo:{__v_isRef:true,value:{guest:false,userId:'site-user'}}}","","member"),
+            ("{loggedIn:{__v_isRef:true,_value:false},userInfo:{__v_isRef:true,value:{guest:true,userId:'guest'}}}","","guest"),
             ("{loggedIn:false}","<article><a href='/user/profile/author123'>我</a></article>","guest"),
             ("{loggedIn:true,userInfo:{userId:'sample-user'}}","","member"),
             ("{loggedIn:false}","<div class='side-bar'><a href='https://www.xiaohongshu.com/user/profile/sample123'>我</a></div>","member"),
@@ -172,10 +174,10 @@ import WebKit
         for (index,row) in cases.enumerated(){
             let js="""
             (() => {
-              const location={origin:"https://www.xiaohongshu.com",pathname:"/explore"};
+              const location={origin:"\(index==0 ? "https://www.rednote.com":"https://www.xiaohongshu.com")",pathname:"/explore"};
               window.__INITIAL_STATE__={user:\(row.0)};
               document.body.innerHTML="\(row.1)";
-              return \(MainlandPage.script);
+              return \(RedPage.script);
             })()
             """
             let output=try await browser.evaluateJavaScript(js)

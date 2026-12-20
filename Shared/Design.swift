@@ -101,7 +101,7 @@ actor ImagePipeline {
     func fetch(_ urls:[URL],site:Site,full:Bool)async->UIImage? {
         var seen=Set<URL>()
         for url in urls where seen.insert(url).inserted {
-            let retries=max(0,min(3,Space.defaults.object(forKey:"retries") as? Int ?? 2))
+            let retries=RetryPolicy.count(Space.defaults.object(forKey:"retries") as? Int ?? 2)
             for n in 0...retries {
                 if Task.isCancelled {return nil}
                 if let result=await load(url,site:site,pixels:full ? 2880:640){return result}
