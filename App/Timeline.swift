@@ -60,14 +60,35 @@ struct Timeline:View {
 }
 private struct DownloadBadge:View {
     let progress:DownloadCoverage
+    @ScaledMetric(relativeTo:.caption) private var symbolSize:CGFloat=12
+    init(progress:DownloadCoverage){self.progress=progress}
+    private var symbol:String {
+        if progress.completed==0 {return "folder"}
+        return progress.partial ? "circle.lefthalf.filled":"checkmark"
+    }
+    private var ink:Color {
+        if progress.completed==0 {return .secondary}
+        return progress.partial ? .tide:.downloadComplete
+    }
+    private var title:String {
+        if progress.partial {return "\(progress.label) \(progress.completed)/\(progress.total)"}
+        return progress.label
+    }
     var body:some View {
-        HStack(spacing:6) {
-            Label(progress.label,systemImage:progress.completed==0 ? "folder":progress.partial ? "circle.lefthalf.filled":"checkmark.circle.fill")
-            if progress.partial {
-                Text("\(progress.completed)/\(progress.total)").monospacedDigit()
-            }
-        }.foregroundStyle(progress.completed==0 ? Color.secondary:progress.partial ? Color.tide:Color.green)
-            .accessibilityElement(children:.combine)
+        HStack(alignment:.center,spacing:4) {
+            Image(systemName:symbol)
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size:symbolSize,weight:progress.partial ? .medium:.bold))
+                .frame(width:symbolSize+1,height:symbolSize+1)
+                .accessibilityHidden(true)
+            Text(verbatim:title)
+                .font(.caption.weight(.semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .foregroundStyle(ink)
+        .padding(.horizontal,9).padding(.vertical,4)
+        .background(ink.opacity(0.13),in:Capsule())
+        .accessibilityElement(children:.combine)
     }
 }
 private struct HistoryRow:View {
@@ -100,7 +121,7 @@ private struct HistoryRow:View {
                 }.font(.caption)
                 Text(entry.record.title).font(.headline).lineLimit(2)
                 if !entry.files.isEmpty {
-                    DownloadBadge(progress:entry.coverage(keys:entry.record.mediaKeys ?? oldKeys)).font(.subheadline)
+                    DownloadBadge(progress:entry.coverage(keys:entry.record.mediaKeys ?? oldKeys))
                 }else{Text(entry.record.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)}
             }
         }.padding(.vertical,6)
@@ -202,7 +223,7 @@ struct LocalShelf:View {
     private var photos:[Resource]{entry.files.filter{$0.asset.kind != .video}.map(\.localPreview)}
     var body:some View {
         VStack(alignment:.leading,spacing:12){
-            DownloadBadge(progress:entry.coverage(keys:keys)).font(.headline)
+            DownloadBadge(progress:entry.coverage(keys:keys))
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:126,maximum:270),spacing:12)],spacing:16){
                         ForEach(entry.files){item in
                             VStack(alignment:.leading,spacing:6) {

@@ -48,6 +48,7 @@ shot "$PHONE" zh-Hans light -PreviewProbe Preview
 shot "$PHONE" zh-Hans dark -FormatsProbe Formats
 shot "$PHONE" zh-Hans light -PhotoProbe PhotoOptions
 shot "$PHONE" zh-Hans light -HistoryProbe History
+shot "$PHONE" zh-Hans dark -HistoryProbe HistoryNight
 shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
 shot "$PHONE" zh-Hans light -StorageProbe Storage
