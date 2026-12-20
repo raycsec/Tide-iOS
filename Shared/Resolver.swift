@@ -115,7 +115,11 @@ extension String {
 }
 extension Dictionary where Key==String,Value==Any {
     func str(_ k:String)->String {(self[k] as? String) ?? (self[k] as? NSNumber)?.stringValue ?? ""}
-    func num(_ k:String)->Int {Int(str(k)) ?? 0}
+    func num(_ k:String)->Int {
+        let value=Int(str(k)) ?? 0
+        if k=="width" || k=="height" {return (0...131072).contains(value) ? value:0}
+        return value
+    }
     func obj(_ k:String)->Object {self[k] as? Object ?? [:]}
     func rows(_ k:String)->[Object] {self[k] as? [Object] ?? []}
     func urls(_ k:String="url_list")->[URL] {(self[k] as? [String] ?? []).compactMap{$0.address}}
@@ -124,7 +128,8 @@ enum Resolver {
     static let mobile="Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     static let desktop="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
     static func link(_ text:String)->URL? {
-        let links=text.hits(#"(?i)(https?://[a-z0-9._~-]+(?::\d+)?(?:/[a-z0-9_./?%&=+#~:@!$*'()-]*)?)"#)
+        let input=String(text.prefix(65536)).replacingOccurrences(of:#"(?i)(?<![a-z0-9_./:@-])((?:(?:www|m)\.)?(?:youtube\.com|youtu\.be|xhslink\.com|xiaohongshu\.com|bilibili\.com|b23\.tv|douyin\.com|v\.douyin\.com|weibo\.com)/)"#,with:"https://$1",options:.regularExpression)
+        let links=input.hits(#"(?i)(https?://[a-z0-9._~-]+(?::\d+)?(?:/[a-z0-9_./?%&=+#~:@!$*'()-]*)?)"#)
             .compactMap{$0.trimmingCharacters(in:CharacterSet(charactersIn:".!')")).address}
         return links.first{Site.detect($0) != .web} ?? links.first
     }
@@ -167,7 +172,7 @@ enum Resolver {
                     if ($0.fps ?? 0) != ($1.fps ?? 0) {return ($0.fps ?? 0)>($1.fps ?? 0)}
                     return $0.rate>$1.rate
                 }
-                guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
+                guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty || post.warning != nil else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
                 if post.title.isEmpty {post.title=String(post.text.prefix(36))}
                 if post.title.isEmpty {post.title=post.site.label+tr("作品")}
                 return post
@@ -276,6 +281,7 @@ enum Resolver {
             options.sort {$0.num("width")*$0.num("height") > $1.num("width")*$1.num("height")}
             for v in options {
                 let candidates=[v.str("masterUrl").address,v.str("master_url").address].compactMap{$0}
+                SizeHeader.record(candidates.first,metadata:v)
                 if item.motion.isEmpty {item.motionMillis=v.num("duration")}
                 item.motion += (candidates+v.urls("backupUrls")+v.urls("backup_urls")).filter{$0.pathExtension != "m3u8"}
             }
@@ -293,6 +299,7 @@ enum Resolver {
         for list in groups.values {
             for row in list as? [Object] ?? [] {
                 let urls=([row.str("masterUrl").address].compactMap{$0}+row.urls("backupUrls")).filter{$0.pathExtension != "m3u8"}
+                SizeHeader.record(urls.first,metadata:row)
                 if !urls.isEmpty {p.videos.append(Resource(kind:.video,urls:urls,preview:p.cover,w:row.num("width"),h:row.num("height"),rate:row.num("videoBitrate"),fps:row.frames,codec:row.encoding))}
             }
         }
@@ -321,6 +328,8 @@ enum Resolver {
         for stream in v.rows("bit_rate")+[v] {
             let a=stream.obj("play_addr")
             let urls=a.urls().filter{$0.pathExtension != "m3u8"}
+            SizeHeader.record(urls.first,metadata:a)
+            SizeHeader.record(urls.first,metadata:stream)
             if let url=urls.first,seen.insert(url).inserted {
                 p.videos.append(Resource(kind:.video,urls:urls,preview:cover,w:a.num("width")>0 ? a.num("width"):v.num("width"),h:a.num("height")>0 ? a.num("height"):v.num("height"),rate:stream.num("bit_rate"),fps:stream.frames ?? v.frames,codec:stream.encoding,tag:stream.str("gear_name")))
             }
@@ -395,6 +404,7 @@ enum Resolver {
         if let c=cover {p.images=[Resource(kind:.image,urls:[c],tag:"封面")]}
         func sources(_ item:Object)->[URL] {
             let src=[item.str("baseUrl"),item.str("base_url"),item.str("url")].compactMap{$0.address}
+            SizeHeader.record(src.first,metadata:item)
             var seen=Set<URL>()
             return (src+item.urls("backupUrl")+item.urls("backup_url")).filter{seen.insert($0).inserted}
         }

@@ -68,3 +68,16 @@ precondition(SizeHeader.length(rangeHTTP)==8712345)
 let jsonSource=ExpandedWeb.extract(page(#"<script type="application/ld+json">{"@type":"VideoObject","contentUrl":"https://media.example.com/film.mp4","name":"Test","fps":24}</script><img srcset="/first.jpg 360w, /second.jpg 2000w">"#),site:.web)
 precondition(jsonSource.videos.count==1 && jsonSource.videos.first?.fps==24 && jsonSource.images.first?.urls.first?.lastPathComponent=="second.jpg")
 print("PASS: direct YouTube, DASH, format identity, frame rates, byte ranges and generic web media")
+let shortened=Resolver.link("短链接 youtu.be/aaaaaaaaaaa?si=test 分享")
+precondition(shortened?.host=="youtu.be")
+precondition(Resolver.link("https://example.com/?x=youtu.be/aaaaaaaaaaa")?.host=="example.com")
+let restricted=try YouTubeSource.extract(.init(url:yt,body:#"ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED"}}"#))
+precondition(restricted.videos.isEmpty && restricted.warning != nil)
+let sizeURL=URL(string:"https://media.example.com/size.mp4")!
+SizeHeader.record(sizeURL,metadata:["contentLength":"8475832"])
+precondition(SizeHeader.declared(sizeURL)==8475832)
+let badRange=HTTPURLResponse(url:url,statusCode:206,httpVersion:nil,headerFields:["Content-Range":"bytes 0-0/*","Content-Length":"1"])!
+precondition(SizeHeader.length(badRange)==nil)
+let errorHTML=HTTPURLResponse(url:url,statusCode:200,httpVersion:nil,headerFields:["Content-Type":"text/html","Content-Length":"312"])!
+precondition(SizeHeader.length(errorHTML)==nil)
+print("PASS: short links, declared length, incomplete headers, restricted pages")

@@ -2,7 +2,7 @@
 set -euo pipefail
 xcrun simctl list devices available --json > build/devices.json
 pick() {
-  python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; print(next(d["udid"] for rt,rows in all.items() for d in rows if "iOS-27" in rt and d["name"]==sys.argv[1]))' "$1"
+  python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; print(next(d["udid"] for rt,rows in sorted(all.items(),key=lambda kv:"iOS-27-1" not in kv[0]) for d in rows if "iOS-27" in rt and d["name"]==sys.argv[1]))' "$1"
 }
 PHONE=$(pick "iPhone 18 Pro")
 DUO=$(pick "iPhone Duo")
@@ -21,7 +21,12 @@ shot() {
   xcrun simctl ui "$device" appearance "$style"
   xcrun simctl launch --terminate-running-process "$device" "$bundle" -TideUITest "$flag" -AppleLanguages "($language)"
   sleep 4
-  xcrun simctl io "$device" screenshot "out/$name.png"
+  if [ "$device" = "$DUO" ]; then
+    xcrun simctl io "$device" screenshot --display=3 "out/$name-inner.png" || xcrun simctl io "$device" screenshot --display=primary-1 "out/$name-inner.png"
+    xcrun simctl io "$device" screenshot --display=1 "out/$name-outer.png"
+  else
+    xcrun simctl io "$device" screenshot "out/$name.png"
+  fi
 }
 boot "$PHONE"
 xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -quiet build
@@ -33,6 +38,7 @@ if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -
 shot "$PHONE" zh-Hans dark -HomeProbe Night
 shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
 shot "$PHONE" zh-Hans light -PreviewProbe Preview
+shot "$PHONE" zh-Hans dark -FormatsProbe Formats
 shot "$PHONE" zh-Hans light -HistoryProbe History
 shot "$PHONE" en dark -ConfigProbe Settings
 xcrun simctl shutdown "$PHONE" || true

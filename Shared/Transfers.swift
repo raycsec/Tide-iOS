@@ -85,6 +85,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     var callbacks:[String:()->Void]=[:]
     var processing=Set<UUID>()
     var joining=Set<UUID>()
+    private var reconnectCheck:Task<Void,Never>?
     var lanes:Int {min(8,max(1,Space.defaults.object(forKey:"lanes") as? Int ?? 4))}
     var batch=Set<UUID>()
     var previous=Date.distantPast
@@ -120,7 +121,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let disk=Transfer.readAll()
         let own=Dictionary(uniqueKeysWithValues:rows.filter{$0.session==Space.own && $0.active}.map{($0.id,$0)})
         rows=disk.map{own[$0.id] ?? $0}
-        for item in rows where item.phase == .processing && !processing.contains(item.id) && item.session==Space.own {
+        for item in rows where item.phase == .processing && !processing.contains(item.id) && !joining.contains(item.id) && (item.session==Space.own || callbacks[item.session] != nil) {
             if item.plan != nil {assemble(item)} else {finish(item)}
         }
         #if MAIN_APP
@@ -134,9 +135,35 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             batch.formUnion(active.map(\.id))
             beginActivity(active.first?.title ?? tr("拾流"))
             updateActivity(force:true)
+            reconcileAfterLaunch()
         }
         #endif
     }
+    #if MAIN_APP
+    // Let restored delegate callbacks finish before looking for orphaned transfers.
+    private func reconcileAfterLaunch(){
+        reconnectCheck?.cancel()
+        let snapshot=Set(rows.filter{$0.session==Space.own && ($0.phase == .running || $0.phase == .waiting)}.map(\.generation))
+        guard !snapshot.isEmpty else{return}
+        reconnectCheck=Task { [weak self] in
+            do {try await Task.sleep(for:.seconds(3))}catch{return}
+            guard let self=self,UIApplication.shared.applicationState == .active else{return}
+            let present:Set<String> = await withCheckedContinuation { c in
+                self.session(Space.own).getAllTasks { tasks in
+                    c.resume(returning:Set(tasks.compactMap{$0.taskDescription.map{String($0.prefix(36))}}))
+                }
+            }
+            guard !Task.isCancelled else{return}
+            for var t in self.rows where snapshot.contains(t.generation) && !present.contains(t.generation.uuidString) {
+                guard t.phase == .running || t.phase == .waiting else{continue}
+                self.clearParts(t)
+                t.plan=nil;t.progress=0
+                t.isSecond=t.dual && FileManager.default.fileExists(atPath:t.primary.path)
+                self.start(t)
+            }
+        }
+    }
+    #endif
     func put(_ t:Transfer,persist:Bool=true){
         if let i=rows.firstIndex(where:{$0.id==t.id}) {rows[i]=t}
         else {rows.insert(t,at:0)}

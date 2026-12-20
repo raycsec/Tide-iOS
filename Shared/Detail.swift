@@ -77,7 +77,7 @@ struct Detail:View {
                 }
                 if let v=current {videoSection(v)}
                 if !post.images.isEmpty {imagesSection}
-                if !post.caption.isEmpty {caption}
+                if !post.caption.isEmpty && !(post.warning != nil && post.text.isEmpty) {caption}
             }.frame(maxWidth:980).padding(18).frame(maxWidth:.infinity)
         }.background(TideBackground())
         .navigationTitle("预览").navigationBarTitleDisplayMode(.inline)
@@ -85,10 +85,11 @@ struct Detail:View {
             ToolbarItem(placement:.topBarLeading){ShareLink(item:post.source)}
             ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark"){if let close=shareClose {close()} else {dismiss()}}}
         }
-        .safeAreaInset(edge:.bottom){dock}
+        .safeAreaInset(edge:.bottom){if post.warning==nil || !post.images.isEmpty || !post.videos.isEmpty {dock}}
         .onAppear{
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-GalleryProbe") {viewer=true}
+            if ProcessInfo.processInfo.arguments.contains("-FormatsProbe") {tracks=true}
             #endif
             guard !ready else{return};ready=true
             HistoryItem.record(post)
@@ -113,7 +114,7 @@ struct Detail:View {
                 Text("图片").font(.headline)
                 Text("\(picked.count) / \(post.images.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
-                if let pic=picked.count==1 ? post.images.first(where:{picked.contains($0.id)}) : post.images.first,
+                if post.images.count==1,let pic=post.images.first,
                    let u=adjusted(pic).formatted(edge:edge,q:quality).urls.first {CopyLinkButton(url:u)}
                 Button(picked.count==post.images.count ? tr("取消全选"):tr("全选")){picked=picked.count==post.images.count ? []:Set(post.images.map(\.id))}
             }
@@ -125,10 +126,10 @@ struct Detail:View {
                     }.font(.subheadline).padding(.vertical,4)
                 }
             }
-            LazyVGrid(columns:[GridItem(.adaptive(minimum:142,maximum:320),spacing:12)],spacing:12){
+            LazyVGrid(columns:post.images.count==1 ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum:142,maximum:320),spacing:12)],spacing:12){
                 ForEach(Array(post.images.enumerated()),id:\.element.id){i,pic in
                     VStack(alignment:.leading,spacing:6){
-                    Color.clear.aspectRatio(0.85,contentMode:.fit)
+                    Color.clear.aspectRatio(post.images.count==1 ? 1.22:0.85,contentMode:.fit)
                         .overlay{Thumb(url:pic.thumb,site:post.site,fallback:pic.urls.first).allowsHitTesting(false)}
                         .overlay(alignment:.bottomLeading){
                             HStack(spacing:3){
@@ -143,8 +144,8 @@ struct Detail:View {
                     HStack(spacing:5){
                         FileSizeText(sources:adjusted(pic).formatted(edge:edge,q:quality).fileComponents,site:post.site)
                         Spacer()
-                        if let link=adjusted(pic).formatted(edge:edge,q:quality).urls.first {
-                            CopyLinkButton(url:link,compact:true)
+                        if post.images.count>1,let link=adjusted(pic).formatted(edge:edge,q:quality).urls.first {
+                            CopyLinkButton(url:link)
                         }
                     }.font(.caption).foregroundStyle(.secondary).padding(.leading,3)
                     }

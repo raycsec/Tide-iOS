@@ -108,10 +108,19 @@ struct Root:View {
         .task {
             let args=ProcessInfo.processInfo.arguments
             guard args.contains("-TideUITest") else{return}
-            let sample=SimulatorProbe.example()
+            var sample=SimulatorProbe.example()
             card=sample;link=sample.source
             if args.contains("-GalleryProbe"){selected=sample}
             else if args.contains("-PreviewProbe"){selected=sample}
+            else if args.contains("-FormatsProbe"){
+                let cover=sample.cover
+                sample.videos=[30,60,120].map{fps in
+                    let url=URL(string:"https://media.example.org/debug-\(fps).mp4")!
+                    SizeHeader.record(url,metadata:["contentLength":fps*427000])
+                    return Resource(kind:.video,urls:[url],preview:cover,w:1920,h:1080,rate:fps*110000,fps:Double(fps),codec:"HEVC")
+                }
+                selected=sample
+            }
             else if args.contains("-HistoryProbe"){tab=2}
             else if args.contains("-ConfigProbe"){tab=3}
             else if args.contains("-DownloadProbe"){tab=1}

@@ -21,6 +21,7 @@ actor MediaSize {
         session=URLSession(configuration:cfg)
     }
     func measure(_ url:URL,site:Site) async -> Int64? {
+        if let n=SizeHeader.declared(url){return n}
         if let value=cache.object(forKey:url as NSURL){return value.int64Value}
         if let ongoing=tasks[url] {return await ongoing.value}
         let connection=session

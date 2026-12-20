@@ -39,7 +39,11 @@ enum YouTubeSource {
         var data=Resolver.state(page.body,"ytInitialPlayerResponse =")
         if data.isEmpty {data=Resolver.state(page.body,"ytInitialPlayerResponse")}
         let status=data.obj("playabilityStatus").str("status")
-        guard status.isEmpty || status=="OK" else{throw Problem("这个视频需要登录或受限，请在 YouTube 查看。")}
+        if !status.isEmpty && status != "OK" {
+            let info=data.obj("videoDetails")
+            let reason=tr("这个视频需要登录或受限，请在 YouTube 查看。")
+            return Post(source:page.url,site:.youtube,title:info.str("title").isEmpty ? "YouTube":info.str("title"),author:info.str("author"),warning:reason)
+        }
         let meta=data.obj("videoDetails")
         let streams=data.obj("streamingData")
         var p=Resolver.generic(page,site:.youtube)
@@ -53,6 +57,7 @@ enum YouTubeSource {
             guard f["signatureCipher"]==nil, f["cipher"]==nil, f["drmFamilies"]==nil,
                   f["licenseInfos"]==nil,let u=f.str("url").address,let host=u.host?.lowercased(),
                   host.hasSuffix(".googlevideo.com") || host.hasSuffix(".youtube.com") else{return nil}
+            SizeHeader.record(u,metadata:f)
             return u
         }
         let split=streams.rows("adaptiveFormats")
