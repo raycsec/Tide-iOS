@@ -50,14 +50,7 @@ struct Settings:View {
                     TideToggle("默认勾选文案",isOn:$copy)
                 }
                 downloadPreferences
-                Section {
-                    TideToggle("静默扫描动态内容",isOn:$webRender)
-                    TideToggle("自动补充关联图集",isOn:$webGallery)
-                    Stepper(value:$webWorkers,in:1...WebConcurrency.maximum){
-                        setting(fmt("并行解析 %ld 路",webWorkers),tr("控制同时处理的任务数，结果不限条数。"))
-                    }
-                }header:{Text("网页扫描")}
-                footer:{Text("仅在预览时加载网页。关联图集限同目录的单个图片入口。")}
+                webPreferences
                 Section {
                     ForEach(AccountCheck.sites,id:\.self){site in
                         Button {
@@ -97,7 +90,7 @@ struct Settings:View {
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
             .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-PrefsProbe"))){
-                NavigationStack {Form {downloadPreferences}.navigationTitle("设置")}
+                NavigationStack {Form {downloadPreferences;webPreferences}.navigationTitle("设置")}
             }
             #endif
             .onChange(of:phase){_,new in if new == .active && login==nil {refresh()}}
@@ -124,6 +117,16 @@ struct Settings:View {
             }
         }
         #endif
+    }
+    private var webPreferences:some View {
+        Section {
+            TideToggle("静默扫描动态内容",isOn:$webRender)
+            TideToggle("自动补充关联图集",isOn:$webGallery)
+            Stepper(value:$webWorkers,in:1...WebConcurrency.maximum){
+                setting(fmt("并行解析 %ld 路",webWorkers),tr("控制同时处理的任务数，结果不限条数。"))
+            }
+        }header:{Text("网页扫描")}
+        footer:{Text("仅在预览时加载网页。关联图集限同目录的单个图片入口。")}
     }
     private var downloadPreferences:some View {
         Section("下载偏好"){

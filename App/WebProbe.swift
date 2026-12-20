@@ -64,11 +64,12 @@ import AVFoundation
                 let combined=try await RenderedMedia.merge(rendered,into:checked.post)
                 let lazy=combined.images.contains(where:{$0.urls.first?.lastPathComponent=="scroll.png"})
                 let shadow=combined.images.contains(where:{$0.urls.first?.lastPathComponent=="shadow.png"})
-                if lazy && shadow {
+                if lazy && shadow && combined.webScan?.protectedStreams==1 && combined.images.count==8 {
+                    report("PASS: repeated scan did not restore 404 links or double-count protected streams")
                     scanOK=true;post=combined
                     report("PASS: silent offscreen WKWebView scroll and shadow DOM without presenting a browser")
                 } else {
-                    report("WebKit sample count \(rendered.count), scroll \(lazy), shadow \(shadow)")
+                    report("WebKit sample count \(rendered.count), scroll \(lazy), shadow \(shadow), photos \(combined.images.count), excluded \(combined.webScan?.protectedStreams ?? -1)")
                 }
             }catch {
                 report("WebKit rendering error \((error as NSError).domain) \((error as NSError).code)")

@@ -178,9 +178,12 @@ enum ExpandedWeb {
                     return (video.id,try variants(page,seed:video),nil)
                 } catch {return (video.id,[],(error as? StreamIssue) ?? .invalid)}
             }
-            for (id,choices,issue) in results {
-                if issue == .protected || issue == .unsupported {info.protectedStreams+=1}
-                else if issue != nil {info.unresolvedStreams+=1}
+            for (index,result) in results.enumerated() {
+                let (id,choices,issue)=result
+                if let issue,let url=queue[index].urls.first,info.rejected.insert(url).inserted {
+                    if issue == .protected || issue == .unsupported {info.protectedStreams+=1}
+                    else {info.unresolvedStreams+=1}
+                }
                 expanded[id]=choices
             }
             if let update,ContinuousClock.now-last > .milliseconds(700) {
@@ -241,6 +244,7 @@ enum ExpandedWeb {
             return copy.urls.isEmpty ? nil:copy
         }
         var updated=input
+        updated.webScan?.rejected.formUnion(failed)
         updated.images=input.images.compactMap(available)
         updated.videos=input.videos.compactMap(available)
         return Verification(post:updated,removed:failed.count,unknown:unknown)

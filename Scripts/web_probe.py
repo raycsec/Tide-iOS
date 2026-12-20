@@ -160,11 +160,13 @@ def test(device, bundle):
                 print(text, flush=True)
                 if "PASS: web transfer suite complete" not in text:
                     raise RuntimeError("Web fixture failed or timed out")
+                if "PASS: repeated scan did not restore 404 links" not in text:
+                    raise RuntimeError("Repeated scan verification missing")
                 if any(counts[k] != v for k, v in {"source": 2, "first.bin": 1, "second.bin": 2,
                        "first.key": 1, "second.key": 1, "blocked.ts": 0}.items()):
                     raise RuntimeError("Unexpected retries, key fetch or segment count")
                 print("PASS: two identity keys, one isolated retry, exact DASH ranges, no protected requests", flush=True)
-                time.sleep(8)
+                time.sleep(13)
                 simctl("io", device, "screenshot", "out/WebGallery.png")
             finally:
                 server.shutdown()

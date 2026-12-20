@@ -29,7 +29,10 @@ enum IntentResolver {
         let retries=Space.defaults.object(forKey:"retries") as? Int ?? 2
         DiagnosticLog.record(.resolve)
         let post:Post
-        do {post=try await Resolver.resolve(link(input),retries:retries)}
+        do {
+            let initial=try await Resolver.resolve(link(input),retries:retries)
+            post=try await ExpandedWeb.gallery(initial,enabled:Space.defaults.object(forKey:"web.gallery") as? Bool ?? true)
+        }
         catch {
             if !Task.isCancelled {DiagnosticLog.record(.resolveFailed,code:(error as? URLError)?.code.rawValue)}
             throw error

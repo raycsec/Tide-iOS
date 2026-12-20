@@ -29,6 +29,9 @@ struct WebSummary:Codable,Sendable {
     // decode as an ordinary history entry after an upgrade or a restart.
     var pending:[WebDependency]=[]
     var deferred:[Resource]=[]
+    // Only valid for this scan. A new resolve can pick up a repaired link.
+    // Omit failures and protected addresses from snapshots and intent output.
+    var rejected=Set<URL>()
     var hasPending:Bool {!pending.isEmpty || !deferred.isEmpty}
     private enum CodingKeys:String,CodingKey {
         case documents,omitted,protectedStreams,unresolvedStreams,related,expanded,dynamic,linkedGallery
@@ -193,7 +196,7 @@ struct WebCatalog {
     }
     mutating func image(_ urls:[URL],origin:WebOrigin,w:Int=0,h:Int=0) {
         var seen=Set<URL>()
-        let choices=urls.filter{seen.insert($0).inserted && WebLink.mediaKind($0) != .video}
+        let choices=urls.filter{!info.rejected.contains($0) && seen.insert($0).inserted && WebLink.mediaKind($0) != .video}
         guard let u=choices.first else{return}
         if let i=choices.compactMap({photos[$0]}).first {
             let previous=post.images[i]
@@ -213,7 +216,8 @@ struct WebCatalog {
         post.images.append(Resource(kind:.image,urls:addresses,w:w,h:h,origin:type))
     }
     mutating func video(_ u:URL,origin:WebOrigin,group:String?=nil,poster:URL?=nil,meta:Object=[:],type:String="") {
-        guard WebLink.mediaKind(u) != .image else{return}
+        guard !info.rejected.contains(u),WebLink.mediaKind(u) != .image else{return}
+        let poster=poster.flatMap{info.rejected.contains($0) ? nil:$0}
         if let index=clips[u] {
             if let poster,post.videos[index].preview==nil {post.videos[index].preview=poster}
             if let group,post.videos[index].stream==nil {post.videos[index].videoGroup=group}
