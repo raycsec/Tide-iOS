@@ -9,6 +9,10 @@ flags=()
 if ! (pick "iPhone 18 Pro" && pick "iPhone Duo") >/dev/null 2>&1; then
   runtime=iOS-27-2
   flags=(IPHONEOS_DEPLOYMENT_TARGET=27.2 TIDE_TEST_CONDITIONS=TIDE_OLDER_SIM)
+  # Destination selection reads the project before any build variable
+  # overrides. Regenerate only the UI-test project after the IPA is packaged.
+  sed -e 's/iOS: "27.3"/iOS: "27.2"/' -e 's/$(TIDE_TEST_CONDITIONS)/TIDE_OLDER_SIM/' project.yml > UITest.yml
+  xcodegen generate --spec UITest.yml
 fi
 echo "UI runtime $runtime (simulator only)" | tee -a out/Build.txt
 PHONE=$(pick "iPhone 18 Pro")
