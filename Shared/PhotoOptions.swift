@@ -32,9 +32,9 @@ struct PhotoOptions:View {
                                 Text(follow.quality).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if choice==nil {Image(systemName:"checkmark")}
+                            if choice==nil {Image(systemName:"checkmark").foregroundStyle(Color.tide)}
                         }.contentShape(.rect)
-                    }
+                    }.buttonStyle(.plain)
                 } footer:{
                     Text(live ? tr("实况优先使用可配对的 JPEG 原件。"):tr("只影响这张图片，文件按源站格式保存。"))
                 }
@@ -55,9 +55,9 @@ struct PhotoOptions:View {
                                 Spacer()
                                 FileSizeText(sources:[v.url,image.motion.first].compactMap{$0},site:site)
                                     .font(.subheadline).foregroundStyle(.secondary)
-                                Image(systemName:"checkmark").opacity(choice==v.url ? 1:0)
+                                Image(systemName:"checkmark").foregroundStyle(Color.tide).opacity(choice==v.url ? 1:0)
                             }.contentShape(.rect)
-                        }.disabled(!enabled)
+                        }.buttonStyle(.plain).disabled(!enabled)
                     }
                     if displayed.isEmpty {
                         if choices.isEmpty && image.urls.count>1 {Text("未读取到其他规格，保留源文件。").foregroundStyle(.secondary)}
@@ -69,5 +69,6 @@ struct PhotoOptions:View {
         }
         .presentationDetents([.medium,.large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(Color(uiColor:.systemGroupedBackground))
     }
 }

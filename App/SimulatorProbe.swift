@@ -29,7 +29,7 @@ import WebKit
             }
         }
         try? data.write(to:file)
-        return Post(source:URL(string:"https://example.org/photo")!,site:.web,title:"Sunset · 01",images:[Resource(kind:.image,urls:[file],w:1080,h:1440)])
+        return Post(source:URL(string:"https://example.org/preview")!,site:.web,title:"Sunset · 01",images:[Resource(kind:.image,urls:[file],w:1080,h:1440)])
     }
     static func photoExample()->Post {
         var post=example()
@@ -137,6 +137,7 @@ import WebKit
     }
     static func historyExample()->Post {
         var sample=example()
+        sample.source=URL(string:"https://example.org/photo")!
         let still=sample.images[0].urls[0]
         let address=sample.source
         sample.images=[

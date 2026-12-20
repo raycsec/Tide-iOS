@@ -21,6 +21,13 @@ shot() {
   xcrun simctl ui "$device" appearance "$style"
   xcrun simctl launch --terminate-running-process "$device" "$bundle" -TideUITest "$flag" -AppleLanguages "($language)"
   sleep 4
+  if [ "$flag" = "-YouTubeProbe" ]; then
+    for t in $(seq 1 16); do if [ -f "$data/Documents/safari.txt" ]; then break; fi; sleep 1; done
+    if [ -f "$data/Documents/safari.txt" ]; then cat "$data/Documents/safari.txt" | tee -a out/Build.txt; fi
+    sleep 3
+  elif [ "$flag" = "-DetailProbe" ]; then
+    sleep 3
+  fi
   if [ "$device" = "$DUO" ]; then
     xcrun simctl io "$device" screenshot --display=3 "out/$name-inner.png" || xcrun simctl io "$device" screenshot --display=primary-1 "out/$name-inner.png"
     xcrun simctl io "$device" screenshot --display=1 "out/$name-outer.png"

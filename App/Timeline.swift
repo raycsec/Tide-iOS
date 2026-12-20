@@ -62,11 +62,11 @@ private struct DownloadBadge:View {
     let progress:DownloadCoverage
     var body:some View {
         HStack(spacing:6) {
-            Label(progress.label,systemImage:progress.partial ? "circle.lefthalf.filled":"checkmark.circle.fill")
+            Label(progress.label,systemImage:progress.completed==0 ? "folder":progress.partial ? "circle.lefthalf.filled":"checkmark.circle.fill")
             if progress.partial {
                 Text("\(progress.completed)/\(progress.total)").monospacedDigit()
             }
-        }.foregroundStyle(progress.partial ? Color.tide:Color.green)
+        }.foregroundStyle(progress.completed==0 ? Color.secondary:progress.partial ? Color.tide:Color.green)
             .accessibilityElement(children:.combine)
     }
 }
@@ -133,7 +133,8 @@ struct HistoryDetail:View {
     }
     private func syncFiles(_ files:[Transfer]) {
         let samePost=files.filter{HistoryItem($0).id==record.id}
-        refreshedFiles=Transfer.deduplicated(samePost)
+        let next=Transfer.deduplicated(samePost)
+        if current.files.map(\.id) != next.map(\.id){refreshedFiles=next}
     }
     var body:some View {
         content

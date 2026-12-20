@@ -25,8 +25,8 @@ extension Post {
 struct DownloadCoverage:Equatable {
     let completed:Int
     let total:Int
-    var partial:Bool {completed<total}
-    var label:String {partial ? tr("已部分下载"):tr("已下载")}
+    var partial:Bool {completed>0 && completed<total}
+    var label:String {completed==0 ? tr("有本机文件"):partial ? tr("已部分下载"):tr("已下载")}
 }
 
 extension Transfer {

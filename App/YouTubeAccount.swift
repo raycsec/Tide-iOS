@@ -163,6 +163,13 @@ private struct YouTubeLoginSheet:UIViewControllerRepresentable {
         let presented:Binding<Bool>
         init(_ presented:Binding<Bool>){self.presented=presented}
         func safariViewControllerDidFinish(_ controller:SFSafariViewController){presented.wrappedValue=false}
+        #if DEBUG && targetEnvironment(simulator)
+        func safariViewController(_ controller:SFSafariViewController,didCompleteInitialLoad didLoadSuccessfully:Bool){
+            guard ProcessInfo.processInfo.arguments.contains("-YouTubeProbe") else{return}
+            let state=didLoadSuccessfully ? "loaded":"network unavailable"
+            try? ("Safari sheet: "+state+"\n").write(to:URL.documentsDirectory.appendingPathComponent("safari.txt"),atomically:true,encoding:.utf8)
+        }
+        #endif
     }
     func makeCoordinator()->Coordinator {Coordinator($presented)}
     func makeUIViewController(context:Context)->SFSafariViewController {
