@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 import AVFoundation
 
 enum Space {
-    static let group="group.app.raycsec.tide"
+    static let group="group.app.raysec.tide"
     static let shared=FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:group)
     static let root:URL = {
         let u=(shared ?? URL.applicationSupportDirectory).appendingPathComponent("Transfers",isDirectory:true)
@@ -21,8 +21,8 @@ enum Space {
         return loc
     }()
     static let defaults=shared == nil ? UserDefaults.standard : (UserDefaults(suiteName:group) ?? .standard)
-    static let mainID="app.raycsec.tide.transfers"
-    static let shareID="app.raycsec.tide.share.transfers"
+    static let mainID="app.raysec.tide.transfers"
+    static let shareID="app.raysec.tide.share.transfers"
     #if MAIN_APP
     static let own=mainID
     #else

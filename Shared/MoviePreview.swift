@@ -6,7 +6,7 @@ import Combine
 // AVFoundation asks for the byte ranges it needs. Preserve the site's request headers
 // for both tracks and never forward a session cookie as a manually constructed header.
 private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchecked Sendable {
-    private let queue=DispatchQueue(label:"app.raycsec.tide.preview")
+    private let queue=DispatchQueue(label:"app.raysec.tide.preview")
     private let urls:[URL]
     private let site:Site
     private let sound:Bool

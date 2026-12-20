@@ -6,7 +6,7 @@ pick() {
 }
 PHONE=$(pick "iPhone 18 Pro")
 DUO=$(pick "iPhone Duo")
-bundle=app.raycsec.tide
+bundle=app.raysec.tide
 boot() {
   xcrun simctl boot "$1" || true
 }

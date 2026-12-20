@@ -13,8 +13,16 @@ from pathlib import Path
 import plistlib
 app=Path('build/Payload/Tide.app')
 checks=[]
-for target in [app,app/'PlugIns/TideShare.appex',app/'PlugIns/TideActivity.appex']:
+identity='app.raysec.tide'
+for entitlements in ('Tide', 'Share'):
+ e=plistlib.loads(Path('Generated',entitlements+'.entitlements').read_bytes())
+ assert e['com.apple.security.application-groups']==['group.'+identity]
+for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'PlugIns/TideActivity.appex','.activity')]:
  p=plistlib.loads((target/'Info.plist').read_bytes())
+ assert p['CFBundleIdentifier']==identity+suffix
+ if not suffix:
+  assert p['BGTaskSchedulerPermittedIdentifiers']==[identity+'.finalize']
+  assert p['CFBundleURLTypes'][0]['CFBundleURLName']==identity
  assert p['DTSDKName'].startswith('iphoneos27.') and (target/p['CFBundleExecutable']).stat().st_size>10000
  assert not (target/'embedded.mobileprovision').exists()
  checks.append(' '.join([p['CFBundleIdentifier'],p['DTSDKName'],p['MinimumOSVersion']]))

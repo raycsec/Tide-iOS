@@ -1,6 +1,6 @@
 name: Tide
 options:
-  bundleIdPrefix: app.raycsec
+  bundleIdPrefix: app.raysec
   deploymentTarget:
     iOS: "26.0"
 settings:
@@ -8,8 +8,8 @@ settings:
     SDKROOT: iphoneos
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "1.3.3"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "1.3.4"
+    CURRENT_PROJECT_VERSION: "11"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -23,7 +23,7 @@ targets:
     sources: [App, Shared, Resources]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide
+        PRODUCT_BUNDLE_IDENTIFIER: app.raysec.tide
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MAIN_APP"
     info:
@@ -45,12 +45,12 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleURLTypes:
-          - CFBundleURLName: app.raycsec.tide
+          - CFBundleURLName: app.raysec.tide
             CFBundleURLSchemes: [tide]
     entitlements:
       path: Generated/Tide.entitlements
       properties:
-        com.apple.security.application-groups: [group.app.raycsec.tide]
+        com.apple.security.application-groups: [group.app.raysec.tide]
     dependencies:
       - target: TideActivity
         embed: true
@@ -62,7 +62,7 @@ targets:
     sources: [Widget, Shared/ActivityModel.swift, Shared/Language.swift, Resources]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide.activity
+        PRODUCT_BUNDLE_IDENTIFIER: app.raysec.tide.activity
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
     info:
@@ -79,7 +79,7 @@ targets:
     sources: [Share, Shared, Resources]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.raycsec.tide.share
+        PRODUCT_BUNDLE_IDENTIFIER: app.raysec.tide.share
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
     info:
@@ -99,7 +99,7 @@ targets:
     entitlements:
       path: Generated/Share.entitlements
       properties:
-        com.apple.security.application-groups: [group.app.raycsec.tide]
+        com.apple.security.application-groups: [group.app.raysec.tide]
 schemes:
   Tide:
     build:

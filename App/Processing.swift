@@ -4,7 +4,7 @@ import BackgroundTasks
 /// URLSession owns the actual transfers. This covers local file and PhotoKit work only.
 @MainActor final class ProcessingWindow {
     static let shared=ProcessingWindow()
-    let identifier=(Bundle.main.bundleIdentifier ?? "app.raycsec.tide")+".finalize"
+    let identifier=(Bundle.main.bundleIdentifier ?? "app.raysec.tide")+".finalize"
     private var token:UIBackgroundTaskIdentifier = .invalid
     private var pending=Set<UUID>()
     private var background:BGProcessingTask?

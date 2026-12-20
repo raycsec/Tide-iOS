@@ -89,7 +89,7 @@ enum Library {
         }
         meta.markAsFinished()
         try await withCheckedThrowingContinuation { (done:CheckedContinuation<Void,Error>) in
-            let queue=DispatchQueue(label:"app.raycsec.tide.pair")
+            let queue=DispatchQueue(label:"app.raysec.tide.pair")
             let group=DispatchGroup()
             for (input,output) in pipes {
                 group.enter()

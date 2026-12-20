@@ -109,7 +109,7 @@ struct HistoryItem:Codable,Identifiable {
             try? JSONEncoder().encode(post).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
         }
     }
-    private static let snapshotQueue=DispatchQueue(label:"app.raycsec.tide.history",qos:.utility)
+    private static let snapshotQueue=DispatchQueue(label:"app.raysec.tide.history",qos:.utility)
     static func remove(_ item:HistoryItem){
         write(load().filter{$0.id != item.id})
         Space.defaults.set(Date(),forKey:"history.hidden."+item.hashKey)
