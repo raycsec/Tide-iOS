@@ -1,11 +1,11 @@
 import AppKit
 let dir = URL(fileURLWithPath: "App/Assets.xcassets/AppIcon.appiconset")
 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 1024, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep:pixels)
-let c = NSGraphicsContext.current!.cgContext
+let space=CGColorSpaceCreateDeviceRGB()
+let c=CGContext(data:nil,width:1024,height:1024,bitsPerComponent:8,bytesPerRow:4096,space:space,bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
 let rect=CGRect(x:0,y:0,width:1024,height:1024)
-NSGradient(starting: NSColor(srgbRed:0.025,green:0.25,blue:0.66,alpha:1),ending: NSColor(srgbRed:0.03,green:0.83,blue:0.74,alpha:1))!.draw(in:rect,angle:66)
+let gradient=CGGradient(colorsSpace:space,colors:[NSColor(srgbRed:0.025,green:0.25,blue:0.66,alpha:1).cgColor,NSColor(srgbRed:0.03,green:0.83,blue:0.74,alpha:1).cgColor] as CFArray,locations:[0,1])!
+c.drawLinearGradient(gradient,start:.zero,end:CGPoint(x:400,y:1024),options:[.drawsBeforeStartLocation,.drawsAfterEndLocation])
 c.setLineCap(.round)
 c.setLineJoin(.round)
 for i in 0..<3 {
@@ -22,6 +22,7 @@ c.setStrokeColor(NSColor.white.cgColor)
 c.setLineWidth(92)
 c.move(to:CGPoint(x:512,y:792)); c.addLine(to:CGPoint(x:512,y:339))
 c.move(to:CGPoint(x:279,y:551)); c.addLine(to:CGPoint(x:512,y:318));c.addLine(to:CGPoint(x:745,y:551));c.strokePath()
+let pixels=NSBitmapImageRep(cgImage:c.makeImage()!)
 try pixels.representation(using:.png,properties:[:])!.write(to:dir.appendingPathComponent("Icon.png"))
 try #"{"images":[{"idiom":"universal","platform":"ios","size":"1024x1024","filename":"Icon.png"}],"info":{"author":"xcode","version":1}}"#.write(to:dir.appendingPathComponent("Contents.json"),atomically:true,encoding:.utf8)
 try #"{"info":{"author":"xcode","version":1}}"#.write(to:dir.deletingLastPathComponent().appendingPathComponent("Contents.json"),atomically:true,encoding:.utf8)
