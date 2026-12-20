@@ -130,7 +130,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
         #if MAIN_APP
         for item in rows where item.active && item.session==Space.shareID { _=session(item.session) }
-        let enabled=Space.defaults.object(forKey:"activity") as? Bool ?? true
+        let enabled=ActivityAuthorizationInfo().areActivitiesEnabled && (Space.defaults.object(forKey:"activity") as? Bool ?? true)
         if !enabled {activity=nil;batch.removeAll()}
         for a in Activity<TransferAttributes>.activities where activity?.id != a.id {
             if enabled && rows.contains(where:{$0.active}) && activity==nil {activity=a;batch=Set(rows.filter(\.active).map(\.id))}

@@ -129,6 +129,8 @@ struct ClipboardDownload:AppIntent {
     static var supportedModes:IntentModes { .foreground(.immediate) }
     @Parameter(title:"媒体类型",description:"选择静态图片、实况照片、视频或全部媒体。",default:.all) var selection:TideSelection
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
+        await LaunchAccess.request()
+        try Task.checkCancellation()
         let paste=UIPasteboard.general
         guard let input=paste.string ?? paste.url?.absoluteString else {throw Problem("剪贴板中没有可用文字")}
         let count=try await IntentResolver.download(input,selection:selection,intent:self)

@@ -8,8 +8,8 @@ settings:
     SDKROOT: iphoneos
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "1.4.2"
-    CURRENT_PROJECT_VERSION: "20"
+    MARKETING_VERSION: "1.4.3"
+    CURRENT_PROJECT_VERSION: "21"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -46,7 +46,8 @@ targets:
         CFBundleLocalizations: [zh-Hans, zh-Hant, en]
         NSPhotoLibraryAddUsageDescription: 将你选中的图片和视频添加到系统相册。
         NSSupportsLiveActivities: true
-        NSPhotoLibraryUsageDescription: 核对拾流保存的项目，提醒重复下载并统计相册占用。
+        NSPhotoLibraryUsageDescription: 保存图片、视频和实况，核对拾流存入的项目并提醒重复下载。
+        PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleURLTypes:

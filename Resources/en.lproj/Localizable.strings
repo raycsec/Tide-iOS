@@ -360,3 +360,16 @@
 "管理相册权限" = "Manage Photos Access";
 "仅核对允许访问的项目，下载时提醒重复内容。" = "Duplicate alerts only cover photos and videos you allow Tide to access.";
 "未能同步，请完成网页登录后重试。" = "Couldn’t sync. Finish signing in on the web and try again.";
+"权限管理" = "Permissions";
+"已允许" = "Allowed";
+"部分访问" = "Limited";
+"受限制" = "Restricted";
+"未允许" = "Not Allowed";
+"未询问" = "Not Requested";
+"核对相册" = "Check Photos";
+"仅核对拾流保存且允许访问的项目。" = "Only checks items saved by Tide that you allow it to access.";
+"由系统确认" = "Managed by iOS";
+"可用" = "Available";
+"后台刷新" = "Background Refresh";
+"粘贴提示由系统在读取时显示。" = "iOS may ask when Tide reads the clipboard.";
+"打开系统设置" = "Open System Settings";

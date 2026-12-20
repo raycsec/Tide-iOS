@@ -36,6 +36,7 @@ struct Settings:View {
                 Section {
                     NavigationLink {AutomationGuide()} label:{Label("Siri 与快捷指令",systemImage:"waveform")}
                     NavigationLink {StorageView()} label:{Label("储存空间",systemImage:"internaldrive")}
+                    NavigationLink {PermissionsView()} label:{Label("权限管理",systemImage:"hand.raised")}
                 }
                 Section("常用") {
                     Toggle("剪贴板识别",isOn:$clip)
@@ -83,6 +84,9 @@ struct Settings:View {
                 } else if let s=login {Browser(site:s)}
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
+            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-AccessProbe"))){
+                NavigationStack {PermissionsView()}
+            }
             .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-AboutProbe"))){
                 NavigationStack {AboutView()}
             }

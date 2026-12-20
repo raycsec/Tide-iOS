@@ -1,3 +1,3 @@
 "CFBundleDisplayName" = "拾流";
 "NSPhotoLibraryAddUsageDescription" = "將你選中的圖片和影片添加到系統相簿。";
-"NSPhotoLibraryUsageDescription" = "核對拾流儲存的項目，提醒重複下載並統計相簿用量。";
+"NSPhotoLibraryUsageDescription" = "儲存圖片、影片和原況照片，核對拾流存入的項目並提醒重複下載。";

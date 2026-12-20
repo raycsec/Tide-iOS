@@ -64,6 +64,7 @@ shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
 shot "$PHONE" zh-Hans light -StorageProbe Storage
 shot "$PHONE" zh-Hans dark -ConfigProbe Settings
+shot "$PHONE" zh-Hans dark -AccessProbe Permissions
 shot "$PHONE" zh-Hans dark -PrefsProbe Preferences
 shot "$PHONE" zh-Hans dark -AboutProbe About
 shot "$PHONE" zh-Hans light -GuideProbe Guide
@@ -71,6 +72,12 @@ shot "$PHONE" zh-Hans dark -GuideProbe GuideNight
 shot "$PHONE" zh-Hans dark -DuplicateProbe Duplicates
 shot "$PHONE" zh-Hans dark -AccountProbe Account
 shot "$PHONE" zh-Hans light -YouTubeProbe YouTube
+# A clean privacy state must trigger the system prompt on the first foreground.
+xcrun simctl terminate "$PHONE" "$bundle" || true
+xcrun simctl privacy "$PHONE" reset photos "$bundle"
+xcrun simctl privacy "$PHONE" reset photos-add "$bundle"
+shot "$PHONE" zh-Hans light -LaunchProbe FirstLaunch
+if test -f "$data/Documents/launch.txt"; then cat "$data/Documents/launch.txt" | tee -a out/Build.txt; fi
 xcrun simctl shutdown "$PHONE" || true
 boot "$DUO"
 install "$DUO"
@@ -84,3 +91,4 @@ grep -q 'PASS: ImageIO native versions' out/Build.txt
 grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
 grep -q 'PASS: re-save paired media' out/Build.txt
 grep -q 'PASS: active movie preview' out/Build.txt
+grep -q 'PASS: first foreground requested Photos access' out/Build.txt

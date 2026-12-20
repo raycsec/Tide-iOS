@@ -49,6 +49,9 @@ struct Root:View {
     @State private var lastChange = -1
     @State private var lookup:Task<Void,Never>?
     @State private var clipTask:Task<Void,Never>?
+    @State private var permissionsReady=false
+    @State private var requestingAccess=false
+    @State private var deferredLink:URL?
     @FocusState private var focused:Bool
     var body:some View {
         TabView(selection:$tab) {
@@ -62,6 +65,7 @@ struct Root:View {
             }
             Tab("设置",systemImage:"gearshape",value:3){Settings()}
         }
+        .disabled(!permissionsReady)
         .onReceive(center.$rows.map{$0.filter(\.active).count}.removeDuplicates()){badgeCount=$0}
         .onReceive(center.$rows.map{$0.filter{$0.phase == .finished}.map(\.id)}.removeDuplicates()){completedIDs=$0}
         .sheet(item:$selected,onDismiss:{history=HistoryItem.load()}){post in
@@ -70,12 +74,16 @@ struct Root:View {
             }
         }
         .onOpenURL {url in
-            route(url)
+            if permissionsReady {route(url)} else {deferredLink=url}
         }
-        .onReceive(incoming.$url){u in if let u=u{incoming.url=nil;selected=nil;open(u.absoluteString)}}
+        .onReceive(incoming.$url){u in
+            guard let u else{return}
+            incoming.url=nil;selected=nil
+            if permissionsReady {open(u.absoluteString)} else {deferredLink=u}
+        }
         .task{await LocalStorage.maintain()}
         .onChange(of:phase,initial:true){_,now in
-            if now == .active {WebSessions.shared.begin();center.reload();history=HistoryItem.load();readPasteboard()}
+            if now == .active {activate()}
         }
         .onChange(of:tab){_,current in if current==0 {readPasteboard()};if current==2 {history=HistoryItem.load()}}
         .onChange(of:autoClip){_,on in
@@ -105,7 +113,7 @@ struct Root:View {
                 selected=sample
             }
             else if args.contains("-HistoryProbe"){tab=2}
-            else if ["-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe"].contains(where:args.contains){tab=3}
+            else if ["-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe"].contains(where:args.contains){tab=3}
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe"){tab=1}
@@ -213,11 +221,32 @@ struct Root:View {
             } catch {if !Task.isCancelled {hint=error.localizedDescription}}
         }
     }
+    private func activate(){
+        guard !requestingAccess else{return}
+        if permissionsReady {resumeForeground();return}
+        requestingAccess=true
+        Task { @MainActor in
+            await LaunchAccess.request()
+            permissionsReady=true
+            requestingAccess=false
+            // The system prompt can return before the scene becomes active again.
+            if UIApplication.shared.applicationState == .active {resumeForeground()}
+        }
+    }
+    private func resumeForeground(){
+        WebSessions.shared.begin()
+        center.reload()
+        history=HistoryItem.load()
+        if let url=deferredLink {
+            deferredLink=nil
+            if url.scheme=="tide" {route(url)} else {open(url.absoluteString)}
+        } else {readPasteboard()}
+    }
     func readPasteboard(){
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-TideUITest") || ProcessInfo.processInfo.arguments.contains("-GalleryProbe"){return}
         #endif
-        guard autoClip,tab==0,selected==nil,!busy else{return}
+        guard permissionsReady,autoClip,tab==0,selected==nil,!busy else{return}
         let pb=UIPasteboard.general
         guard lastChange != pb.changeCount else{return}
         lastChange=pb.changeCount
