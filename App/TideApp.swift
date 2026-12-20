@@ -108,6 +108,7 @@ struct Root:View {
             var sample=SimulatorProbe.example()
             card=sample;link=sample.source
             if args.contains("-GalleryProbe"){selected=sample}
+            else if args.contains("-PhotoProbe"){selected=SimulatorProbe.photoExample()}
             else if args.contains("-PreviewProbe"){selected=sample}
             else if args.contains("-FormatsProbe"){
                 let cover=sample.cover

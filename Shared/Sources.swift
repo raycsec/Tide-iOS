@@ -122,10 +122,32 @@ enum ExpandedWeb {
             if let x=try? JSONSerialization.jsonObject(with:Data(json.utf8)){schema(x,depth:0)}
         }
         for link in body.hits(#"(?is)<a\s[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>"#).prefix(250) {add(link)}
-        for img in body.hits(#"(?is)(<img\s[^>]*>)"#).prefix(80) {
-            let candidates=img.one(#"(?i)\bsrcset\s*=\s*["']([^"']+)["']"#).split(separator:",")
-                .map{$0.split(whereSeparator:\.isWhitespace)}
-            if let best=candidates.max(by:{width($0)<width($1)})?.first {add(String(best));continue}
+        // A picture element and its srcset entries describe one image. Keep
+        // alternates together so selecting a format doesn't add another photo.
+        for img in body.hits(#"(?is)(<picture\b[^>]*>.*?</picture>|<img\s[^>]*>)"#).prefix(80) {
+            let sets=img.hits(#"(?i)\bsrcset\s*=\s*["']([^"']+)["']"#)
+            var choices=[(URL,Double)]()
+            for set in sets where !set.contains("data:") {
+                for part in set.split(separator:",").prefix(24) {
+                    let pieces=part.split(whereSeparator:\.isWhitespace)
+                    if let raw=pieces.first,let link=target(String(raw)){choices.append((link,width(pieces)))}
+                }
+            }
+            if !choices.isEmpty {
+                for raw in img.hits(#"(?i)\b(?:data-original|data-src|src)\s*=\s*["']([^"']+)["']"#) {
+                    if let link=target(raw){choices.append((link,0))}
+                }
+                var distinct=Set<URL>()
+                let addresses=choices.sorted{$0.1>$1.1}.map{$0.0}.filter{distinct.insert($0).inserted}
+                if let i=post.images.firstIndex(where:{!distinct.isDisjoint(with:$0.urls)}) {
+                    let old=post.images[i].urls.filter{!distinct.contains($0)}
+                    post.images[i].urls=Array((addresses+old).prefix(16))
+                } else if post.images.count<80 {
+                    post.images.append(Resource(kind:.image,urls:Array(addresses.prefix(16))))
+                }
+                seen.formUnion(distinct)
+                continue
+            }
             let w=Int(img.one(#"(?i)\bwidth=["']?(\d+)"#)) ?? 0
             let h=Int(img.one(#"(?i)\bheight=["']?(\d+)"#)) ?? 0
             if w>=480 || h>=480 || img.contains("data-original") {

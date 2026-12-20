@@ -26,28 +26,22 @@ struct Detail:View {
     @State var notice=""
     @State var saving=false
     @State var ready=false
-    @State var actual:[UUID:CGSize]=[:]
-    func adjusted(_ source:Resource)->Resource {
-        var item=source
-        if let s=actual[item.id] {item.w=Int(s.width);item.h=Int(s.height)}
-        return item
+    @AppStorage("photoPreference",store:Space.defaults) private var preference="AUTO"
+    @State private var versions=[UUID:[PhotoVersion]]()
+    @State private var overrides=[UUID:URL]()
+    @State private var specifying:Resource?
+    func adjusted(_ image:Resource)->Resource {
+        PhotoVersion.resolve(image,versions:versions[image.id] ?? [],preference:preference,manual:overrides[image.id])
     }
-    func measure(_ item:Resource) async {
-        guard actual[item.id]==nil,let url=item.urls.first,!url.isFileURL,(!item.key.isEmpty || item.w==0) else{return}
-        var request=Resolver.request(url,site:post.site)
-        request.setValue("bytes=0-32767",forHTTPHeaderField:"Range")
-        do {
-            let (bytes,response)=try await URLSession.shared.bytes(for:request)
-            guard let http=response as? HTTPURLResponse,(200...299).contains(http.statusCode) else{return}
-            var data=Data()
-            for try await byte in bytes {data.append(byte);if data.count>=32768 {break}}
-            let reader=CGImageSourceCreateIncremental(nil)
-            CGImageSourceUpdateData(reader,data as CFData,false)
-            if let info=CGImageSourceCopyPropertiesAtIndex(reader,0,nil) as? [CFString:Any],
-               let w=info[kCGImagePropertyPixelWidth] as? Int,let h=info[kCGImagePropertyPixelHeight] as? Int,w>0,h>0 {
-                actual[item.id]=CGSize(width:w,height:h)
-            }
-        } catch {}
+    private func options(_ item:Resource)->PhotoOptions {
+        let image=post.images.first{$0.id==item.id} ?? item
+        let binding=Binding<URL?>(get:{overrides[image.id]},set:{overrides[image.id]=$0})
+        return PhotoOptions(image:image,site:post.site,preference:preference,choices:versions[image.id] ?? [],choice:binding)
+    }
+    private func measure(_ item:Resource)async{
+        guard versions[item.id]==nil else{return}
+        let available=await PhotoInspector.inspect(item,site:post.site)
+        if !Task.isCancelled {versions[item.id]=available}
     }
     var current:Resource? {post.videos.indices.contains(videoIndex) ? post.videos[videoIndex]:nil}
     var selected:[Resource] {
@@ -107,6 +101,15 @@ struct Detail:View {
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-GalleryProbe") {viewer=true}
             if ProcessInfo.processInfo.arguments.contains("-FormatsProbe") {tracks=true}
+            #if MAIN_APP
+            if ProcessInfo.processInfo.arguments.contains("-PhotoProbe"),let image=post.images.first {
+                Task{
+                    await measure(image)
+                    try? await Task.sleep(for:.milliseconds(300))
+                    specifying=image
+                }
+            }
+            #endif
             #endif
             guard !ready else{return};ready=true
             if history==nil {HistoryItem.record(post)}
@@ -115,8 +118,10 @@ struct Detail:View {
             if maxEdge>0 {videoIndex=post.videos.firstIndex(where:{min($0.w,$0.h)<=maxEdge}) ?? max(0,post.videos.count-1)}
         }
         .fullScreenCover(isPresented:$viewer) {
-            PhotoViewer(items:post.images.map{adjusted($0)},site:post.site,index:$position,picked:$picked)
+            PhotoViewer(items:post.images.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options)
+                .task(id:position){if post.images.indices.contains(position){await measure(post.images[position])}}
         }
+        .sheet(item:$specifying){item in options(item)}
         .sheet(isPresented:$tracks){trackSheet}
         .sheet(item:$playing){resource in MoviePreview(resource:resource,site:post.site)}
     }
@@ -132,29 +137,42 @@ struct Detail:View {
             }
             LazyVGrid(columns:post.images.count==1 ? [GridItem(.flexible())] : [GridItem(.adaptive(minimum:142,maximum:320),spacing:12)],spacing:12){
                 ForEach(Array(post.images.enumerated()),id:\.element.id){i,pic in
-                    VStack(alignment:.leading,spacing:6){
-                    Color.clear.aspectRatio(post.images.count==1 ? 1.22:0.85,contentMode:.fit)
-                        .overlay{PhotoTile(item:pic,site:post.site)}
-                        .overlay(alignment:.bottomLeading){
-                            HStack(spacing:3){
-                                if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):tr("实况"))}
-                                Spacer(minLength:1)
-                                Text(adjusted(pic).resolution)
-                            }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom)).allowsHitTesting(false)
-                        }
-                        .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{position=i;viewer=true}
-                        .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.accessibilityLabel("选择图片 \(i+1)")}
-                        .task{await measure(pic)}
-                    HStack(spacing:5){
-                        FileSizeText(sources:adjusted(pic).fileComponents,site:post.site)
-                        Spacer()
-                        if post.images.count>1,let link=adjusted(pic).urls.first {
-                            CopyLinkButton(url:link)
-                        }
-                    }.font(.caption).foregroundStyle(.secondary).padding(.leading,3)
-                    }
+                    imageCell(pic,number:i)
                 }
             }
+        }
+    }
+    @ViewBuilder private func imageCell(_ pic:Resource,number i:Int)->some View {
+        let chosen=adjusted(pic)
+        VStack(alignment:.leading,spacing:6){
+        Color.clear.aspectRatio(post.images.count==1 ? 1.22:0.85,contentMode:.fit)
+            .overlay{PhotoTile(item:chosen,site:post.site)}
+            .overlay(alignment:.bottomLeading){
+                HStack(spacing:3){
+                    if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):tr("实况"))}
+                    Spacer(minLength:1)
+                    Text(chosen.resolution)
+                }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom)).allowsHitTesting(false)
+            }
+            .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{position=i;viewer=true}
+            .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.accessibilityLabel("选择图片 \(i+1)")}
+            .task{await measure(pic)}
+        HStack(spacing:3){
+            Button {specifying=pic} label:{
+                HStack(spacing:5){
+                    if versions[pic.id]==nil {ProgressView().controlSize(.small)}
+                    else {Image(systemName:"slider.horizontal.3")}
+                    VStack(alignment:.leading,spacing:3){
+                        Text(chosen.codec ?? tr("图片规格")).fontWeight(.semibold)
+                        FileSizeText(sources:chosen.fileComponents,site:post.site).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(.rect)
+            }.buttonStyle(.plain).foregroundStyle(Color.tide)
+                .disabled(versions[pic.id]==nil).accessibilityLabel("图片规格")
+            if post.images.count>1,let link=chosen.urls.first {
+                CopyLinkButton(url:link,compact:true)
+            }
+        }.font(.caption).padding(.horizontal,4)
         }
     }
     func mark(_ on:Bool)->some View {
@@ -228,7 +246,9 @@ struct Detail:View {
         saving=true
         Task {
             if album {_ = await Library.prepare()}
-            let ids=center.enqueue(assets,post:post,album:album,retries:retries)
+            let prepared=await PhotoInspector.prepared(assets,site:post.site,preference:preference)
+            guard !Task.isCancelled else{saving=false;return}
+            let ids=center.enqueue(prepared,post:post,album:album,retries:retries)
             onSubmit(ids)
         }
     }

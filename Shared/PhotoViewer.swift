@@ -35,6 +35,8 @@ struct PhotoViewer:View {
     @Binding var index:Int
     @Binding var picked:Set<UUID>
     var readOnly=false
+    var options:((Resource)->PhotoOptions)?=nil
+    @State private var showOptions=false
     @Environment(\.dismiss) private var dismiss
     @State private var fill=false
     @State private var chrome=true
@@ -68,7 +70,15 @@ struct PhotoViewer:View {
                             .background(.black.opacity(0.45),in:.circle).accessibilityLabel("关闭")
                     }.overlay{Text("\(index+1) / \(items.count)").font(.subheadline.bold()).monospacedDigit().shadow(radius:3)}
                     Spacer()
-                    Text(current.quality).font(.footnote.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7).shadow(radius:3)
+                    if options != nil {
+                        Button {showOptions=true} label:{
+                            Label(current.quality,systemImage:"slider.horizontal.3")
+                                .lineLimit(1).minimumScaleFactor(0.7)
+                                .padding(.horizontal,14).frame(minHeight:44)
+                        }.font(.footnote.monospacedDigit()).background(.black.opacity(0.48),in:.capsule)
+                    } else {
+                        Text(current.quality).font(.footnote.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7).shadow(radius:3)
+                    }
                     HStack(spacing:12) {
                         Button {fill.toggle()}label:{
                             Image(systemName:fill ? "arrow.down.right.and.arrow.up.left":"arrow.up.left.and.arrow.down.right").frame(width:44,height:44)
@@ -87,6 +97,7 @@ struct PhotoViewer:View {
         .background(.black,ignoresSafeAreaEdges:.all)
         .statusBarHidden(!chrome).preferredColorScheme(.dark)
         .onChange(of:index){_,_ in fill=false}
+        .sheet(isPresented:$showOptions){if let options {options(current)}}
     }
 }
 private struct ZoomPage:View {
@@ -118,7 +129,7 @@ private struct ZoomPage:View {
                 }else if photo==nil {ProgressView().tint(.white).allowsHitTesting(false)}
             }.frame(width:geo.size.width,height:geo.size.height).clipped()
         }.ignoresSafeArea()
-        .task(id:revision){
+        .task(id:String(revision)+(resource.urls.first?.absoluteString ?? "")){
             failed=false
             async let large=ImagePipeline.shared.fetch(resource.urls,site:site,full:true)
             if let u=resource.preview,u != resource.urls.first {

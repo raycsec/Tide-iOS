@@ -247,6 +247,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                   let type=CGImageSourceGetType(img) as String? else {error(item,"图片解码失败。");return}
             let ext=UTType(type)?.preferredFilenameExtension ?? ""
             item.fileExt=(ext=="jpeg" ? "jpg":ext.isEmpty ? "img":ext)
+            item.asset.codec=PhotoVersion.format(ext)
             if let info=CGImageSourceCopyPropertiesAtIndex(img,0,nil) as? [CFString:Any] {
                 item.asset.w=info[kCGImagePropertyPixelWidth] as? Int ?? item.asset.w
                 item.asset.h=info[kCGImagePropertyPixelHeight] as? Int ?? item.asset.h

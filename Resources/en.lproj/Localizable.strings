@@ -266,3 +266,12 @@
 "请返回国内站" = "Open mainland site";
 "请重新同步" = "Sync again";
 "中国大陆 +86" = "Mainland China +86";
+"图片格式偏好" = "Preferred image format";
+"AUTO 优先最高分辨率。没有偏好格式时自动回退，保留源文件。" = "AUTO picks the highest resolution. If unavailable, your preferred format falls back to AUTO. Files retain their original encoding.";
+"图片规格" = "Image options";
+"实况优先使用可配对的 JPEG 原件。" = "Live Photos prioritize compatible JPEG originals.";
+"只影响这张图片，文件按源站格式保存。" = "Applies to this photo only. The source file is saved as supplied.";
+"跟随偏好" = "Use preference";
+"可用版本" = "Available versions";
+"网页版本" = "Web version";
+"未读取到其他规格，保留源文件。" = "Other versions could not be read. Keeping the source file.";

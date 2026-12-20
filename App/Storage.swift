@@ -83,6 +83,7 @@ enum LocalStorage {
         await RecordCoverStore.shared.purge()
         await PairCache.shared.purge()
         await MediaSize.shared.purge()
+        await PhotoInspector.shared.purge()
         await Task.detached(priority:.utility){
             URLCache.shared.removeAllCachedResponses()
             trim(all:true)

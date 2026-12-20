@@ -6,7 +6,7 @@ import Foundation
 extension Resource {
     func historyKey(site:Site)->String {
         if kind == .video {return "video"}
-        let uri=urls.first
+        let uri=photoSource ?? urls.first
         let path:String
         if !key.isEmpty {path=key}
         else if site == .web {path=uri?.absoluteString ?? id.uuidString}
@@ -40,6 +40,9 @@ extension Transfer {
             media=[String(item.w),String(item.h),item.fpsLabel,item.codec ?? "",item.tag,String(item.rate),sound].joined(separator:"-")
         } else if site == .web && item.key.isEmpty {
             media=base?.absoluteString ?? ""
+        }
+        if item.kind != .video,let format=item.codec {
+            media=item.historyKey(site:site)+"|\(format)|\(item.w)x\(item.h)"
         }
         return [post,item.kind.rawValue,media].joined(separator:"|")
     }

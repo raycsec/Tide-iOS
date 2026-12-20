@@ -39,6 +39,7 @@ shot "$PHONE" zh-Hans dark -HomeProbe Night
 shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
 shot "$PHONE" zh-Hans light -PreviewProbe Preview
 shot "$PHONE" zh-Hans dark -FormatsProbe Formats
+shot "$PHONE" zh-Hans light -PhotoProbe PhotoOptions
 shot "$PHONE" zh-Hans light -HistoryProbe History
 shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
@@ -54,3 +55,4 @@ shot "$DUO" zh-Hant dark -HomeProbe DuoNight
 xcrun simctl shutdown "$DUO" || true
 grep -q 'PASS: WebKit mainland account checks' out/Build.txt
 grep -q 'PASS: partial 2/3, complete 3/3' out/Build.txt
+grep -q 'PASS: ImageIO native versions' out/Build.txt

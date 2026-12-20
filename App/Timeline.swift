@@ -124,14 +124,33 @@ struct HistoryDetail:View {
         guard record.url.scheme=="https",record.url.absoluteString.address != nil else{return false}
         return record.url.path.count>1 || record.url.query != nil
     }
+    private var completedFiles:AnyPublisher<[Transfer],Never> {
+        center.$rows.map { (rows:[Transfer])->[Transfer] in
+            rows.filter{$0.phase == .finished}
+        }.removeDuplicates(by:{ (lhs:[Transfer],rhs:[Transfer]) -> Bool in
+            lhs.map(\.id)==rhs.map(\.id)
+        }).eraseToAnyPublisher()
+    }
+    private func syncFiles(_ files:[Transfer]) {
+        let samePost=files.filter{HistoryItem($0).id==record.id}
+        refreshedFiles=Transfer.deduplicated(samePost)
+    }
     var body:some View {
-        Group {
+        content
+            .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
+            .onReceive(completedFiles,perform:syncFiles)
+            .refreshable{request+=1}
+            .task(id:request){await load()}
+    }
+    @ViewBuilder private var content:some View {
             if let post=stored {
                 Detail(post:post,center:center,history:current,historyPending:pending,historyError:error){_ in
                     dismiss();onSubmit()
                 }
                 .id(post.id)
-            }else{
+            }else{fallback}
+    }
+    private var fallback:some View {
                 ScrollView {
                     VStack(alignment:.leading,spacing:18){
                         Text(record.title).font(.title2.bold()).textSelection(.enabled)
@@ -141,15 +160,6 @@ struct HistoryDetail:View {
                         if !pending && canLoad {Button("重新解析",systemImage:"arrow.clockwise"){request+=1}}
                     }.frame(maxWidth:980,alignment:.leading).padding().frame(maxWidth:.infinity)
                 }.background(TideBackground())
-            }
-        }
-        .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
-        .onReceive(center.$rows.map{rows in rows.filter{$0.phase == .finished}}
-            .removeDuplicates(by:{$0.map(\.id)==$1.map(\.id)})){files in
-            refreshedFiles=Transfer.deduplicated(files.filter{HistoryItem($0).id==record.id})
-        }
-        .refreshable{request+=1}
-        .task(id:request){await load()}
     }
     private func load() async {
         pending=true;error=""

@@ -51,6 +51,7 @@ struct Resource: Codable, Identifiable, Hashable {
     var codec:String?=nil
     var tag:String=""
     var key:String=""
+    var photoSource:URL?=nil
     var resolution:String {w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? tr("源文件") : tr(tag)}
     var quality:String {
         let extra=[tag==resolution ? "" : tr(tag), fpsLabel,codec ?? "",rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000):""].filter{!$0.isEmpty}.joined(separator:" · ")
@@ -261,8 +262,9 @@ enum Resolver {
         if p.author.isEmpty {p.author=n.obj("user").str("nickName")}
         p.avatar=n.obj("user").str("avatar").address ?? n.obj("user").str("image").address
         for photo in n.rows("imageList") {
-            let raw=[photo.str("url"),photo.str("urlDefault")]+photo.rows("infoList").map{$0.str("url")}
-            let original=raw.compactMap{$0.address}.first
+            let raw=["urlOriginal","url","urlDefault","urlPre"].map{photo.str($0)}+photo.rows("infoList").map{$0.str("url")}
+            var images=raw.compactMap{$0.address}
+            let original=images.first
             var key=photo.str("fileId")
             if key.isEmpty {key=original?.absoluteString.one(#"sns-webpic-[^/]+/[^/]+/[^/]+/([^!?]+)"#) ?? ""}
             var item=Resource(kind:.image,urls:[original].compactMap{$0},w:photo.num("width"),h:photo.num("height"))
@@ -283,8 +285,10 @@ enum Resolver {
                 item.key=key
                 let source=("https://sns-img-bd.xhscdn.com/"+key).address
                 item.preview=source ?? original
-                item.urls=[source ?? original].compactMap{$0}
+                if let source {images.insert(source,at:0)}
             }
+            var seen=Set<URL>()
+            item.urls=Array(images.filter{seen.insert($0).inserted}.prefix(12))
             if !item.urls.isEmpty {p.images.append(item)}
         }
         let video=n.obj("video")
@@ -313,7 +317,8 @@ enum Resolver {
         var p=Post(source:page.url,site:.douyin,title:String(desc.prefix(36)),author:item.obj("author").str("nickname"),text:desc)
         p.avatar=item.obj("author").obj("avatar_thumb").urls().first ?? item.obj("author").obj("avatar_medium").urls().first
         for pic in item.rows("images") {
-            let urls=pic.urls()
+            var seen=Set<URL>()
+            let urls=(pic.obj("origin_image").urls()+pic.urls()+pic.obj("download_url_list").urls()+pic.urls("download_url_list")).filter{seen.insert($0).inserted}
             if !urls.isEmpty {p.images.append(Resource(kind:.image,urls:urls,preview:pic.obj("thumbnail").urls().first,w:pic.num("width"),h:pic.num("height")))}
         }
         let v=item.obj("video")

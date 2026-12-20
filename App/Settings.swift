@@ -12,6 +12,7 @@ struct Settings:View {
     @AppStorage("lanes",store:Space.defaults) var lanes=4
     @AppStorage("copy",store:Space.defaults) var copy=false
     @AppStorage("video",store:Space.defaults) var video=0
+    @AppStorage("photoPreference",store:Space.defaults) private var photoPreference="AUTO"
     @StateObject private var google=YouTubeAccount.shared
     @State private var login:Site?
     @Environment(\.scenePhase) var phase
@@ -44,7 +45,10 @@ struct Settings:View {
                     Toggle("默认勾选文案",isOn:$copy)
                 }
                 Section("下载偏好"){
-                    LabeledContent("图片",value:tr("保留源文件"))
+                    Picker("图片格式偏好",selection:$photoPreference){
+                        ForEach(PhotoVersion.preferences,id:\.self){name in Text(verbatim:name).tag(name)}
+                    }
+                    Text("AUTO 优先最高分辨率。没有偏好格式时自动回退，保留源文件。").font(.footnote).foregroundStyle(.secondary)
                     Picker("视频",selection:$video){ForEach([0,4320,2160,1440,1080,720,480],id:\.self){v in Text(v==0 ? tr("最高"):"\(v)p").tag(v)}}
                     Stepper("失败重试 \(retries) 次",value:$retries,in:0...3)
                     Picker("并行下载",selection:$lanes){

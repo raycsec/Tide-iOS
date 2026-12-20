@@ -31,12 +31,42 @@ import WebKit
         try? data.write(to:file)
         return Post(source:URL(string:"https://example.org/photo")!,site:.web,title:"Sunset · 01",images:[Resource(kind:.image,urls:[file],w:1080,h:1440)])
     }
+    static func photoExample()->Post {
+        var post=example()
+        let format=UIGraphicsImageRendererFormat()
+        format.scale=1
+        let still=UIImage(contentsOfFile:post.images[0].urls[0].path)!
+        for edge in [720,480] {
+            let size=CGSize(width:CGFloat(edge),height:CGFloat(edge)*4/3)
+            let renderer=UIGraphicsImageRenderer(size:size,format:format)
+            let data=renderer.image{_ in still.draw(in:CGRect(origin:.zero,size:size))}
+            let target=URL.temporaryDirectory.appendingPathComponent("option-\(edge).bin")
+            let bytes=edge==720 ? data.pngData():data.jpegData(compressionQuality:0.9)
+            try? bytes?.write(to:target)
+            post.images[0].urls.append(target)
+        }
+        return post
+    }
+    static func checkPhotos() async->Bool {
+        let item=photoExample().images[0]
+        let variants=await PhotoInspector.inspect(item,site:.web)
+        guard variants.count==3,variants.allSatisfy({($0.bytes ?? 0)>0}) else{return false}
+        let auto=PhotoVersion.resolve(item,versions:variants,preference:"AUTO",manual:nil)
+        let preferred=PhotoVersion.resolve(item,versions:variants,preference:"PNG",manual:nil)
+        let unavailable=PhotoVersion.resolve(item,versions:variants,preference:"AVIF",manual:nil)
+        let manual=PhotoVersion.resolve(item,versions:variants,preference:"PNG",manual:item.urls[2])
+        let batch=await PhotoInspector.prepared([item],site:.web,preference:"PNG")
+        return auto.w==1080 && auto.codec=="JPEG" && preferred.w==720 && preferred.codec=="PNG"
+            && auto.urls==unavailable.urls && manual.w==480 && manual.urls==[item.urls[2]]
+            && manual.historyKey(site:.web)==item.historyKey(site:.web) && batch.first?.urls==preferred.urls
+    }
     static func run() async {
         let remote=URL(string:"https://raw.githubusercontent.com/github/explore/main/topics/swift/swift.png")!
         let request=Resource(kind:.image,urls:[remote])
         let queue=Transfers.shared
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
         var lines=[String]()
+        if await checkPhotos() {lines.append("PASS: ImageIO native versions, AUTO, preferred format, fallback, batch and manual selection")}
         do {lines.append(try await signInFixtures())}
         catch {lines.append("Mainland sign-in test failed: "+String(describing:error))}
         do {
