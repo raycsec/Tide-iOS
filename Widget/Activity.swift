@@ -4,7 +4,7 @@ import WidgetKit
 
 @main
 struct TransferWidget: Widget {
-    private let accent=Color(red:0.49,green:0.55,blue:1)
+    private let accent=Color(red:0.10,green:0.76,blue:0.69)
     var body: some WidgetConfiguration {
         ActivityConfiguration(for:TransferAttributes.self) { ctx in
             HStack(spacing:14) {
