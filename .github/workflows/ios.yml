@@ -30,7 +30,7 @@ jobs:
         if: hashFiles('App/TideApp.swift') != ''
         run: bash Scripts/build.sh
       - uses: actions/upload-artifact@v6
-        if: hashFiles('out/Tide.ipa') != ''
+        if: always() && hashFiles('out/Tide.ipa') != ''
         with:
           name: Tide-unsigned
           path: out/

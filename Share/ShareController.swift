@@ -24,10 +24,10 @@ struct ShareRoot:View {
     var body:some View {
         NavigationStack {
             if let p=post {
-                Detail(post:p,center:center){ids in
+                Detail(post:p,center:center,shareClose:done){ids in
                     if Space.shared != nil {done()}
                     else {localIDs=ids;post=nil}
-                }.environment(\.shareClose,done)
+                }
             } else {
                 VStack(spacing:22){
                     if !localIDs.isEmpty {

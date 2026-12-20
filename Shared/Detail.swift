@@ -2,9 +2,6 @@ import SwiftUI
 import Photos
 import AVKit
 import ImageIO
-extension EnvironmentValues {
-    @Entry var shareClose:(()->Void)? = nil
-}
 
 extension Color {
     static let tide=Color(red:0.015,green:0.55,blue:0.52)
@@ -65,9 +62,9 @@ struct Thumb:View {
     }
 }
 struct Detail:View {
-    @Environment(\.shareClose) var shareClose
     let post:Post
     @ObservedObject var center:Transfers
+    var shareClose:(()->Void)?=nil
     var onSubmit:([UUID])->Void
     @Environment(\.dismiss) var dismiss
     @AppStorage("album",store:Space.defaults) var album=true
@@ -127,7 +124,7 @@ struct Detail:View {
         }
         .fullScreenCover(isPresented:$viewer){gallery}
         .sheet(isPresented:$qualities){qualitySheet}
-        .sheet(isPresented:Binding(get:{playing != nil},set:{if !$0 {playing=nil}})){
+        .sheet(isPresented:Binding(get:{playing != nil && !viewer},set:{if !$0 && !viewer {playing=nil}})){
             if let u=playing {MoviePreview(url:u)}
         }
     }

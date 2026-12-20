@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import ActivityKit
 import AppIntents
+import Combine
 
 final class Lifecycle:NSObject,UIApplicationDelegate {
     func application(_ application:UIApplication,handleEventsForBackgroundURLSession identifier:String,completionHandler:@escaping ()->Void) {
@@ -74,12 +75,9 @@ struct Root:View {
             lastChange = -1
             if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil}
         }
-        #if DEBUG
+        #if DEBUG && targetEnvironment(simulator)
         .task {
-            if ProcessInfo.processInfo.arguments.contains("-Demo") {
-                let sample=Post(source:URL(string:"https://example.org")!,site:.red,title:"海风经过的午后",author:"沿岸日记",text:"记录海岸与午后阳光。",images:[Resource(kind:.image,urls:[],w:3024,h:4032)])
-                card=sample;link=sample.source
-            }
+            if ProcessInfo.processInfo.arguments.contains("-TideUITest") {await SimulatorProbe.run()}
         }
         #endif
     }
@@ -152,7 +150,7 @@ struct Root:View {
     }
     func readPasteboard(){
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-Demo"){return}
+        if ProcessInfo.processInfo.arguments.contains("-TideUITest"){return}
         #endif
         guard autoClip,tab==0,selected==nil,!settings,!busy else{return}
         let pb=UIPasteboard.general
@@ -161,8 +159,12 @@ struct Root:View {
         clipTask?.cancel();link=nil;card=nil
         guard pb.hasStrings || pb.hasURLs else{return}
         clipTask=Task {
-            let found=try? await pb.detectPatterns(for:[.probableWebURL])
-            guard !Task.isCancelled,found?.contains(.probableWebURL)==true || pb.hasURLs,
+            let found:Bool=await withCheckedContinuation { continuation in
+                pb.detectPatterns(for:[UIPasteboard.DetectionPattern.probableWebURL]) { result in
+                    continuation.resume(returning:(try? result.get().isEmpty)==false)
+                }
+            }
+            guard !Task.isCancelled,found || pb.hasURLs,
                   let u=Resolver.link(pb.string ?? pb.url?.absoluteString ?? "") else{return}
             let direct=["mp4","mov","m4v","jpg","jpeg","webp","png","heic"].contains(u.pathExtension.lowercased())
             guard Site.detect(u) != .web || direct else{return}
