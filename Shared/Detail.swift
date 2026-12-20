@@ -49,7 +49,10 @@ struct Thumb:View {
             for u in [url,fallback].compactMap({$0}) {
                 for _ in 0...min(3,Space.defaults.object(forKey:"retries") as? Int ?? 2){
                     if Task.isCancelled {return}
-                    if let (data,_)=try? await URLSession.shared.data(for:Resolver.request(u,site:site)),
+                    let data:Data?
+                    if u.isFileURL {data=try? Data(contentsOf:u,options:.mappedIfSafe)}
+                    else {data=try? await URLSession.shared.data(for:Resolver.request(u,site:site)).0}
+                    if let data=data,
                        let src=CGImageSourceCreateWithData(data as CFData,nil),
                        let thumb=CGImageSourceCreateThumbnailAtIndex(src,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:fit ? 3000:700] as CFDictionary) {
                         image=UIImage(cgImage:thumb);return
@@ -139,6 +142,7 @@ struct Detail:View {
         .safeAreaInset(edge:.bottom){dock}
         .onAppear{
             guard !ready else{return};ready=true
+            HistoryItem.record(post)
             edge=Space.defaults.integer(forKey:"edge")
             quality=Space.defaults.object(forKey:"quality") as? Int ?? 95
             withText=Space.defaults.bool(forKey:"copy") && !post.caption.isEmpty

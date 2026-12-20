@@ -36,6 +36,9 @@ struct Transfer:Identifiable,Codable {
     var asset:Resource
     var album:Bool
     var retries:Int
+    var source:URL?=nil
+    var plan:SegmentPlan?
+    var plain:Bool?=nil
     var session=Space.own
     var phase:Phase = .waiting
     var message=""
@@ -78,6 +81,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     var sessions:[String:URLSession]=[:]
     var callbacks:[String:()->Void]=[:]
     var processing=Set<UUID>()
+    var joining=Set<UUID>()
+    var lanes:Int {min(8,max(1,Space.defaults.object(forKey:"lanes") as? Int ?? 4))}
     var batch=Set<UUID>()
     var previous=Date.distantPast
     var activity:Activity<TransferAttributes>?
@@ -96,7 +101,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             config.isDiscretionary=false
             if Space.shared != nil {config.sharedContainerIdentifier=Space.group}
         }
-        config.httpMaximumConnectionsPerHost=3
+        config.httpMaximumConnectionsPerHost=lanes
         config.timeoutIntervalForRequest=45
         config.timeoutIntervalForResource=86400
         config.waitsForConnectivity=true
@@ -113,7 +118,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let own=rows.filter{$0.session==Space.own && $0.active}
         rows=disk.map{d in own.first{$0.id==d.id} ?? d}
         for item in rows where item.phase == .processing && !processing.contains(item.id) && item.session==Space.own {
-            finish(item)
+            if item.plan != nil {assemble(item)} else {finish(item)}
         }
         #if MAIN_APP
         for item in rows where item.active && item.session==Space.shareID { _=session(item.session) }
@@ -130,7 +135,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         updateActivity(force:!t.active)
     }
     func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int)->[UUID] {
-        let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:retries)}
+        let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:retries,source:post.source)}
         for item in new {batch.insert(item.id);put(item)}
         beginActivity(post.title)
         for item in new {start(item)}
@@ -147,17 +152,34 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         item.generation=UUID()
         item.phase = .running
         item.message=item.attempt>0 ? (index>0 ? "备用地址":"重试 \(item.attempt)") : item.isSecond ? (item.asset.kind == .live ? "实况视频":"音轨") : ""
+        let probe=item.asset.kind == .video && !item.isSecond && item.plain != true && lanes>1
+        if probe {
+            req.setValue("bytes=0-\(SegmentPlan.first-1)",forHTTPHeaderField:"Range")
+            req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        }
         let task=session(item.session).downloadTask(with:req)
-        task.taskDescription=item.generation.uuidString
+        task.taskDescription=item.generation.uuidString+(probe ? ":0":"")
         if item.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,item.attempt)))}
         put(item);task.resume()
     }
     func row(_ task:URLSessionTask)->Transfer? {
         guard let ref=task.taskDescription else{return nil}
-        return rows.first{$0.generation.uuidString==ref && $0.phase == .running}
+        return rows.first{$0.generation.uuidString==String(ref.prefix(36)) && $0.phase == .running}
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
         guard var item=row(downloadTask),totalBytesExpectedToWrite>0 else{return}
+        if let index=segment(downloadTask) {
+            if var plan=item.plan,plan.pieces.indices.contains(index) {
+                plan.pieces[index].bytes=min(plan.pieces[index].count,totalBytesWritten)
+                item.plan=plan
+                item.progress=Double(plan.pieces.map(\.bytes).reduce(0,+))/Double(plan.total)*(item.dual ? 0.55:0.95)
+                put(item,persist:false)
+            } else if (downloadTask.response as? HTTPURLResponse)?.statusCode==200 {
+                item.progress=Double(totalBytesWritten)/Double(totalBytesExpectedToWrite)*(item.dual ? 0.55:0.95)
+                put(item,persist:false)
+            }
+            return
+        }
         let f=min(1,Double(totalBytesWritten)/Double(totalBytesExpectedToWrite))
         let percent=item.dual ? (item.isSecond ? 0.55+f*0.4:f*0.55):f*0.95
         if percent-item.progress>=0.01 {item.progress=percent;put(item,persist:false)}
@@ -167,6 +189,17 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let http=downloadTask.response as? HTTPURLResponse
         let code=http?.statusCode ?? 0
         let mime=http?.mimeType ?? ""
+        if let idx=segment(downloadTask),!(idx==0 && code==200) {
+            if code==206,let http=http {
+                receive(item,part:idx,response:http,path:location)
+            } else {fallback(item)}
+            return
+        }
+        if code==206,let value=http?.value(forHTTPHeaderField:"Content-Range") {
+            let total=Int64(value.split(separator:"/").last.map(String.init) ?? "") ?? -1
+            let length=(try? location.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0
+            guard total==Int64(length) else{error(item,"文件返回不完整。");return}
+        }
         guard (200...299).contains(code),!mime.contains("html"),!mime.contains("json"),!mime.contains("mpegurl") else {
             error(item,"HTTP \(code)，链接失效或没有访问权限。");return
         }
@@ -191,12 +224,17 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             try? FileManager.default.removeItem(at:dest)
             try FileManager.default.moveItem(at:location,to:dest)
         } catch {fail(item,"写入失败，请检查剩余空间。");return}
+        advance(item)
+    }
+    func advance(_ original:Transfer) {
+        var item=original
         if item.dual && !item.isSecond {
             item.isSecond=true;item.attempt=0;item.progress=0.55;start(item)
         } else {finish(item)}
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
         guard let e=e,let item=row(task) else{return}
+        if segment(task) != nil {fallback(item);return}
         error(item,e.localizedDescription)
     }
     func error(_ item:Transfer,_ reason:String){
@@ -236,6 +274,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func retry(_ item:Transfer,save:Bool=false) {
         var t=item
+        clearParts(item);t.plan=nil
         t.session=Space.own
         if save {t.album=true}
         batch.insert(t.id)
@@ -251,7 +290,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard item.phase == .running else{return}
         var t=item
         t.phase = .cancelled;t.message="已停止";put(t)
-        session(t.session).getAllTasks{tasks in tasks.filter{$0.taskDescription==item.generation.uuidString}.forEach{$0.cancel()}}
+        stopTasks(item)
     }
     func remove(_ item:Transfer){
         guard !item.active else{return}
@@ -264,7 +303,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         flushed.insert(name);release(name)
     }
     func release(_ name:String){
-        guard flushed.contains(name),!rows.contains(where:{$0.session==name && processing.contains($0.id)}) else{return}
+        guard flushed.contains(name),!rows.contains(where:{$0.session==name && (processing.contains($0.id) || joining.contains($0.id))}) else{return}
         flushed.remove(name)
         callbacks.removeValue(forKey:name)?()
     }

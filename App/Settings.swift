@@ -11,6 +11,7 @@ struct Settings:View {
     @AppStorage("edge",store:Space.defaults) var edge=0
     @AppStorage("quality",store:Space.defaults) var quality=95
     @AppStorage("retries",store:Space.defaults) var retries=2
+    @AppStorage("lanes",store:Space.defaults) var lanes=4
     @AppStorage("copy",store:Space.defaults) var copy=false
     @AppStorage("video",store:Space.defaults) var video=0
     @State private var login:Site?
@@ -31,6 +32,10 @@ struct Settings:View {
                     Picker("JPEG 质量",selection:$quality){ForEach([95,90,85,75],id:\.self){Text("Q\($0)").tag($0)}}
                     Picker("视频",selection:$video){ForEach([0,4320,2160,1440,1080,720,480],id:\.self){v in Text(v==0 ? "最高":"\(v)p").tag(v)}}
                     Stepper("失败重试 \(retries) 次",value:$retries,in:0...3)
+                    Picker("并行下载",selection:$lanes){
+                        ForEach([1,2,4,6,8],id:\.self){n in Text(n==1 ? "单路":"\(n) 路").tag(n)}
+                    }
+                    Text("支持分段的大视频会并行下载。实际并发由系统和服务器决定。").font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
                     ForEach(Site.allCases.filter{$0 != .web},id:\.self){site in

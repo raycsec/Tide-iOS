@@ -1,0 +1,46 @@
+import Foundation
+
+struct Segment:Codable {
+    let start:Int64
+    let end:Int64
+    var bytes:Int64=0
+    var done=false
+    var count:Int64 {end-start+1}
+    var header:String {"bytes=\(start)-\(end)"}
+}
+struct SegmentPlan:Codable {
+    var total:Int64
+    var validator:String
+    var pieces:[Segment]
+    static let first:Int64=1024*1024
+    static func layout(_ length:Int64,lanes:Int,validator:String)->SegmentPlan? {
+        guard length>=8*first,length<128*1024*first,lanes>=2,lanes<=8,!validator.isEmpty else{return nil}
+        var parts=[Segment(start:0,end:first-1,bytes:first,done:true)]
+        let step=(length-first+Int64(lanes)-1)/Int64(lanes)
+        var offset=first
+        while offset<length {
+            let end=min(length-1,offset+step-1)
+            parts.append(Segment(start:offset,end:end))
+            offset=end+1
+        }
+        return SegmentPlan(total:length,validator:validator,pieces:parts)
+    }
+    func concatenate(at folder:URL,output:URL)throws {
+        let temp=folder.appendingPathComponent("assembled.tmp")
+        try? FileManager.default.removeItem(at:temp)
+        guard FileManager.default.createFile(atPath:temp.path,contents:nil) else{throw Problem("空间不足。")}
+        let handle=try FileHandle(forWritingTo:temp)
+        defer {try? handle.close();try? FileManager.default.removeItem(at:temp)}
+        for (i,p) in pieces.enumerated(){
+            guard p.done,try handle.offset()==UInt64(p.start) else{throw Problem("缺少分段。")}
+            let input=try FileHandle(forReadingFrom:folder.appendingPathComponent("part-\(i)"))
+            defer {try? input.close()}
+            while let chunk=try input.read(upToCount:512*1024),!chunk.isEmpty {try handle.write(contentsOf:chunk)}
+            guard try handle.offset()==UInt64(p.end+1) else{throw Problem("分段大小不一致。")}
+        }
+        guard try handle.offset()==UInt64(total) else{throw Problem("合并校验失败。")}
+        try handle.close()
+        try? FileManager.default.removeItem(at:output)
+        try FileManager.default.moveItem(at:temp,to:output)
+    }
+}

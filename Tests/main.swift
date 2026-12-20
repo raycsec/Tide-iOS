@@ -35,3 +35,24 @@ let bridge=try! LiveImport.parse(linkTask("sns-video-v3.xhscdn.com")).assets()
 precondition(bridge.count==1 && bridge[0].kind == .live && bridge[0].motionMillis==6000)
 precondition((try? LiveImport.parse(linkTask("sns-video-v3.xhscdn.com.invalid"))) == nil)
 print("PASS: native Live Photo handoff validation")
+func checkParts() throws {
+    let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+    defer {try? FileManager.default.removeItem(at:dir)}
+    for lanes in [2,4,6,8] {
+        var plan=SegmentPlan.layout(8*1024*1024+143,lanes:lanes,validator:"strong")!
+        var source=Data()
+        for i in plan.pieces.indices {
+            let data=Data(repeating:UInt8(i+11),count:Int(plan.pieces[i].count))
+            try data.write(to:dir.appendingPathComponent("part-\(i)"))
+            source.append(data)
+            plan.pieces[i].done=true
+        }
+        let out=dir.appendingPathComponent("completed.mp4")
+        try plan.concatenate(at:dir,output:out)
+        let merged=try Data(contentsOf:out)
+        precondition(source==merged && Int64(merged.count)==plan.total)
+    }
+}
+try checkParts()
+print("PASS: 2/4/6/8-way segment recombination")

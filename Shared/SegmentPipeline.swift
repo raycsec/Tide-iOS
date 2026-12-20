@@ -1,0 +1,85 @@
+import Foundation
+
+extension Transfers {
+    func segment(_ task:URLSessionTask)->Int? {
+        let parts=task.taskDescription?.split(separator:":") ?? []
+        return parts.count==2 ? Int(parts[1]):nil
+    }
+    func stopTasks(_ item:Transfer) {
+        let prefix=item.generation.uuidString
+        session(item.session).getAllTasks{tasks in tasks.filter{$0.taskDescription?.hasPrefix(prefix)==true}.forEach{$0.cancel()}}
+    }
+    func clearParts(_ t:Transfer) {
+        for i in t.plan?.pieces.indices ?? 0..<0 {try? FileManager.default.removeItem(at:t.file("part-\(i)"))}
+    }
+    func fallback(_ item:Transfer) {
+        stopTasks(item)
+        clearParts(item)
+        var t=item;t.plan=nil;t.plain=true;t.progress=0
+        start(t)
+    }
+    func receive(_ original:Transfer,part:Int,response:HTTPURLResponse,path:URL) {
+        var t=original
+        let content=response.value(forHTTPHeaderField:"Content-Range") ?? ""
+        let length=Int64(content.split(separator:"/").last.map(String.init) ?? "") ?? 0
+        let size=Int64((try? path.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)
+        let tag=response.value(forHTTPHeaderField:"ETag") ?? ""
+        let validator=tag.hasPrefix("\"") ? tag:(response.value(forHTTPHeaderField:"Last-Modified") ?? "")
+        if part==0 {
+            if length==size && size>0 && content=="bytes 0-\(size-1)/\(size)" {
+                guard validMP4(path) else{fallback(t);return}
+                do {
+                    try? FileManager.default.removeItem(at:t.primary)
+                    try FileManager.default.moveItem(at:path,to:t.primary)
+                    advance(t)
+                } catch {fail(t,"无法保存视频。")}
+                return
+            }
+            if !validMP4(path) {fallback(t);return}
+            t.plan=SegmentPlan.layout(length,lanes:lanes,validator:validator)
+        }
+        guard var plan=t.plan,plan.total==length,plan.validator==validator,plan.pieces.indices.contains(part) else{fallback(t);return}
+        let p=plan.pieces[part]
+        guard content=="bytes \(p.start)-\(p.end)/\(length)",size==p.count else{fallback(t);return}
+        do {
+            let dest=t.file("part-\(part)")
+            try? FileManager.default.removeItem(at:dest)
+            try FileManager.default.moveItem(at:path,to:dest)
+        } catch {fallback(t);return}
+        plan.pieces[part].done=true;plan.pieces[part].bytes=size
+        t.plan=plan
+        t.message="并行下载 · \(plan.pieces.count-1) 路"
+        put(t)
+        if part==0 {
+            guard let u=t.urls.dropFirst(max(0,t.attempt-t.retries)).first else{fallback(t);return}
+            for i in plan.pieces.indices.dropFirst() {
+                var request=Resolver.request(u,site:t.site)
+                request.setValue(plan.pieces[i].header,forHTTPHeaderField:"Range")
+                request.setValue(plan.validator,forHTTPHeaderField:"If-Range")
+                request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+                let task=session(t.session).downloadTask(with:request)
+                task.taskDescription=t.generation.uuidString+":\(i)"
+                task.resume()
+            }
+        } else if plan.pieces.allSatisfy(\.done) {assemble(t)}
+    }
+    func validMP4(_ u:URL)->Bool {
+        guard let f=try? FileHandle(forReadingFrom:u) else{return false}
+        defer {try? f.close()}
+        guard let data=try? f.read(upToCount:12),data.count>=12 else{return false}
+        return ["ftyp","styp","moof","mdat"].contains(String(decoding:data[4..<8],as:UTF8.self))
+    }
+    func assemble(_ original:Transfer) {
+        guard let plan=original.plan,joining.insert(original.id).inserted else{return}
+        var t=original
+        t.phase = .processing;t.message="校验分段";put(t)
+        let folder=t.folder,output=t.primary
+        Task {
+            defer {joining.remove(t.id);release(t.session)}
+            do {
+                try await Task.detached(priority:.utility){try plan.concatenate(at:folder,output:output)}.value
+                clearParts(t);t.plan=nil;advance(t)
+            }catch{fallback(t)}
+        }
+    }
+}
