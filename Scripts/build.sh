@@ -26,7 +26,9 @@ for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'Pl
  assert set(p['UIDeviceFamily'])=={1,2},(suffix,p.get('UIDeviceFamily'))
  if not suffix:
   assert len(p['UISupportedInterfaceOrientations~ipad'])==4 and not p.get('UIRequiresFullScreen',False)
-  assert p['BGTaskSchedulerPermittedIdentifiers']==[identity+'.finalize']
+  assert 'processing' in p['UIBackgroundModes']
+  assert set(p['BGTaskSchedulerPermittedIdentifiers'])=={identity+'.finalize',identity+'.downloadBatch.*'},p['BGTaskSchedulerPermittedIdentifiers']
+  assert '127.0.0.1' not in str(p.get('NSAppTransportSecurity',{}))
   assert p['CFBundleURLTypes'][0]['CFBundleURLName']==identity
  assert p['MinimumOSVersion']=='27.3' and p['DTSDKName'].startswith('iphoneos27.3') and (target/p['CFBundleExecutable']).stat().st_size>10000
  assert not (target/'embedded.mobileprovision').exists()
