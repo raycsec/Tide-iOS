@@ -33,6 +33,9 @@ enum LocalStorage {
     }
     static func media(_ url:URL)->Bool {
         let relative=url.deletingLastPathComponent()
+        if relative.lastPathComponent=="stream-parts" {
+            return UUID(uuidString:relative.deletingLastPathComponent().lastPathComponent) != nil && url.lastPathComponent != "plan.json"
+        }
         return UUID(uuidString:relative.lastPathComponent) != nil && url.lastPathComponent != "task.json"
     }
     static func thumbs()->[(URL,Int64,Date)] {

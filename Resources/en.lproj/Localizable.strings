@@ -559,3 +559,12 @@
 "页面图片" = "Page images";
 "页面未加载完成，可重试或扫描当前内容。" = "Page incomplete. Retry or scan what is visible.";
 "页面没有静态媒体，可打开网页扫描动态内容。" = "No static media found. Scan for dynamic content.";
+"静默扫描动态内容" = "Scan dynamic content silently";
+"自动补充关联图集" = "Include linked gallery";
+"网页扫描" = "Web scanning";
+"仅在预览时加载网页。关联图集限同目录的单个图片入口。" = "Renders pages only in preview. Includes a single linked gallery in the same folder.";
+"下载当前" = "Save current";
+"分片按顺序下载。" = "Segments download one at a time.";
+"适用于分片流和支持分段的大视频。" = "Applies to streams and large videos with range support.";
+"并行解析 %ld 路" = "Parallel parsing · %ld";
+"控制同时处理的任务数，结果不限条数。" = "Controls concurrency. No result count limit.";

@@ -20,7 +20,7 @@ private struct HTMLTag {
         let attrs=match.range(at:3)
         if !closing,attrs.length>0,attrs.length<524288 {
             Self.attributes.enumerateMatches(in:original,range:attrs){item,_,_ in
-                guard let m=item,fields.count<160 else{return}
+                guard let m=item else{return}
                 let key=body.substring(with:m.range(at:1)).lowercased()
                 guard fields[key]==nil else{return}
                 for index in 2...4 where m.range(at:index).location != NSNotFound {
@@ -42,7 +42,7 @@ extension WebCatalog {
         regex.enumerateMatches(in:text,range:NSRange(text.startIndex...,in:text)){match,_,stop in
             guard let match,let r=Range(match.range(at:1),in:text) else{return}
             values.append(String(text[r]))
-            if values.count>=Self.maximum*2 {stop.pointee=true}
+            if Task.isCancelled {stop.pointee=true}
         }
         return values
     }
@@ -94,19 +94,26 @@ extension WebCatalog {
                 if let object=row[key]{schema(object,at:base,depth:depth+1)}
             }
         } else if let array=root as? [Any] {
-            for value in array.prefix(Self.maximum) {schema(value,at:base,depth:depth+1)}
+            for value in array {schema(value,at:base,depth:depth+1)}
         } else if let text=root as? String,let url=WebLink.target(text,at:base) {reference(url,origin:.page)}
     }
     static func srcset(_ input:String,base:URL,width:Int=0)->[(URL,Double)] {
         // A comma may occur inside a URL. Split on descriptor boundaries.
         var candidates=[(URL,Double)]()
         var rest=input[...]
-        while !rest.isEmpty && candidates.count<32 {
+        while !rest.isEmpty && !Task.isCancelled {
             rest=rest.drop(while:{$0.isWhitespace || $0==","})
             let name=rest.prefix(while:{!$0.isWhitespace})
             if name.isEmpty {break}
             rest=rest.dropFirst(name.count)
             let raw=name.last=="," ? String(name.dropLast()):String(name)
+            if raw.contains(",") && !raw.lowercased().hasPrefix("data:") && !raw.contains("?") {
+                let links=raw.components(separatedBy:",").compactMap{WebLink.target($0,at:base)}
+                if links.count>1 && links.allSatisfy({WebLink.mediaKind($0) == .image}) {
+                    for u in links {candidates.append((u,0))}
+                    continue
+                }
+            }
             var scale=0.0
             if name.last != "," {
                 let token=rest.prefix(while:{$0 != ","})
@@ -143,14 +150,15 @@ extension WebCatalog {
         var base=document,baseRead=false
         var picture:[(URL,Double)]?
         var insideVideo=false,clip:String?,poster:URL?,anchor:URL?
+        var openGraphVideo:URL?
+        var openGraphType=""
+        var openGraphMeta=Object()
         var openTag:HTMLTag?,start=0
         // Iterate in document order. Treat script, style and title as raw text.
         var catalog=self
-        var count=0
         HTMLTag.tags.enumerateMatches(in:body,range:NSRange(location:0,length:text.length)){match,_,stop in
             guard let m=match else{return}
-            count+=1
-            if count>90000 || Task.isCancelled {catalog.info.clipped=true;stop.pointee=true;return}
+            if Task.isCancelled {stop.pointee=true;return}
             if let open=openTag {
                 guard m.range(at:1).length>0,text.substring(with:m.range(at:2)).lowercased()==open.name else{return}
                 let raw=text.substring(with:NSRange(location:start,length:m.range.location-start))
@@ -172,7 +180,7 @@ extension WebCatalog {
                 let ranked=entries.sorted{$0.1>$1.1}.map(\.0)
                 if let anchor,WebLink.mediaKind(anchor) == .video {
                     catalog.video(anchor,origin:origin,poster:ranked.first)
-                }
+                }else if depth==0,let anchor {catalog.linkedImage(anchor)}
                 catalog.image(ranked,origin:origin)
             }
             if tag.closing {
@@ -195,6 +203,9 @@ extension WebCatalog {
                     }
                 }
             }
+            for (key,raw) in tag.attr where key.hasPrefix("on") && (key=="onclick" || key=="onmouseover" || key=="onload") {
+                catalog.script(raw,base:base)
+            }
             switch name {
             case "base":
                 if !baseRead,let u=link("href") {base=u;baseRead=true}
@@ -212,8 +223,15 @@ extension WebCatalog {
                     if depth==0 && (catalog.post.text.isEmpty || field=="og:description") {catalog.post.text=String(value.prefix(20000))}
                 case "og:image","og:image:url","og:image:secure_url","twitter:image","twitter:image:src","image","thumbnailurl":
                     if let u=link("content") {catalog.image([u],origin:origin)}
+                case "og:video:type","twitter:player:stream:content_type":openGraphType=value
+                case "og:video:width":openGraphMeta["width"]=value
+                case "og:video:height":openGraphMeta["height"]=value
+                case "og:video:fps":openGraphMeta["fps"]=value
                 case "og:video","og:video:url","og:video:secure_url","twitter:player:stream","contenturl":
-                    if let u=link("content") {catalog.reference(u,origin:origin,poster:catalog.post.cover)}
+                    if let u=link("content") {
+                        openGraphVideo=u
+                        catalog.reference(u,origin:origin,poster:catalog.post.cover)
+                    }
                 default:break
                 }
             case "link":
@@ -261,6 +279,10 @@ extension WebCatalog {
             }
         }
         if let picture {catalog.image(picture.sorted{$0.1>$1.1}.map(\.0),origin:origin)}
+        if let u=openGraphVideo,WebLink.mediaKind(u) == .video || openGraphType.hasPrefix("video/") ||
+            WebLink.stream(u,type:openGraphType) != nil {
+            catalog.video(u,origin:origin,poster:catalog.post.cover,meta:openGraphMeta,type:openGraphType)
+        }
         self=catalog
     }
 }

@@ -48,9 +48,8 @@ struct StreamPlan:Codable,Sendable {
     var sound:[StreamSlice]=[]
     var count:Int {video.count+sound.count}
     subscript(_ i:Int)->StreamSlice {i<video.count ? video[i]:sound[i-video.count]}
-    static let maximum=16384
     func validated()throws->Self {
-        guard !video.isEmpty,count<=Self.maximum else{throw StreamIssue.tooLarge}
+        guard !video.isEmpty else{throw StreamIssue.invalid}
         var total=0
         for index in 0..<count {
             let slice=self[index]
@@ -80,7 +79,6 @@ enum HLS {
         let rows=text.trimmingCharacters(in:CharacterSet(charactersIn:"\u{feff} \t\r\n"))
             .split(whereSeparator:\.isNewline).map{$0.trimmingCharacters(in:.whitespaces)}.filter{!$0.isEmpty}
         guard rows.first=="#EXTM3U" else{throw StreamIssue.invalid}
-        guard rows.count<=150000 else{throw StreamIssue.tooLarge}
         return rows
     }
     private static func checkProtection(_ fields:[String:String])throws {
@@ -129,7 +127,6 @@ enum HLS {
             v.fps=meta.frames ?? v.fps;v.codec=meta.encoding ?? v.codec
             v.tag="HLS"
             outputs.append(v)
-            guard outputs.count<=128 else{throw StreamIssue.tooLarge}
         }
         if isMaster {
             guard !outputs.isEmpty else{throw StreamIssue.invalid}
@@ -204,7 +201,7 @@ enum HLS {
                 let key=locator.map{StreamSlice.Protection(locator:$0,iv:iv ?? sequenceIV(seq))}
                 slices.append(StreamSlice(url:url,range:range,protection:key))
                 seq+=1;pendingRange=nil
-                if slices.count>StreamPlan.maximum {throw StreamIssue.tooLarge}
+                try Task.checkCancellation()
             }
         }
         guard slices.contains(where:{!$0.isInit}),pendingRange==nil else{throw StreamIssue.invalid}

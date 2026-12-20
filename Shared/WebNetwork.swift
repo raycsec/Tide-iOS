@@ -21,7 +21,7 @@ enum WebNetwork {
         cfg.httpCookieStorage=nil;cfg.urlCache=nil;cfg.urlCredentialStorage=nil
         cfg.httpShouldSetCookies=false
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpMaximumConnectionsPerHost=4
+        cfg.httpMaximumConnectionsPerHost=WebConcurrency.maximum
         cfg.timeoutIntervalForRequest=8;cfg.timeoutIntervalForResource=16
         return URLSession(configuration:cfg,delegate:WebRedirect(sameOrigin:strict),delegateQueue:nil)
     }
@@ -84,6 +84,26 @@ enum WebNetwork {
         }
         guard key.count==16 else{throw StreamIssue.missingKey}
         return key
+    }
+
+    static func header(_ url:URL,offset:Int)async throws->(data:Data,total:Int)? {
+        guard offset>=0,offset<Int.max-131072,WebLink.isPublic(url) else{return nil}
+        var req=Resolver.request(url,site:.web)
+        req.timeoutInterval=4
+        req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        req.setValue("bytes=\(offset)-\(offset+131071)",forHTTPHeaderField:"Range")
+        let (stream,response)=try await client.bytes(for:req)
+        defer{stream.task.cancel()}
+        guard let http=response as? HTTPURLResponse,let range=SizeHeader.partial(http),
+              range.start==offset,range.end<offset+131072,let length=Int(exactly:range.total) else{return nil}
+        SizeHeader.record(url,metadata:["size":length])
+        var data=Data()
+        for try await byte in stream {
+            guard data.count<131072 else{return nil}
+            data.append(byte)
+        }
+        guard data.count==Int(range.end-range.start+1) else{return nil}
+        return (data,length)
     }
 
     /// Remove only definitive failures. Many CDNs disallow HEAD while a GET

@@ -18,13 +18,11 @@ enum DASH {
     private final class Reader:NSObject,XMLParserDelegate {
         var nodes=[Node("root",[:])]
         var error:StreamIssue?
-        var count=0
         func parser(_ parser:XMLParser,didStartElement elementName:String,namespaceURI:String?,
                     qualifiedName qName:String?,attributes attrs:[String:String]=[:]){
-            count+=1
             let name=elementName.split(separator:":").last.map(String.init) ?? elementName
             if name.lowercased()=="contentprotection" || name.lowercased()=="pssh" {error = .protected;parser.abortParsing();return}
-            if nodes.count>=32 || count>60000 {error = .tooLarge;parser.abortParsing();return}
+            if nodes.count>=32 {error = .tooLarge;parser.abortParsing();return}
             let n=Node(name,attrs)
             nodes.last?.children.append(n);nodes.append(n)
         }
@@ -85,7 +83,6 @@ enum DASH {
                                 attributes:attrs,nodes:lineage,seconds:seconds)
                 if content.hasPrefix("video") || attrs["width"] != nil {videos.append(track)}
                 else if content.hasPrefix("audio") {audios.append(track)}
-                if videos.count+audios.count>384 {throw StreamIssue.tooLarge}
             }
         }
         guard !videos.isEmpty else{throw StreamIssue.invalid}
@@ -143,7 +140,7 @@ enum DASH {
                 let link=value == nil ? (track.direct ? track.base:nil):WebLink.target(value,at:track.base)
                 guard let url=link else{throw StreamIssue.invalid}
                 slices.append(StreamSlice(url:url,range:try interval(node.attrs[header ? "range":"mediaRange"]),isInit:header))
-                if slices.count>StreamPlan.maximum {throw StreamIssue.tooLarge}
+                try Task.checkCancellation()
             }
             guard slices.contains(where:{!$0.isInit}) else{throw StreamIssue.invalid}
             return slices
@@ -166,7 +163,8 @@ enum DASH {
         let end=track.seconds.map{Int64(ceil($0*Double(scale)))+origin}
         var urlBudget=0
         func add(_ d:Int64)throws {
-            guard slices.count<StreamPlan.maximum,urlBudget<=12*1024*1024 else{throw StreamIssue.tooLarge}
+            try Task.checkCancellation()
+            guard urlBudget<=12*1024*1024 else{throw StreamIssue.tooLarge}
             guard num<Int64.max,t>=0,d>0,t<=Int64.max-d else{throw StreamIssue.invalid}
             let u=try expand(media,track,number:num,time:t)
             urlBudget+=u.absoluteString.utf8.count
@@ -177,7 +175,7 @@ enum DASH {
             let entries=timeline.all("S")
             for (i,n) in entries.enumerated(){
                 guard let d=Int64(n.attrs["d"] ?? ""),d>0,
-                      let repeatCount=Int(n.attrs["r"] ?? "0"),repeatCount >= -1,repeatCount<StreamPlan.maximum
+                      let repeatCount=Int(n.attrs["r"] ?? "0"),repeatCount >= -1
                 else{throw StreamIssue.invalid}
                 if let raw=n.attrs["t"] {guard let start=Int64(raw),start>=0 else{throw StreamIssue.invalid};t=start}
                 if repeatCount == -1 {

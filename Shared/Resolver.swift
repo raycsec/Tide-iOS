@@ -160,6 +160,7 @@ enum Resolver {
     }
     static func request(_ u:URL,site:Site)->URLRequest {
         var r=URLRequest(url:u,timeoutInterval:20)
+        if site == .web {r.httpShouldHandleCookies=false}
         r.setValue((site == .bili || site == .youtube) ? desktop:mobile,forHTTPHeaderField:"User-Agent")
         if site == .red,let host=u.host?.lowercased(),host=="rednote.com" || host.hasSuffix(".rednote.com"){
             r.setValue("https://www.rednote.com/",forHTTPHeaderField:"Referer")
@@ -200,7 +201,7 @@ enum Resolver {
                 post.images=post.images.filter{!$0.urls.isEmpty}
                 post.videos=post.videos.filter{!$0.urls.isEmpty}
                 if post.site != .web {post.videos.sort(by:VideoProfile.higher)}
-                guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty || post.warning != nil else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
+                guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty || post.warning != nil || post.webScan != nil else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
                 if post.title.isEmpty {post.title=String(post.text.prefix(36))}
                 if post.title.isEmpty {post.title=post.site.label+tr("作品")}
                 return post
@@ -219,7 +220,7 @@ enum Resolver {
         if site == .youtube {return try await YouTubeSource.resolve(u)}
         let page:Page
         do {
-            if site == .web {page=try await WebNetwork.read(u,limit:6*1024*1024,timeout:15)}
+            if site == .web {page=try await WebNetwork.read(u,limit:WebConcurrency.documentBytes,timeout:15)}
             else {page=try await fetch(u,site:site)}
         }
         catch {

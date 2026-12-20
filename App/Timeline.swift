@@ -372,7 +372,8 @@ struct HistoryDetail:View {
                 return
             }
             #endif
-            let result=try await Resolver.resolve(record.url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2)
+            let currentPage=try await Resolver.resolve(record.url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2)
+            let result=try await ExpandedWeb.restoreGallery(currentPage,previous:stored)
             guard !Task.isCancelled else{return}
             if let last=stored,(!last.images.isEmpty || !last.videos.isEmpty) &&
                 (result.warning != nil || (result.images.isEmpty && result.videos.isEmpty) || (!last.videos.isEmpty && result.videos.isEmpty)) {

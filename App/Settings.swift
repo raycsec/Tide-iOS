@@ -6,6 +6,9 @@ struct Settings:View {
     @AppStorage("theme",store:Space.defaults) var theme=0
     @AppStorage("autoClip",store:Space.defaults) var clip=true
     @AppStorage("activity",store:Space.defaults) var activity=true
+    @AppStorage("web.render",store:Space.defaults) private var webRender=true
+    @AppStorage("web.workers",store:Space.defaults) private var webWorkers=4
+    @AppStorage("web.gallery",store:Space.defaults) private var webGallery=true
     @AppStorage("album",store:Space.defaults) var album=true
     @AppStorage("retries",store:Space.defaults) var retries=2
     @AppStorage("lanes",store:Space.defaults) var lanes=4
@@ -47,6 +50,14 @@ struct Settings:View {
                     TideToggle("默认勾选文案",isOn:$copy)
                 }
                 downloadPreferences
+                Section {
+                    TideToggle("静默扫描动态内容",isOn:$webRender)
+                    TideToggle("自动补充关联图集",isOn:$webGallery)
+                    Stepper(value:$webWorkers,in:1...WebConcurrency.maximum){
+                        setting(fmt("并行解析 %ld 路",webWorkers),tr("控制同时处理的任务数，结果不限条数。"))
+                    }
+                }header:{Text("网页扫描")}
+                footer:{Text("仅在预览时加载网页。关联图集限同目录的单个图片入口。")}
                 Section {
                     ForEach(AccountCheck.sites,id:\.self){site in
                         Button {
@@ -130,7 +141,7 @@ struct Settings:View {
                 setting(fmt("失败重试 %ld 次",retries),retries==0 ? tr("失败后直接尝试备用地址。"):fmt("含首次，主地址最多尝试 %ld 次。",retries+1))
             }
             Stepper(value:$lanes,in:1...8) {
-                setting(fmt("并行下载 %ld 路",lanes),lanes==1 ? tr("已关闭分段下载。"):tr("仅对支持分段的大视频生效。"))
+                setting(fmt("并行下载 %ld 路",lanes),lanes==1 ? tr("分片按顺序下载。"):tr("适用于分片流和支持分段的大视频。"))
             }
         }
     }

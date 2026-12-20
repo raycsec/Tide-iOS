@@ -216,7 +216,12 @@ extension Transfers {
         }
     }
     func reconcileStream(_ item:Transfer,held:Set<String>){
-        guard streamLoaders[item.id]==nil,let work=work(for:item) else{return}
+        guard streamLoaders[item.id]==nil else{return}
+        if !FileManager.default.fileExists(atPath:item.streamFolder.appendingPathComponent("plan.json").path),
+           item.taskIDs?.isEmpty != false {
+            startStream(item);return
+        }
+        guard let work=work(for:item) else{return}
         var latest=item
         let ids=Array((item.taskIDs ?? [:]).keys)
         for i in ids where work.completed.contains(i) {latest.taskIDs?[i]=nil}

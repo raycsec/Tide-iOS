@@ -39,15 +39,22 @@ enum WebTest {
         let all=ShortcutMedia.select(post,kind:"all",videoLimit:0)
         precondition(all.count==expected.count+3)
         precondition(ShortcutMedia.select(post,kind:"video",videoLimit:0).count==3)
-        let many=(0..<160).map{"<img src=pic-\($0).jpg>"}.joined()
-        precondition(ExpandedWeb.extract(.init(url:url,body:many),site:.web).images.count==160)
+        let many=(0..<10000).map{"<img src=pic-\($0).jpg>"}.joined()
+        let clips=(0..<512).map{"<a href='m\($0).mp4'>go</a>"}.joined()
+        let frames=(0..<85).map{"<a href='local\($0).html'>link</a><iframe src='card\($0).html'></iframe>"}.joined()
+        var large=WebCatalog(url:url)
+        large.scan(.init(url:url,body:many+clips+frames))
+        precondition(large.post.images.count==10000 && large.post.clipGroups.count==512 && large.dependencies.count==85 && large.info.related.count==85)
+        let alternatives=(1...128).map{"/source-\($0).jpg \($0)w"}.joined(separator:", ")
+        let detailed=ExpandedWeb.extract(.init(url:url,body:"<img srcset='\(alternatives)'>"),site:.web)
+        precondition(detailed.images.count==1 && detailed.images.first?.urls.count==128)
         let attr=#"<base href='/photos/'><picture><source srcset="r2.webp 2000w, r1.webp 200w"><img src="small.jpg"></picture>"#
         let picture=ExpandedWeb.extract(.init(url:url,body:attr),site:.web)
         precondition(picture.images.count==1 && picture.images[0].urls.count==3 && picture.images[0].urls.first?.path=="/photos/r2.webp")
         let original=try JSONEncoder().encode(post)
         let old=try JSONDecoder().decode(Post.self,from:original)
         precondition(old.images.count==expected.count && old.clipGroups.count==3)
-        print("PASS: gallery, CSS, popups, script URLs, responsive alternatives, independent clips and 160 unsized images")
+        print("PASS: gallery, CSS, popups, script URLs, responsive alternatives, 10000 images, 512 videos, 85 pages and 128 alternatives")
         func fixturePage(_ str:String)->Resolver.Page { .init(url:URL(string:"https://example.org/page/index.html")!,body:str) }
         let fpsMain=fixturePage("""
         #EXTM3U

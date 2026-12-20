@@ -15,6 +15,10 @@ extension Transfers {
         t.phase = .paused
         t.message=tr("已暂停")
         if t.isStream {
+            if let work=streamWork[t.id] {
+                t.recordBytes(work.bytes,secondary:false)
+                t.progress=work.progress
+            }
             stopTasks(t)
             dropStream(t,files:false)
             t.generation=UUID();t.taskIDs=nil

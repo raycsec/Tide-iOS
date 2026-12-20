@@ -17,7 +17,7 @@ DOM = """<!doctype html><html><head><meta name="viewport" content="width=device-
 <body style="min-height:2600px">
 <img src="first.png"><a href="full.jpg"><img src="small.png"></a>
 <img src="dead.png"><button data-mfp-src="card.html"></button>
-<a href="related.html">More</a>
+<a href="related.html"><img src="first.png">More</a>
 <a href="day.mp4">Day</a><a href="night.mp4">Night</a>
 <a href="master.m3u8">First</a><a href="vod.mpd">Second</a>
 <a href="protected.m3u8">Not available</a>

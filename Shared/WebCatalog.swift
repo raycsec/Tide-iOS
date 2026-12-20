@@ -21,15 +21,17 @@ struct WebSummary:Codable,Sendable {
     var omitted=0
     var protectedStreams=0
     var unresolvedStreams=0
-    var clipped=false
     var related=[URL]()
     var expanded=false
     var dynamic=false
+    var linkedGallery:URL?
     // In-memory continuation only. A partially scanned preview must still
     // decode as an ordinary history entry after an upgrade or a restart.
     var pending:[WebDependency]=[]
+    var deferred:[Resource]=[]
+    var hasPending:Bool {!pending.isEmpty || !deferred.isEmpty}
     private enum CodingKeys:String,CodingKey {
-        case documents,omitted,protectedStreams,unresolvedStreams,clipped,related,expanded,dynamic
+        case documents,omitted,protectedStreams,unresolvedStreams,related,expanded,dynamic,linkedGallery
     }
 }
 
@@ -140,8 +142,6 @@ struct WebCatalog {
     private var clips=[URL:Int]()
     private var pageLinks=Set<URL>()
     private var scope:WebOrigin
-    private var quotedBytes=0
-    static let maximum=4096
     init(_ existing:Post,scope:WebOrigin = .page) {
         post=existing
         info=existing.webScan ?? WebSummary()
@@ -172,13 +172,12 @@ struct WebCatalog {
         info.expanded=true
     }
     mutating func dependency(_ url:URL,mode:WebDependency.Mode,depth:Int) {
-        guard depth<=3,url != post.source,WebLink.isPublic(url) else{return}
+        guard url != post.source,WebLink.isPublic(url) else{return}
         if mode != .css && !WebLink.sameOrigin(post.source,url) {return}
         if mode == .embed || mode == .related {
             guard url.path.range(of:#"(?i)(^|/)(?:log[-_]?out|sign[-_]?out|delete|unsubscribe|remove|checkout)(?:[./]|$)"#,options:.regularExpression)==nil else{return}
         }
         guard visited.insert(url).inserted else{return}
-        guard dependencies.count<56 else{info.clipped=true;return}
         dependencies.append(WebDependency(url:url,mode:mode,depth:depth))
     }
     mutating func related(_ url:URL) {
@@ -187,14 +186,10 @@ struct WebCatalog {
               ["html","htm","xhtml","shtml"].contains(WebLink.suffix(url)),
               url.deletingLastPathComponent().standardized.path==directory.standardized.path,
               pageLinks.insert(url).inserted else{return}
-        guard info.related.count<16 else{info.clipped=true;return}
         info.related.append(url)
     }
-    private mutating func accepts(_ url:URL)->Bool {
-        guard post.images.count+post.videos.count<Self.maximum,
-              quotedBytes<3*1024*1024 else{info.clipped=true;return false}
-        quotedBytes+=url.absoluteString.utf8.count
-        return true
+    mutating func linkedImage(_ url:URL) {
+        if url.query==nil && pageLinks.contains(url) {info.linkedGallery=url}
     }
     mutating func image(_ urls:[URL],origin:WebOrigin,w:Int=0,h:Int=0) {
         var seen=Set<URL>()
@@ -205,15 +200,14 @@ struct WebCatalog {
             if choices.count>1 {
                 let candidates=choices.filter{photos[$0]==nil || photos[$0]==i}
                 let combined=candidates+previous.urls.filter{!seen.contains($0)}
-                post.images[i].urls=Array(combined.prefix(32))
+                post.images[i].urls=combined
                 for link in post.images[i].urls {photos[link]=i}
             }
             if previous.w==0 && previous.urls.first==u {post.images[i].w=w;post.images[i].h=h}
             if previous.origin == .script && origin != .script {post.images[i].origin=origin}
             return
         }
-        guard accepts(u) else{return}
-        let addresses=Array(choices.prefix(32))
+        let addresses=choices
         for v in addresses {photos[v]=post.images.count}
         let type = scope == .page ? origin:scope
         post.images.append(Resource(kind:.image,urls:addresses,w:w,h:h,origin:type))
@@ -221,7 +215,7 @@ struct WebCatalog {
     mutating func video(_ u:URL,origin:WebOrigin,group:String?=nil,poster:URL?=nil,meta:Object=[:],type:String="") {
         guard WebLink.mediaKind(u) != .image else{return}
         if let index=clips[u] {
-            if let poster {post.videos[index].preview=poster}
+            if let poster,post.videos[index].preview==nil {post.videos[index].preview=poster}
             if let group,post.videos[index].stream==nil {post.videos[index].videoGroup=group}
             if post.videos[index].w==0 && meta.num("width")>0 {
                 post.videos[index].w=meta.num("width");post.videos[index].h=meta.num("height")
@@ -230,7 +224,6 @@ struct WebCatalog {
             if let codec=meta.encoding {post.videos[index].codec=codec}
             return
         }
-        guard accepts(u) else{return}
         clips[u]=post.videos.count
         let stream=WebLink.stream(u,type:type)
         let ext=WebLink.suffix(u)
@@ -247,6 +240,21 @@ struct WebCatalog {
         case .video:video(u,origin:origin,poster:poster)
         default:break
         }
+    }
+    /// Each worker owns its dictionaries. Fold results in document order,
+    /// so the fastest CDN cannot change selection order or the cover.
+    mutating func merge(_ part:WebCatalog) {
+        for r in part.post.images {image(r.urls,origin:r.origin ?? .page,w:r.w,h:r.h)}
+        for r in part.post.videos {
+            guard let url=r.urls.first else{continue}
+            var meta:Object=["width":r.w,"height":r.h,"bitrate":r.rate]
+            if let fps=r.fps {meta["fps"]=fps}
+            if let codec=r.codec {meta["codecs"]=codec}
+            video(url,origin:r.origin ?? .page,group:r.videoGroup,poster:r.preview,meta:meta,
+                  type:r.stream?.kind == .hls ? "application/vnd.apple.mpegurl":r.stream?.kind == .dash ? "application/dash+xml":"")
+        }
+        for ref in part.dependencies {dependency(ref.url,mode:ref.mode,depth:ref.depth)}
+        info.documents+=1
     }
     mutating func scan(_ page:Resolver.Page,mode:WebDependency.Mode?=nil,depth:Int=0){
         switch mode {

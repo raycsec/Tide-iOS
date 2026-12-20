@@ -38,6 +38,12 @@ import AVFoundation
             }
             try original.write(to:root.appendingPathComponent("sample.mp4"),options:.atomic)
             let url=host.appendingPathComponent("index.html")
+            let ordered=try await WebConcurrency.ordered(Array(0..<128),workers:4){index in
+                try await Task.sleep(for:.milliseconds(1+index%4))
+                return index
+            }
+            guard ordered==Array(0..<128) else{throw Problem("Parallel parser ordering failed")}
+            report("PASS: 128 parallel work items retained source order")
             let quick=try await Resolver.resolve(url,retries:0,preview:true)
             guard quick.images.count==4,quick.webScan?.pending.isEmpty==false else{throw Problem("Missing incremental preview")}
             let first=try await ExpandedWeb.supplement(quick)
@@ -46,18 +52,27 @@ import AVFoundation
                   first.webScan?.protectedStreams==1,first.webScan?.related.count==1 else{
                 throw Problem("Static counts \(first.clipGroups.count) \(first.videos.count) \(first.images.count) \(first.webScan?.protectedStreams ?? -1)")
             }
-            let related=try await ExpandedWeb.related(first)
+            let related=try await ExpandedWeb.gallery(first,enabled:true)
             guard related.images.count==7 else{throw Problem("Related images \(related.images.count)")}
             let checked=try await ExpandedWeb.verify(related){_,_ in}
             guard checked.removed==1,checked.post.images.count==6 else{throw Problem("HEAD verify \(checked.removed) \(checked.post.images.count)")}
             report("PASS: web embeds, CSS, linked images, two independent direct clips, linked page and dead link filtering")
-            let rendered=try await RenderedPage.silent(url)
-            let post=try await RenderedMedia.merge(rendered,into:checked.post)
-            guard post.images.contains(where:{$0.urls.first?.lastPathComponent=="scroll.png"}),
-                  post.images.contains(where:{$0.urls.first?.lastPathComponent=="shadow.png"}) else{
-                throw Problem("Missing silent WebKit lazy or shadow image from \(rendered.count) rows")
+            var post=checked.post
+            var scanOK=false
+            do {
+                let rendered=try await RenderedPage.silent(url)
+                let combined=try await RenderedMedia.merge(rendered,into:checked.post)
+                let lazy=combined.images.contains(where:{$0.urls.first?.lastPathComponent=="scroll.png"})
+                let shadow=combined.images.contains(where:{$0.urls.first?.lastPathComponent=="shadow.png"})
+                if lazy && shadow {
+                    scanOK=true;post=combined
+                    report("PASS: silent offscreen WKWebView scroll and shadow DOM without presenting a browser")
+                } else {
+                    report("WebKit sample count \(rendered.count), scroll \(lazy), shadow \(shadow)")
+                }
+            }catch {
+                report("WebKit rendering error \((error as NSError).domain) \((error as NSError).code)")
             }
-            report("PASS: silent offscreen WKWebView scroll and shadow DOM without presenting a browser")
             let choices=ShortcutMedia.select(post,kind:"video",videoLimit:0)
             guard let hls=choices.first(where:{$0.stream?.kind == .hls}),
                   let dash=choices.first(where:{$0.stream?.kind == .dash}),hls.w==1280,
@@ -83,6 +98,7 @@ import AVFoundation
                 }
                 guard queue.rows.contains(where:{$0.id==id && $0.phase == .finished}) else{throw Problem("Stream timeout")}
             }
+            guard scanOK else{throw Problem("WebKit discovery incomplete")}
             report("PASS: web transfer suite complete")
             var result=post
             result.title="城市影像 · 夏日特辑"

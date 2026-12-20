@@ -1,6 +1,48 @@
 import Foundation
 
+enum WebConcurrency {
+    static let maximum=12
+    static var workers:Int {
+        #if canImport(UIKit)
+        let configured=Space.defaults.object(forKey:"web.workers") as? Int ?? 4
+        return min(maximum,max(1,configured))
+        #else
+        return 4
+        #endif
+    }
+    static var documentBytes:Int {
+        #if MAIN_APP || !canImport(UIKit)
+        return 32*1024*1024
+        #else
+        return 10*1024*1024
+        #endif
+    }
+    /// Only create a task when a slot opens. Results retain their source order.
+    static func ordered<Input:Sendable,Output:Sendable>(_ input:[Input],workers:Int,
+        operation:@escaping @Sendable (Input)async throws->Output)async throws->[Output] {
+        guard !input.isEmpty else{return []}
+        return try await withThrowingTaskGroup(of:(Int,Output).self){group in
+            var next=0
+            func submit(_ i:Int) {
+                group.addTask {
+                    try Task.checkCancellation()
+                    return (i,try await operation(input[i]))
+                }
+            }
+            while next<min(input.count,max(1,workers)) {submit(next);next+=1}
+            var results=[(Int,Output)]()
+            while let pair=try await group.next() {
+                try Task.checkCancellation()
+                results.append(pair)
+                if next<input.count {submit(next);next+=1}
+            }
+            return results.sorted{$0.0<$1.0}.map{$0.1}
+        }
+    }
+}
+
 enum ExpandedWeb {
+    typealias PreviewUpdate = @Sendable (Post) async ->Void
     static func extract(_ page:Resolver.Page,site:Site)->Post {
         var catalog=WebCatalog(url:page.url)
         catalog.scan(page)
@@ -21,19 +63,54 @@ enum ExpandedWeb {
         }
         var catalog=WebCatalog(url:page.url)
         catalog.scan(page)
-        if preview && !catalog.dependencies.isEmpty {
-            // Do not block the first screen on external CSS, frame and script requests.
-            // The originating HTML and its metadata are never downloaded twice.
+        if preview {
             var initial=catalog.result()
+            // Do not send a playlist straight to the MP4 downloader. Resolve
+            // potentially many playlists concurrently after the first screen.
             initial.webScan?.pending=catalog.dependencies
-            initial=try await expand(initial)
+            let deferred=initial.videos.filter{$0.stream != nil}
+            initial.webScan?.deferred=deferred
+            initial.videos.removeAll{$0.stream != nil}
             return initial
         }
         return try await finish(catalog)
     }
-    static func supplement(_ post:Post)async throws->Post {
-        guard post.webScan?.pending.isEmpty==false else{return post}
-        return try await finish(WebCatalog(post),skipKnown:post)
+    static func supplement(_ post:Post,update:PreviewUpdate?=nil)async throws->Post {
+        guard let info=post.webScan,info.hasPending else{return post}
+        var seeded=post
+        seeded.videos.append(contentsOf:info.deferred)
+        seeded.webScan?.deferred=[]
+        return try await finish(WebCatalog(seeded),skipKnown:post,update:update)
+    }
+    /// A lone illustrated link in the same directory is a common landing-page
+    /// gallery. Keep ordinary navigation, queries and further links opt-in.
+    static func gallery(_ post:Post,enabled:Bool)async throws->Post {
+        guard enabled,let info=post.webScan,!info.expanded,info.related.count==1,
+              info.linkedGallery==info.related.first else{return post}
+        return try await related(post)
+    }
+    static func restoreGallery(_ post:Post,previous:Post?)async throws->Post {
+        guard let old=previous,let oldScan=old.webScan,post.webScan != nil else{return post}
+        var updated=post
+        if oldScan.expanded,post.webScan?.related.isEmpty==false {
+            updated=try await related(post)
+        }
+        // Keep media that appeared only after rendering. A fresh silent pass
+        // may add newer links, and the user can recheck expired addresses.
+        if oldScan.dynamic {
+            var catalog=WebCatalog(updated)
+            for image in old.images where image.origin == .dynamic {
+                catalog.image(image.urls,origin:.dynamic,w:image.w,h:image.h)
+            }
+            updated=catalog.result()
+            var known=Set(updated.videos.map{($0.urls.first?.absoluteString ?? "")+"|"+($0.stream?.rendition ?? "")})
+            for video in old.videos where video.origin == .dynamic {
+                let key=(video.urls.first?.absoluteString ?? "")+"|"+(video.stream?.rendition ?? "")
+                if known.insert(key).inserted {updated.videos.append(video)}
+            }
+        }
+        if !updated.images.isEmpty || !updated.videos.isEmpty {updated.warning=nil}
+        return updated
     }
     static func related(_ post:Post)async throws->Post {
         var catalog=WebCatalog(post,scope:.related)
@@ -47,68 +124,73 @@ enum ExpandedWeb {
         default:return [seed]
         }
     }
-    private static func finish(_ initial:WebCatalog,skipKnown:Post?=nil)async throws->Post {
+    private static func finish(_ initial:WebCatalog,skipKnown:Post?=nil,update:PreviewUpdate?=nil)async throws->Post {
         var catalog=initial
-        var index=0,bytes=0
-        let deadline=ContinuousClock.now.advanced(by:.seconds(11))
-        // Bounded batches avoid spawning a task per URL on very large pages.
+        let origin=catalog.post.source
+        let existing=Set((skipKnown?.videos ?? []).map(\.id))
+        let workers=WebConcurrency.workers
+        var index=0,last=ContinuousClock.now
         while index<catalog.dependencies.count {
             try Task.checkCancellation()
-            guard bytes<16*1024*1024,ContinuousClock.now<deadline else{catalog.info.clipped=true;break}
-            let jobs=Array(catalog.dependencies[index...].prefix(5))
+            let jobs=Array(catalog.dependencies[index...].prefix(workers*2))
             index+=jobs.count
-            let replies=await withTaskGroup(of:(Int,Resolver.Page?).self){group in
-                for (idx,job) in jobs.enumerated() {
-                    group.addTask {
-                        let limit=job.mode == .script ? 786432:1_572_864
-                        return (idx,try? await WebNetwork.read(job.url,limit:limit,timeout:4,localOnly:job.mode != .css))
-                    }
-                }
-                var pages=[(Int,Resolver.Page?)]()
-                for await page in group {pages.append(page)}
-                return pages.sorted{$0.0<$1.0}
-            }
-            for (i,reply) in replies {
+            // Fetch and parse in the child tasks. Only the ordered merge is serial.
+            let results:[WebCatalog?]=try await WebConcurrency.ordered(jobs,workers:workers){job in
+                let limit=job.mode == .script || job.mode == .css ? 4*1024*1024:WebConcurrency.documentBytes
+                guard let page=try? await WebNetwork.read(job.url,limit:limit,timeout:6,localOnly:job.mode != .css) else{return nil}
                 try Task.checkCancellation()
-                guard let page=reply else{catalog.info.omitted+=1;continue}
-                let job=jobs[i]
-                bytes+=page.body.utf8.count
-                guard bytes<=16*1024*1024 else{catalog.info.clipped=true;break}
-                if page.mime.hasPrefix("image/") {catalog.image([page.url],origin:.embed)}
-                else if page.mime.hasPrefix("video/") {catalog.video(page.url,origin:.embed)}
-                else if (job.mode == .script || job.mode == .css) && page.mime.contains("html"){catalog.info.omitted+=1;continue}
-                else {catalog.scan(page,mode:job.mode,depth:job.depth)}
-                catalog.info.documents+=1
+                var part=WebCatalog(url:origin)
+                if page.mime.hasPrefix("image/") {part.image([page.url],origin:.embed)}
+                else if page.mime.hasPrefix("video/") {part.video(page.url,origin:.embed)}
+                else if (job.mode == .script || job.mode == .css) && page.mime.contains("html"){return nil}
+                else {part.scan(page,mode:job.mode,depth:job.depth)}
+                return part
+            }
+            for result in results {
+                try Task.checkCancellation()
+                if let result {catalog.merge(result)}else{catalog.info.omitted+=1}
+            }
+            if let update,ContinuousClock.now-last > .milliseconds(600) {
+                var frame=catalog.result()
+                frame.videos.removeAll{$0.stream != nil && !existing.contains($0.id)}
+                frame.webScan?.pending=Array(catalog.dependencies.dropFirst(index))
+                frame.webScan?.deferred=catalog.post.videos.filter{$0.stream != nil && !existing.contains($0.id)}
+                await update(frame);last=ContinuousClock.now
             }
         }
-        return try await expand(catalog.result(),skipKnown:skipKnown)
+        return try await expand(catalog.result(),skipKnown:skipKnown,update:update)
     }
-    static func expand(_ input:Post,skipKnown:Post?=nil)async throws->Post {
+    static func expand(_ input:Post,skipKnown:Post?=nil,update:PreviewUpdate?=nil)async throws->Post {
         var post=input
         var info=input.webScan ?? WebSummary()
         let old=Set((skipKnown?.videos ?? []).map(\.id))
         let candidates=post.videos.filter{$0.stream != nil && !old.contains($0.id)}
         var expanded=[UUID:[Resource]]()
         // Do not resolve the same manifest once per duplicate DOM node.
-        let queue=Array(candidates.prefix(48))
-        if candidates.count>queue.count {info.clipped=true}
-        for start in stride(from:0,to:queue.count,by:4) {
-            try Task.checkCancellation()
-            await withTaskGroup(of:(UUID,[Resource],StreamIssue?).self){group in
-                for video in queue[start...].prefix(4) {
-                    group.addTask {
-                        guard let link=video.urls.first else{return (video.id,[],.invalid)}
-                        do {
-                            let page=try await WebNetwork.read(link,timeout:5)
-                            return (video.id,try variants(page,seed:video),nil)
-                        } catch {return (video.id,[],(error as? StreamIssue) ?? .invalid)}
-                    }
+        let workers=WebConcurrency.workers
+        var last=ContinuousClock.now
+        for start in stride(from:0,to:candidates.count,by:workers*2) {
+            let queue=Array(candidates[start...].prefix(workers*2))
+            let results:[(UUID,[Resource],StreamIssue?)]=try await WebConcurrency.ordered(queue,workers:workers){video in
+                guard let link=video.urls.first else{return (video.id,[],.invalid)}
+                do {
+                    let page=try await WebNetwork.read(link,limit:WebConcurrency.documentBytes,timeout:6)
+                    return (video.id,try variants(page,seed:video),nil)
+                } catch {return (video.id,[],(error as? StreamIssue) ?? .invalid)}
+            }
+            for (id,choices,issue) in results {
+                if issue == .protected || issue == .unsupported {info.protectedStreams+=1}
+                else if issue != nil {info.unresolvedStreams+=1}
+                expanded[id]=choices
+            }
+            if let update,ContinuousClock.now-last > .milliseconds(700) {
+                var frame=post
+                frame.webScan=info
+                frame.webScan?.deferred=Array(candidates.dropFirst(start+queue.count))
+                frame.videos=post.videos.flatMap{v in
+                    v.stream==nil || old.contains(v.id) ? [v]:(expanded[v.id] ?? [])
                 }
-                for await (id,choices,issue) in group {
-                    if issue == .protected || issue == .unsupported {info.protectedStreams+=1}
-                    else if issue != nil {info.unresolvedStreams+=1}
-                    expanded[id]=choices
-                }
+                await update(frame);last=ContinuousClock.now
             }
         }
         try Task.checkCancellation()
@@ -138,17 +220,16 @@ enum ExpandedWeb {
             .filter{seen.insert($0.0).inserted}
         var failed=Set<URL>(),unknown=0,done=0
         await progress(0,entries.count)
-        for i in stride(from:0,to:entries.count,by:4){
-            try Task.checkCancellation()
-            await withTaskGroup(of:(URL,Bool?).self){group in
-                for (url,kind) in entries[i...].prefix(4) {
-                    group.addTask{(url,await WebNetwork.check(url,kind:kind))}
-                }
-                for await (u,status) in group {
-                    if status==false {failed.insert(u)}
-                    else if status==nil {unknown+=1}
-                    done+=1
-                }
+        let workers=WebConcurrency.workers
+        for i in stride(from:0,to:entries.count,by:workers*2){
+            let jobs=Array(entries[i...].prefix(workers*2))
+            let results=try await WebConcurrency.ordered(jobs,workers:workers){entry in
+                (entry.0,await WebNetwork.check(entry.0,kind:entry.1))
+            }
+            for (u,status) in results {
+                if status==false {failed.insert(u)}
+                else if status==nil {unknown+=1}
+                done+=1
             }
             await progress(done,entries.count)
         }
@@ -175,7 +256,7 @@ enum StreamLoader {
         case .hls:
             let main=try HLS.media(page)
             var audio=[StreamSlice]()
-            if let url=ref.audio {audio=try HLS.media(await WebNetwork.read(url))}
+            if let url=ref.audio {audio=try HLS.media(await WebNetwork.read(url,limit:WebConcurrency.documentBytes))}
             return try StreamPlan(video:main,sound:audio).validated()
         }
     }

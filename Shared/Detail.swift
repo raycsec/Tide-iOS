@@ -9,6 +9,7 @@ struct Detail:View {
     @State private var updated:Post?
     @State private var imageSource:WebOrigin?
     @State private var webBusy=false
+    @State private var webScanning=false
     @State private var webClips=ClipSelection()
     @State private var gallery=[Resource]()
     var post:Post {updated ?? original}
@@ -138,7 +139,7 @@ struct Detail:View {
                 }
                 #endif
                 if let summary=post.webScan {
-                    WebTools(post:post,info:summary,busy:$webBusy,apply:acceptWebUpdate,automatic:history==nil)
+                    WebTools(post:post,info:summary,busy:$webBusy,scanning:$webScanning,apply:acceptWebUpdate,automatic:history==nil || (!historyPending && historyError.isEmpty))
                         .disabled(saving || historyPending)
                 }
                 if let warning=post.warning {
@@ -243,8 +244,7 @@ struct Detail:View {
     }
     var imagesSection:some View {
         let photos=visiblePhotos
-        let ids=Set(photos.map(\.id))
-        let marked=picked.intersection(ids).count
+        let marked=imageSource==nil ? picked.count:photos.reduce(0){n,photo in n+(picked.contains(photo.id) ? 1:0)}
         return VStack(alignment:.leading,spacing:12){
             HStack{
                 Text("图片").font(.headline)
@@ -271,6 +271,7 @@ struct Detail:View {
                 if post.images.count==1,let pic=photos.first,
                    let u=adjusted(pic).urls.first {CopyLinkButton(url:u)}
                 Button(marked==photos.count ? tr("取消全选"):tr("全选")){
+                    let ids=photos.map(\.id)
                     if marked==photos.count {picked.subtract(ids)}else{picked.formUnion(ids)}
                 }
             }.frame(minHeight:36)
@@ -388,7 +389,7 @@ struct Detail:View {
                     else {movie=current != nil && imageSource==nil}
                     submit()
                 } label:{
-                    Text(imageSource==nil ? tr("全部下载"):tr("下载此类")).frame(maxWidth:.infinity)
+                    Text(imageSource==nil ? (webScanning ? tr("下载当前"):tr("全部下载")):tr("下载此类")).frame(maxWidth:.infinity)
                 }.buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
                 Button {submit()} label:{
                     HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && withText ? "doc.on.doc":"arrow.down.to.line")}

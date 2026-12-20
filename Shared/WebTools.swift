@@ -4,10 +4,12 @@ struct WebTools:View {
     let post:Post
     let info:WebSummary
     @Binding var busy:Bool
+    @Binding var scanning:Bool
     let apply:(Post)->Void
     let automatic:Bool
     @State private var browsing=false
-    @State private var scanning=false
+    @AppStorage("web.render",store:Space.defaults) private var render=true
+    @AppStorage("web.gallery",store:Space.defaults) private var gallery=true
     @State private var task:Task<Void,Never>?
     @State private var status=""
     @State private var finished=0
@@ -20,7 +22,6 @@ struct WebTools:View {
         if info.expanded {notes.append(tr("已扫关联页"))}
         if info.dynamic {notes.append(tr("已扫动态内容"))}
         if info.omitted>0 {notes.append(fmt("%ld 个引用未载入",info.omitted))}
-        if info.clipped {notes.append(tr("已达到本轮扫描上限"))}
         return notes.joined(separator:" · ")
     }
 
@@ -69,12 +70,13 @@ struct WebTools:View {
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-TideUITest"){return}
             #endif
-            run(.silent)
+            if render {run(.silent)}
+            else if info.hasPending || (gallery && info.linkedGallery != nil && !info.expanded) {run(.staticOnly)}
         }
         .onDisappear{if scanning {cancel()}}
     }
 
-    private enum Operation {case verify,related,silent,rendered([RenderedMedia.Item])}
+    private enum Operation {case verify,related,silent,staticOnly,rendered([RenderedMedia.Item])}
     private func cancel(){
         generation=UUID();task?.cancel();task=nil;busy=false;scanning=false;status=""
     }
@@ -87,6 +89,10 @@ struct WebTools:View {
         scanning=true;total=0;finished=0;status=""
         task=Task { @MainActor in
             defer{if ticket==generation {busy=false;scanning=false;task=nil}}
+            #if MAIN_APP
+            let handoff=DownloadHandoff()
+            defer{handoff.end()}
+            #endif
             do{
                 let result:Post
                 switch operation {
@@ -101,13 +107,34 @@ struct WebTools:View {
                     result=checked.post
                     status=fmt("已移除 %ld 个失效地址",checked.removed)
                     if checked.unknown>0 {status+=" · "+fmt("%ld 个待确认",checked.unknown)}
-                case .silent:
-                    async let rendered=RenderedPage.silent(post.source)
-                    let supplemented=try await ExpandedWeb.supplement(post)
+                case .staticOnly,.silent:
+                    let headless:RenderedPage?
+                    if case .silent=operation {headless=RenderedPage(post.source,automatic:true)}
+                    else {headless=nil}
+                    defer{headless?.view.stopLoading()}
+                    let first=try await ExpandedWeb.supplement(post){frame in
+                        await MainActor.run {
+                            if !Task.isCancelled,generation==ticket {apply(frame)}
+                        }
+                    }
                     guard !Task.isCancelled,generation==ticket else{return}
-                    if !info.pending.isEmpty {apply(supplemented)}
-                    let items=try await rendered
-                    result=try await RenderedMedia.merge(items,into:supplemented)
+                    if info.hasPending {apply(first)}
+                    let supplemented=try await ExpandedWeb.gallery(first,enabled:gallery)
+                    guard !Task.isCancelled,generation==ticket else{return}
+                    if supplemented.images.count != first.images.count || supplemented.videos.count != first.videos.count {
+                        apply(supplemented)
+                    }
+                    var latest=supplemented
+                    if let headless {
+                        _=try await RenderedPage.silent(post.source,using:headless){items in
+                            let next=try await RenderedMedia.merge(items,into:latest)
+                            guard !Task.isCancelled,generation==ticket else{throw CancellationError()}
+                            latest=next
+                            apply(next)
+                        }
+                        latest.webScan?.dynamic=true
+                    }
+                    result=latest
                 case .related:result=try await ExpandedWeb.related(post)
                 case .rendered(let items):result=try await RenderedMedia.merge(items,into:post)
                 }
@@ -129,8 +156,12 @@ struct WebTools:View {
 struct ClipSelection {
     var selected=Set<String>()
     var choices=[String:UUID]()
+    var facts=[UUID:WebMovieInfo]()
+    func inspected(_ group:ClipGroup)->ClipGroup {
+        ClipGroup(id:group.id,choices:group.choices.map{facts[$0.id]?.applying(to:$0) ?? $0})
+    }
     func choice(_ group:ClipGroup)->Resource? {
-        group.preferred(limit:Space.defaults.integer(forKey:"video"),manual:choices[group.id])
+        inspected(group).preferred(limit:Space.defaults.integer(forKey:"video"),manual:choices[group.id])
     }
     func items(_ groups:[ClipGroup])->[Resource] {
         groups.filter{selected.contains($0.id)}.compactMap(choice)
@@ -160,7 +191,7 @@ struct WebMovies:View {
         }
         .sheet(item:$sheet){group in
             NavigationStack {
-                List(group.choices){item in
+                List(selection.inspected(group).choices){item in
                     Button {
                         selection.choices[group.id]=item.id
                         sheet=nil
@@ -220,6 +251,18 @@ struct WebMovies:View {
         }
         .padding(.horizontal,14).padding(.top,14).padding(.bottom,4)
         .background(Color.surface,in:.rect(cornerRadius:20))
+        .task(id:group.id){
+            let rows=group.choices.filter{$0.stream==nil && selection.facts[$0.id]==nil}
+            if !rows.isEmpty {
+                let metadata=try? await WebConcurrency.ordered(rows,workers:WebConcurrency.workers){item in
+                    (item.id,await WebMovieInfo.inspect(item))
+                }
+                guard !Task.isCancelled else{return}
+                if let metadata {
+                    for (id,value) in metadata {if let value {selection.facts[id]=value}}
+                }
+            }
+        }
         .task(id:video.id){await ForegroundPlan.prepare(video,site:.web)}
     }
 }

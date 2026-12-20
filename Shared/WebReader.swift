@@ -14,25 +14,33 @@ enum RenderedMedia {
     }
     static let script = #"""
     (() => {
-      const out=[], seen=new Set(), visited=new Set();
-      let budget=2200000, nodes=0;
+      const out=[], visited=new Set(), batches=[];
+      // Each view has its own isolated content world. Repeated passes only
+      // return new addresses to Swift, even when all previous nodes remain.
+      const seen=(globalThis.__tideSeen ||= new Set());
+      const styled=(globalThis.__tideStyles ||= new WeakMap());
+      let size=0;
+      function flush() {
+        if (!out.length) return;
+        batches.push("["+out.join(",")+"]"); out.length=0; size=0
+      }
       function address(value,base) {
-        if (!value || value.length>8192) return '';
+        if (!value || value.startsWith('#') || value.length>8192) return '';
         try { const u=new URL(value,base); if (!['http:','https:'].includes(u.protocol) || u.username || u.password) return ''; u.hash='';return u.href } catch {return ''}
       }
       function emit(value,kind,doc,extra={}) {
         const url=address(value,doc.baseURI);
-        if (!url || seen.has(url) || out.length>=4096 || budget<0) return;
+        if (!url || seen.has(url)) return;
         seen.add(url);
-        const row={url,kind,...extra};budget-=JSON.stringify(row).length;
-        out.push(row)
+        const row=JSON.stringify({url,kind,...extra});
+        if (size+row.length>196608) flush();
+        out.push(row); size+=row.length
       }
       function visit(root,doc,depth) {
         if (!root || depth>7 || visited.has(root)) return;
         visited.add(root);
         const w=doc.defaultView;
         for (const el of root.querySelectorAll('*')) {
-          if (++nodes>20000 || out.length>=4096 || budget<0) break;
           const tag=el.localName, attr=k=>el.getAttribute(k);
           if (tag==='img') {
             let list=[];
@@ -44,7 +52,7 @@ enum RenderedMedia {
             }
             list.sort((a,b)=>b[1]-a[1]);
             const links=[attr('data-original'),attr('data-src'),attr('data-lazy-src'),...list.map(x=>x[0]),el.currentSrc,attr('src')].map(x=>address(x,doc.baseURI)).filter(Boolean);
-            if (links.length) emit(links[0],'image',doc,{alternatives:Array.from(new Set(links)).slice(0,32)})
+            if (links.length) emit(links[0],'image',doc,{alternatives:Array.from(new Set(links))})
           }
           if (tag==='video') {
             const poster=address(el.poster,doc.baseURI);
@@ -60,11 +68,15 @@ enum RenderedMedia {
             if (el.hasAttribute(key)) emit(attr(key),'auto',doc)
           }
           if (w && !['script','style','link','meta','head','source'].includes(tag)) {
-            for (const pseudo of [null,'::before','::after']) {
+            const stamp=(attr('class') || '')+'|'+(attr('style') || '');
+            if (styled.get(el)!==stamp) {
+              styled.set(el,stamp);
+              for (const pseudo of [null,'::before','::after']) {
               const cs=w.getComputedStyle(el,pseudo);
               if (!cs) continue;
               const data=cs.backgroundImage+' '+cs.content+' '+(cs.maskImage || '');
               for (const m of data.matchAll(/url\(["']?([^"')]+)["']?\)/gi)) emit(m[1],'image',doc);
+              }
             }
           }
           if (el.shadowRoot) visit(el.shadowRoot,doc,depth+1);
@@ -78,7 +90,9 @@ enum RenderedMedia {
         }
       }
       visit(document,document,0);
-      return JSON.stringify(out)
+      flush();
+      globalThis.__tidePages=batches.reverse();
+      return globalThis.__tidePages.pop() || ""
     })()
     """#
     static func merge(_ items:[Item],into post:Post)async throws->Post {
@@ -89,7 +103,7 @@ enum RenderedMedia {
             guard let url=WebLink.target(item.url,at:post.source) else{continue}
             switch item.kind {
             case "image":
-                let choices=(item.alternatives ?? []).prefix(32).compactMap{WebLink.target($0,at:post.source)}
+                let choices=(item.alternatives ?? []).compactMap{WebLink.target($0,at:post.source)}
                 c.image([url]+choices,origin:.dynamic)
             case "video":
                 let group=WebLink.target(item.group,at:post.source)?.absoluteString
@@ -123,9 +137,6 @@ enum RenderedMedia {
         super.init()
         view.navigationDelegate=self
         if automatic {view.uiDelegate=self}
-        #if DEBUG && targetEnvironment(simulator)
-        if ProcessInfo.processInfo.arguments.contains("-WebProbe"),url.host=="example.org" {return}
-        #endif
         view.load(URLRequest(url:url,timeoutInterval:20))
     }
     func webView(_ webView:WKWebView,decidePolicyFor navigationAction:WKNavigationAction,
@@ -147,43 +158,67 @@ enum RenderedMedia {
         busy=false
         if (error as? URLError)?.code != .cancelled {message=tr("页面未加载完成，可重试或扫描当前内容。")}
     }
+    // Use the explicit callback overload of evaluateJavaScript(_:in:in:).
+    // Omitting its defaulted completion handler discards the result.
+    private func evaluate(_ script:String)async throws->Any {
+        try await withCheckedThrowingContinuation { reply in
+            view.evaluateJavaScript(script,in:nil,in:.defaultClient){result in
+                reply.resume(with:result)
+            }
+        }
+    }
     func read()async throws->[RenderedMedia.Item] {
-        guard let value=try await view.evaluateJavaScript(RenderedMedia.script,in:nil,in:.defaultClient) as? String,
-              value.utf8.count<=4_000_000 else{throw StreamIssue.tooLarge}
-        return try JSONDecoder().decode([RenderedMedia.Item].self,from:Data(value.utf8))
+        var result=[RenderedMedia.Item]()
+        var request=RenderedMedia.script
+        while true {
+            try Task.checkCancellation()
+            guard let value=try await evaluate(request) as? String else{throw Problem("扫描失败，请等网页加载后重试。")}
+            if value.isEmpty {return result}
+            let chunk=try await Task.detached(priority:.userInitiated){
+                try JSONDecoder().decode([RenderedMedia.Item].self,from:Data(value.utf8))
+            }.value
+            result+=chunk
+            request="globalThis.__tidePages?.pop() || ''"
+        }
     }
     /// Headless pass initiated only by an explicit work preview. Never click
     /// links, start playback, or accept a permission on behalf of the user.
-    static func silent(_ url:URL) async throws->[RenderedMedia.Item] {
-        let page=RenderedPage(url,automatic:true)
+    typealias Delivery = @MainActor ([RenderedMedia.Item])async throws->Void
+    static func silent(_ url:URL,using loaded:RenderedPage?=nil,deliver:Delivery?=nil) async throws->[RenderedMedia.Item] {
+        let page=loaded ?? RenderedPage(url,automatic:true)
         defer {
             page.view.stopLoading()
             page.view.navigationDelegate=nil
             page.view.uiDelegate=nil
         }
-        let deadline=ContinuousClock.now.advanced(by:.seconds(11))
-        for _ in 0..<45 {
-            if !page.busy || (page.view.estimatedProgress>0.5 && page.view.url != nil) {break}
+        for _ in 0..<120 {
+            if !page.busy && page.view.url != nil {break}
             try await Task.sleep(for:.milliseconds(100))
         }
         var found=[RenderedMedia.Item](),seen=Set<String>()
-        var quiet=0
-        for n in 0..<24 {
+        var quiet=0,step=0
+        // Stop on a stable page, not a fixed number of screens or resources.
+        // Long/infinite feeds keep yielding new results until the user stops.
+        while true {
             try Task.checkCancellation()
-            if ContinuousClock.now>deadline {break}
-            try await Task.sleep(for:.milliseconds(n==0 ? 420:245))
+            try await Task.sleep(for:.milliseconds(step==0 ? 420:275))
             let script="(() => {const el=document.scrollingElement;if(!el)return true;const y=el.scrollTop;window.scrollBy(0,Math.max(innerHeight*0.88,420));return el.scrollTop===y||el.scrollTop+innerHeight>=el.scrollHeight-2})()"
-            let bottom=try await page.view.evaluateJavaScript(script,in:nil,in:.defaultClient) as? Bool == true
-            if n==0 || n%4==0 || n==23 || bottom {
-                let count=found.count
+            guard let bottom=try await page.evaluate(script) as? Bool else{throw Problem("扫描失败，请等网页加载后重试。")}
+            if step%4==0 || bottom {
                 let sample=try await page.read()
-                for row in sample where seen.insert(row.url).inserted {found.append(row)}
-                quiet=(count==found.count && bottom && !page.busy) ? quiet+1:0
-                if quiet>=3 || found.count>=WebCatalog.maximum {break}
+                var extra=[RenderedMedia.Item]()
+                for row in sample where seen.insert(row.url).inserted {extra.append(row)}
+                if !extra.isEmpty {
+                    if let deliver {try await deliver(extra)}
+                    else {found+=extra}
+                }
+                quiet=(extra.isEmpty && bottom && (!page.busy || step>=24)) ? quiet+1:0
+                if quiet>=4 {break}
             }
+            step+=1
         }
         try Task.checkCancellation()
-        return Array(found.prefix(WebCatalog.maximum))
+        return found
     }
 
     func scan(scroll:Bool,done:@escaping ([RenderedMedia.Item])->Void) {
@@ -198,22 +233,24 @@ enum RenderedMedia {
             do {
                 var found=[RenderedMedia.Item](),seen=Set<String>()
                 if scroll {page.setContentOffset(.zero,animated:false)}
-                for n in 1...(scroll ? 36:1) {
+                var n=0
+                while true {
+                    n+=1
                     try Task.checkCancellation()
                     step=n
                     if scroll {try await Task.sleep(for:.milliseconds(380))}
                     let last=max(0,page.contentSize.height-page.bounds.height)
                     let atEnd=page.contentOffset.y>=last-2
-                    if !scroll || n==1 || n%4==0 || n==36 || atEnd {
+                    if !scroll || n==1 || n%4==0 || atEnd {
                         let items=try await read()
                         for item in items where seen.insert(item.url).inserted {found.append(item)}
                     }
-                    if !scroll || atEnd || found.count>=WebCatalog.maximum {break}
+                    if !scroll || atEnd {break}
                     let next=min(last,page.contentOffset.y+max(120,page.bounds.height*0.86))
                     page.setContentOffset(.init(x:0,y:next),animated:false)
                 }
                 try Task.checkCancellation()
-                done(Array(found.prefix(WebCatalog.maximum)))
+                done(found)
             }catch{
                 if !Task.isCancelled {message=tr("扫描失败，请等网页加载后重试。")}
             }

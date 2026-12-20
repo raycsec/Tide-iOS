@@ -111,7 +111,7 @@ actor PhotoInspector {
     // Inspect originals across the batch before spending time on every mirror
     // of a single image. Duplicate URLs share both probes and metadata.
     private static func candidates(_ items:[Resource])->[URL] {
-        let sources=items.filter(eligible).map{Array($0.urls.prefix(16))}
+        let sources=items.filter(eligible).map(\.urls)
         var seen=Set<URL>(), urls=[URL]()
         for column in 0..<(sources.map(\.count).max() ?? 0) {
             for row in sources where row.indices.contains(column) && seen.insert(row[column]).inserted {
@@ -121,6 +121,9 @@ actor PhotoInspector {
         return urls
     }
     static func prewarm(_ items:[Resource],site:Site) async {
+        // Web galleries can be very large. Visible cards enqueue their own
+        // probes so opening a page never requests every image in advance.
+        guard site != .web else{return}
         await shared.collect(candidates(items),site:site,purpose:.warm)
     }
     static func prepared(_ items:[Resource],site:Site,preference:String)async->[Resource] {
@@ -138,7 +141,7 @@ actor PhotoInspector {
         }
     }
     static func inspect(_ item:Resource,site:Site) async -> [PhotoVersion] {
-        let urls=Array(item.urls.prefix(16))
+        let urls=item.urls
         await shared.collect(urls,site:site,purpose:.visible)
         return await shared.known(urls)
     }
@@ -213,7 +216,8 @@ actor PhotoInspector {
             var complete=true
             for url in request.urls where results[url]==nil && unavailable[url]==nil {
                 complete=false
-                guard flights.count<(request.purpose == .warm ? 4:6) else{break}
+                let concurrent=request.site == .web ? WebConcurrency.workers:(request.purpose == .warm ? 4:6)
+                guard flights.count<concurrent else{break}
                 if flights[url] != nil {continue}
                 let ticket=UUID(),network=session
                 let task=Task.detached(priority:.utility){[weak self] in
