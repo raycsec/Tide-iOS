@@ -12,6 +12,7 @@ python3 - <<'PY'
 from pathlib import Path
 import plistlib
 app=Path('build/Payload/Tide.app')
+assert (app/'LICENSE.md').read_bytes()==Path('LICENSE.md').read_bytes()
 checks=[]
 identity='app.raysec.tide'
 for entitlements in ('Tide', 'Share'):

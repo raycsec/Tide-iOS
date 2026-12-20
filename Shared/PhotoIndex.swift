@@ -8,25 +8,56 @@ enum PhotoIndex {
     struct Reference:Codable {
         var transfer:UUID
         var asset:String
+        var identity:AlbumDuplicates.Identity?=nil
     }
     final class Pending:@unchecked Sendable {
         // Written in PhotoKit's change block and read after its completion.
         var id:String?
     }
     static var root:URL {Space.root.appendingPathComponent("PhotoRefs",isDirectory:true)}
-    static func append(_ id:String,transfer:UUID) {
+    static func append(_ id:String,transfer:Transfer) {
         guard !id.isEmpty else{return}
-        let key=SHA256.hash(data:Data(id.utf8)).map{String(format:"%02x",$0)}.joined()
-        let item=Reference(transfer:transfer,asset:id)
-        try? FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
-        try? JSONEncoder().encode(item).write(to:root.appendingPathComponent(key+".json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        let identity=AlbumDuplicates.identity(transfer.asset,site:transfer.site,source:transfer.source)
+        let item=Reference(transfer:transfer.id,asset:id,identity:identity)
+        try? save(item)
     }
-    static func all()->[Reference]{
-        let urls=(try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []
-        return urls.compactMap{url in
-            guard let bytes=try? Data(contentsOf:url) else{return nil}
-            return try? JSONDecoder().decode(Reference.self,from:bytes)
+    private static func save(_ item:Reference)throws {
+        // The digest prefix avoids opening every reference on each download.
+        // Keep one file per PhotoKit asset, including deliberately saved copies.
+        let prefix=item.identity.map{$0.key+"_"} ?? ""
+        let key=SHA256.hash(data:Data(item.asset.utf8)).map{String(format:"%02x",$0)}.joined()
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        try JSONEncoder().encode(item).write(to:root.appendingPathComponent(prefix+key+".json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+    }
+    static func all(matching keys:Set<String>?=nil)->[Reference]{
+        let fm=FileManager.default
+        let urls=(try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)) ?? []
+        var result=[Reference]()
+        let decoder=JSONDecoder()
+        for url in urls where url.pathExtension=="json" {
+            if Task.isCancelled {break}
+            let name=url.lastPathComponent
+            if let keys,let separator=name.firstIndex(of:"_"),
+               !keys.contains(String(name[..<separator])) {continue}
+            guard let bytes=try? Data(contentsOf:url),
+                  var ref=try? decoder.decode(Reference.self,from:bytes) else{continue}
+            // Upgrade legacy {transfer,asset} rows only with the original task.
+            // A missing task can still contribute to storage, never a guessed match.
+            if ref.identity==nil {
+                let task=Space.root.appendingPathComponent(ref.transfer.uuidString).appendingPathComponent("task.json")
+                if let data=try? Data(contentsOf:task),let t=try? decoder.decode(Transfer.self,from:data),
+                   t.id==ref.transfer,let identity=AlbumDuplicates.identity(t.asset,site:t.site,source:t.source) {
+                    ref.identity=identity
+                    do {
+                        try save(ref)
+                        if !name.contains("_") {try? fm.removeItem(at:url)}
+                    }catch { /* Keep the old row and retry migration on the next lookup. */ }
+                }
+            }
+            if let keys,ref.identity.map({keys.contains($0.key)}) != true {continue}
+            result.append(ref)
         }
+        return result
     }
     struct Totals {
         var access:PHAuthorizationStatus

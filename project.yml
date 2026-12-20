@@ -8,8 +8,8 @@ settings:
     SDKROOT: iphoneos
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "1.4.0"
-    CURRENT_PROJECT_VERSION: "18"
+    MARKETING_VERSION: "1.4.1"
+    CURRENT_PROJECT_VERSION: "19"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -20,7 +20,12 @@ targets:
   Tide:
     type: application
     platform: iOS
-    sources: [App, Shared, Resources]
+    sources:
+      - App
+      - Shared
+      - Resources
+      - path: LICENSE.md
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.raysec.tide
@@ -41,7 +46,7 @@ targets:
         CFBundleLocalizations: [zh-Hans, zh-Hant, en]
         NSPhotoLibraryAddUsageDescription: 将你选中的图片和视频添加到系统相册。
         NSSupportsLiveActivities: true
-        NSPhotoLibraryUsageDescription: 核对拾流保存的照片与视频是否仍在相册，统计现存资源的大小。
+        NSPhotoLibraryUsageDescription: 核对拾流保存的项目，提醒重复下载并统计相册占用。
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleURLTypes:
@@ -89,6 +94,7 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSPhotoLibraryAddUsageDescription: 将你选中的图片和视频添加到系统相册。
+        NSPhotoLibraryUsageDescription: 核对拾流保存的项目，提醒重复下载。
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareController"

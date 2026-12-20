@@ -38,7 +38,8 @@ func checkParts() throws {
     let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
     defer {try? FileManager.default.removeItem(at:dir)}
-    for lanes in [2,4,6,8] {
+    precondition(SegmentPlan.layout(8*1024*1024+143,lanes:1,validator:"strong")==nil)
+    for lanes in 2...8 {
         var plan=SegmentPlan.layout(8*1024*1024+143,lanes:lanes,validator:"strong")!
         var source=Data()
         for i in plan.pieces.indices {
@@ -54,7 +55,7 @@ func checkParts() throws {
     }
 }
 try checkParts()
-print("PASS: 2/4/6/8-way segment recombination")
+print("PASS: single lane, 2 through 8-way segment recombination")
 let yt=URL(string:"https://youtu.be/aaaaaaaaaaa")!
 precondition(YouTubeSource.canonical(yt)?.absoluteString=="https://www.youtube.com/watch?v=aaaaaaaaaaa")
 let testVideo=try YouTubeSource.extract(.init(url:yt,body:#"ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"Demo"},"streamingData":{"formats":[{"url":"https://r1.googlevideo.com/sample","mimeType":"video/mp4","fps":30,"width":1280,"height":720},{"signatureCipher":"unused","mimeType":"video/mp4","fps":120}],"adaptiveFormats":[{"url":"https://r1.googlevideo.com/picture","mimeType":"video/mp4","fps":60,"width":1920,"height":1080},{"url":"https://r1.googlevideo.com/sound","mimeType":"audio/mp4"}]}}"#))

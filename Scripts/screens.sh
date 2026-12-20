@@ -36,7 +36,7 @@ shot() {
     for t in $(seq 1 16); do if [ -f "$data/Documents/safari.txt" ]; then break; fi; sleep 1; done
     if [ -f "$data/Documents/safari.txt" ]; then cat "$data/Documents/safari.txt" | tee -a out/Build.txt; fi
     sleep 3
-  elif [ "$flag" = "-DetailProbe" ]; then
+  elif [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ]; then
     sleep 3
   fi
   if [ "$device" = "$DUO" ]; then
@@ -64,7 +64,12 @@ shot "$PHONE" zh-Hans dark -DownloadProbe Downloads
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
 shot "$PHONE" zh-Hans light -StorageProbe Storage
 shot "$PHONE" zh-Hans dark -ConfigProbe Settings
+shot "$PHONE" zh-Hans dark -PrefsProbe Preferences
+shot "$PHONE" zh-Hans dark -AboutProbe About
 shot "$PHONE" zh-Hans light -GuideProbe Guide
+shot "$PHONE" zh-Hans dark -GuideProbe GuideNight
+shot "$PHONE" zh-Hans dark -DuplicateProbe Duplicates
+shot "$PHONE" zh-Hans dark -AccountProbe Account
 shot "$PHONE" zh-Hans light -YouTubeProbe YouTube
 xcrun simctl shutdown "$PHONE" || true
 boot "$DUO"
@@ -76,3 +81,4 @@ xcrun simctl shutdown "$DUO" || true
 grep -q 'PASS: WebKit mainland account checks' out/Build.txt
 grep -q 'PASS: partial 2/3, complete 3/3' out/Build.txt
 grep -q 'PASS: ImageIO native versions' out/Build.txt
+grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt

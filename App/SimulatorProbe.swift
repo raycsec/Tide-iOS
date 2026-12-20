@@ -103,6 +103,23 @@ import WebKit
             lines.append("PhotoKit accepted paired resource")
             let verified=PhotoIndex.inspect()
             lines.append("PhotoKit library entries \(verified.visible) bytes \(verified.bytes), unknown \(verified.uncertain+verified.unknownSize)")
+            let selection=duplicateExample()
+            var second=Transfer(title:selection.title,site:.web,asset:selection.images[1],album:true,retries:0,source:selection.source)
+            second.fileExt="jpg"
+            try FileManager.default.createDirectory(at:second.folder,withIntermediateDirectories:true)
+            try jpg.write(to:second.primary)
+            try await Library.add(second)
+            try? FileManager.default.removeItem(at:second.primary)
+            let batch=await DownloadBatch.checked(selection.images,post:selection)
+            let onlyExisting=await DownloadBatch.checked(Array(selection.images.prefix(2)),post:selection)
+            var another=selection
+            another.source=URL(string:"https://example.org/other")!
+            let different=await DownloadBatch.checked(selection.images,post:another)
+            if batch.duplicateCount==2 && batch.newCount==1 && batch.selected(keepDuplicates:true)==selection.images
+                && batch.selected(keepDuplicates:false)==[selection.images[2]]
+                && onlyExisting.selected(keepDuplicates:false).isEmpty && different.duplicates.isEmpty {
+                lines.append("PASS: PhotoKit batch 2 duplicates, keep 3, skip to 1, all existing to 0, different source to 3")
+            } else {lines.append("PhotoKit batch mismatch \(batch.duplicateCount) \(onlyExisting.duplicateCount) \(different.duplicateCount)")}
             do {lines.append(try await StreamProbe.run(movie:item.secondary))}
             catch {lines.append("Playback test: "+String(describing:error))}
             item.phase = .finished;item.saved=true;item.progress=1;item.message=tr("实况已存入相册");item.write()
@@ -142,6 +159,16 @@ import WebKit
         }
         if let row=queue.rows.first(where:{ids.contains($0.id)}) {lines.append("Background URLSession "+row.phase.rawValue+" "+row.message)}
         try? (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
+    }
+    static func duplicateExample()->Post {
+        var sample=historyExample()
+        sample.videos=[]
+        sample.images[1].key="second-photo"
+        var third=sample.images[1]
+        third.id=UUID()
+        third.key="third-photo"
+        sample.images.append(third)
+        return sample
     }
     static func historyExample()->Post {
         var sample=example()

@@ -107,7 +107,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             config.isDiscretionary=false
             if Space.shared != nil {config.sharedContainerIdentifier=Space.group}
         }
-        config.httpMaximumConnectionsPerHost=lanes
+        // A background session outlives Settings. Each new segment plan reads
+        // its own lane count, so a previous low limit must not cap later jobs.
+        config.httpMaximumConnectionsPerHost=8
         config.timeoutIntervalForRequest=45
         config.timeoutIntervalForResource=86400
         config.waitsForConnectivity=true
@@ -173,6 +175,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         updateActivity(force:!t.active)
     }
     func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int)->[UUID] {
+        guard !assets.isEmpty else{return []}
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
         let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total)}
         for item in new {batch.insert(item.id);put(item)}

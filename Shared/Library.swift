@@ -22,7 +22,7 @@ enum Library {
             }
             marker.id=create.placeholderForCreatedAsset?.localIdentifier
         }
-        if let id=marker.id {PhotoIndex.append(id,transfer:item.id)}
+        if let id=marker.id {PhotoIndex.append(id,transfer:item)}
     }
     static func merge(_ input:URL,audio:URL,out:URL) async throws {
         let c=AVMutableComposition()

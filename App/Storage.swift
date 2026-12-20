@@ -131,7 +131,7 @@ struct StorageView:View {
                     }.disabled(working)
                     if !result.isEmpty {Text(result).font(.footnote).foregroundStyle(.secondary)}
                 }footer:{
-                    Text("仅清除缩略图、实况预览、临时视频和网络缓存。保留相册、下载文件、历史记录和登录状态。")
+                    Text("保留相册、下载文件、历史和账号。")
                 }
             }else{ProgressView("正在统计…")}
         }.navigationTitle("储存空间").navigationBarTitleDisplayMode(.inline)
@@ -170,7 +170,7 @@ struct StorageView:View {
                 }
             }else{ProgressView()}
         }header:{Text("系统相册")}footer:{
-            Text("仅核对由拾流存入且仍可访问的相册资源，不计入 App 占用。旧记录或权限受限的项目可能无法核实。")
+            Text("核对后，下载时会提醒相册中已有的项目。")
         }
     }
     func reload()async {

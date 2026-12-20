@@ -25,6 +25,15 @@ struct Detail:View {
     @State var playing:Resource?
     @State var notice=""
     @State var saving=false
+    private struct Submission {
+        let batch:DownloadBatch
+        let post:Post
+        let toAlbum:Bool
+        let retries:Int
+        let caption:String?
+    }
+    @State private var pending:Submission?
+    @State private var preparing:Task<Void,Never>?
     @State var ready=false
     @AppStorage("photoPreference",store:Space.defaults) private var preference="AUTO"
     @State private var versions=[UUID:[PhotoVersion]]()
@@ -97,11 +106,19 @@ struct Detail:View {
             }
         }
         .safeAreaInset(edge:.bottom){if post.warning==nil || !post.images.isEmpty || !post.videos.isEmpty {dock}}
+        .onDisappear {preparing?.cancel();preparing=nil;saving=false}
         .onAppear{
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-GalleryProbe") {viewer=true}
             if ProcessInfo.processInfo.arguments.contains("-FormatsProbe") {tracks=true}
             #if MAIN_APP
+            if ProcessInfo.processInfo.arguments.contains("-DuplicateProbe"),!ready {
+                picked=Set(post.images.map(\.id))
+                Task {
+                    try? await Task.sleep(for:.milliseconds(750))
+                    submit()
+                }
+            }
             if ProcessInfo.processInfo.arguments.contains("-PhotoProbe"),let image=post.images.first {
                 Task{
                     await measure(image)
@@ -244,19 +261,50 @@ struct Detail:View {
                 }.buttonStyle(.glassProminent).tint(.action).disabled(selectionCount==0 && !withText)
             }.controlSize(.large).disabled(saving)
         }.padding(.vertical,12).padding(.horizontal,18).frame(maxWidth:760).frame(maxWidth:.infinity).background(.ultraThinMaterial)
+        .confirmationDialog(
+            Text(fmt("相册中已有 %ld 项",pending?.batch.duplicateCount ?? 0)),
+            isPresented:Binding(get:{pending != nil},set:{if !$0 {pending=nil}}),
+            titleVisibility:.visible,presenting:pending
+        ){ request in
+            Button(request.batch.newCount==0 ? tr("跳过全部"):fmt("仅下载非重复项（%ld）",request.batch.newCount)){
+                commit(request,keepDuplicates:false)
+            }
+            Button(fmt("保留重复项并下载全部（%ld）",request.batch.items.count)){
+                commit(request,keepDuplicates:true)
+            }
+            Button("取消",role:.cancel){}
+        }
     }
     func submit(){
+        guard !saving,pending==nil else{return}
         let assets=selected
-        if withText {copy(post.caption)}
-        guard !assets.isEmpty,!saving else{return}
+        let caption=withText ? post.caption:nil
+        guard !assets.isEmpty else{if let caption {copy(caption)};return}
+        let toAlbum=album,attempts=retries,format=preference,work=post
+        notice=""
         saving=true
-        Task {
-            if album {_ = await Library.prepare()}
-            let prepared=await PhotoInspector.prepared(assets,site:post.site,preference:preference)
-            guard !Task.isCancelled else{saving=false;return}
-            let ids=center.enqueue(prepared,post:post,album:album,retries:retries)
-            onSubmit(ids)
+        preparing=Task { @MainActor in
+            if toAlbum {_ = await Library.prepare()}
+            guard !Task.isCancelled else{return}
+            let prepared=await PhotoInspector.prepared(assets,site:work.site,preference:format)
+            guard !Task.isCancelled else{return}
+            let batch=await DownloadBatch.checked(prepared,post:work)
+            guard !Task.isCancelled else{return}
+            saving=false
+            preparing=nil
+            let request=Submission(batch:batch,post:work,toAlbum:toAlbum,retries:attempts,caption:caption)
+            if batch.duplicates.isEmpty {commit(request,keepDuplicates:true)}
+            else {pending=request}
         }
+    }
+    private func commit(_ request:Submission,keepDuplicates:Bool) {
+        let assets=request.batch.selected(keepDuplicates:keepDuplicates)
+        if let caption=request.caption {copy(caption)}
+        guard !assets.isEmpty else{
+            notice=tr("全部已在相册中")+(request.caption == nil ? "":" · "+tr("文案已复制"))
+            return
+        }
+        onSubmit(center.enqueue(assets,post:request.post,album:request.toAlbum,retries:request.retries))
     }
     func withAudio(_ v:Resource)->Resource {
         var copy=v

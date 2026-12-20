@@ -89,6 +89,7 @@ struct Root:View {
             card=sample;link=sample.source
             if args.contains("-GalleryProbe"){selected=sample}
             else if args.contains("-PhotoProbe"){selected=SimulatorProbe.photoExample()}
+            else if args.contains("-DuplicateProbe"){selected=SimulatorProbe.duplicateExample()}
             else if args.contains("-PreviewProbe"){selected=sample}
             else if args.contains("-FormatsProbe"){
                 let cover=sample.cover
@@ -102,7 +103,7 @@ struct Root:View {
                 selected=sample
             }
             else if args.contains("-HistoryProbe"){tab=2}
-            else if args.contains("-ConfigProbe") || args.contains("-GuideProbe"){tab=3}
+            else if ["-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe"].contains(where:args.contains){tab=3}
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe"){tab=1}

@@ -43,21 +43,7 @@ struct Settings:View {
                     Toggle("实时活动",isOn:$activity)
                     Toggle("默认勾选文案",isOn:$copy)
                 }
-                Section("下载偏好"){
-                    Picker("图片格式偏好",selection:$photoPreference){
-                        ForEach(PhotoVersion.preferences,id:\.self){name in Text(verbatim:name).tag(name)}
-                    }
-                    Text("AUTO 优先最高分辨率。没有偏好格式时自动回退，保留源文件。").font(.footnote).foregroundStyle(.secondary)
-                    Picker("视频分辨率偏好",selection:$video) {
-                        ForEach(VideoProfile.limits,id:\.self){v in Text(verbatim:VideoProfile.label(v)).tag(v)}
-                    }
-                    Text("AUTO 优先最高分辨率，同分辨率优先高帧率。指定档位时，优先选短边不超过该值的最高规格，若都超出则选最低档。").font(.footnote).foregroundStyle(.secondary)
-                    Stepper("失败重试 \(retries) 次",value:$retries,in:0...RetryPolicy.limit)
-                    Picker("并行下载",selection:$lanes){
-                        ForEach([1,2,4,6,8],id:\.self){n in Text(n==1 ? tr("单路"):fmt("%ld 路",n)).tag(n)}
-                    }
-                    Text("支持分段的大视频会并行下载。实际并发由系统和服务器决定。").font(.footnote).foregroundStyle(.secondary)
-                }
+                downloadPreferences
                 Section {
                     ForEach(AccountCheck.sites,id:\.self){site in
                         Button {
@@ -79,11 +65,16 @@ struct Settings:View {
                     NavigationLink {
                         YouTubeAccountView()
                     } label:{
-                        HStack{SiteBadge(site:.youtube);Text("YouTube");Spacer();Text(google.state.text).foregroundStyle(.secondary).font(.subheadline)}
+                        HStack{SiteBadge(site:.youtube);Text("YouTube");Spacer();Text(google.settingsStatus).foregroundStyle(.secondary).font(.subheadline)}
                     }
                 } header:{Text("平台账号")}
-                Section {
-                    Text("登录后点「完成」同步，长按平台可清除登录状态。").font(.footnote).foregroundStyle(.secondary).padding(.vertical,4)
+                footer:{Text("长按清除登录状态。YouTube 单独管理。")}
+                Section("关于"){
+                    NavigationLink {AboutView()} label:{
+                        LabeledContent {
+                            Text(verbatim:AboutView.version)
+                        } label:{Label("关于拾流",systemImage:"info.circle")}
+                    }
                 }
             }.scrollContentBackground(.hidden).background(TideBackground()).navigationTitle("设置")
             .sheet(isPresented:Binding(get:{login != nil},set:{if !$0 {if let s=login {WebSessions.shared.resume(s)};login=nil;refresh()}})){
@@ -92,19 +83,51 @@ struct Settings:View {
                 } else if let s=login {Browser(site:s){sync(s)}}
             }.task(id:checkID){await validate()}
             #if DEBUG && targetEnvironment(simulator)
+            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-AboutProbe"))){
+                NavigationStack {AboutView()}
+            }
+            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-PrefsProbe"))){
+                NavigationStack {Form {downloadPreferences}.navigationTitle("设置")}
+            }
             .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-GuideProbe"))){
                 NavigationStack {AutomationGuide()}
             }
             .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-StorageProbe"))){
                 NavigationStack {StorageView()}
             }
-            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-YouTubeProbe"))){
+            .sheet(isPresented:.constant(ProcessInfo.processInfo.arguments.contains("-YouTubeProbe") || ProcessInfo.processInfo.arguments.contains("-AccountProbe"))){
                 NavigationStack {YouTubeAccountView()}
             }
             #endif
             .onChange(of:phase){_,new in if new == .active && login==nil {refresh()}}
             .refreshable{await validate(force:true)}
         }
+    }
+    private var downloadPreferences:some View {
+        Section("下载偏好"){
+            Picker(selection:$photoPreference){
+                ForEach(PhotoVersion.preferences,id:\.self){name in Text(verbatim:name).tag(name)}
+            } label:{
+                setting(tr("图片格式偏好"),tr("格式不可用时选最高分辨率原图。"))
+            }
+            Picker(selection:$video){
+                ForEach(VideoProfile.limits,id:\.self){v in Text(verbatim:VideoProfile.label(v)).tag(v)}
+            } label:{
+                setting(tr("视频分辨率偏好"),tr("AUTO 先选分辨率，再选帧率。"))
+            }
+            Stepper(value:$retries,in:0...RetryPolicy.limit) {
+                setting(fmt("失败重试 %ld 次",retries),retries==0 ? tr("失败后直接尝试备用地址。"):fmt("含首次，主地址最多尝试 %ld 次。",retries+1))
+            }
+            Stepper(value:$lanes,in:1...8) {
+                setting(fmt("并行下载 %ld 路",lanes),lanes==1 ? tr("已关闭分段下载。"):tr("仅对支持分段的大视频生效。"))
+            }
+        }
+    }
+    private func setting(_ title:String,_ hint:String)->some View {
+        VStack(alignment:.leading,spacing:4){
+            Text(title).monospacedDigit()
+            Text(hint).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }.padding(.vertical,3)
     }
     func refresh(){checkID+=1}
     func validate(force:Bool=false) async {

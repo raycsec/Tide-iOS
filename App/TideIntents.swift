@@ -71,13 +71,13 @@ struct QueueTideMedia:AppIntent {
     @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
     @Parameter(title:"媒体类型",description:"选择静态图片、实况照片、视频或全部媒体。",default:.all) var selection:TideSelection
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
-        let count=try await IntentResolver.download(link,selection:selection)
+        let count=try await IntentResolver.download(link,selection:selection,intent:self)
         return .result(value:count)
     }
 }
 
 extension IntentResolver {
-    @MainActor static func download(_ text:String,selection:TideSelection)async throws->Int {
+    @MainActor static func download<I:AppIntent>(_ text:String,selection:TideSelection,intent:I)async throws->Int {
         let post=try await resolve(text)
         let config=Space.defaults
         let items=ShortcutMedia.select(post,kind:selection.rawValue,videoLimit:config.integer(forKey:"video"))
@@ -89,7 +89,20 @@ extension IntentResolver {
             guard await Library.prepare() else{throw Problem("请在设置中允许添加照片，或关闭保存到相册。")}
         }
         let center=Transfers.shared
-        let waiting=unique(prepared,post:post,active:center.rows)
+        let candidates=unique(prepared,post:post,active:center.rows)
+        let batch=await DownloadBatch.checked(candidates,post:post)
+        try Task.checkCancellation()
+        var keep=false
+        if !batch.duplicates.isEmpty {
+            let skip=IntentChoiceOption(title:"仅下载非重复项")
+            let all=IntentChoiceOption(title:"保留重复项并下载全部")
+            let choice=try await intent.requestChoice(between:[skip,all,.cancel],
+                dialog:"相册中已有 \(batch.duplicateCount) 项，如何下载？")
+            guard choice==skip || choice==all else{throw CancellationError()}
+            keep=choice==all
+        }
+        try Task.checkCancellation()
+        let waiting=unique(batch.selected(keepDuplicates:keep),post:post,active:center.rows)
         guard !waiting.isEmpty else{return 0}
         return center.enqueue(waiting,post:post,album:toAlbum,retries:config.object(forKey:"retries") as? Int ?? 2).count
     }
@@ -113,7 +126,7 @@ struct ClipboardDownload:AppIntent {
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
         let paste=UIPasteboard.general
         guard let input=paste.string ?? paste.url?.absoluteString else {throw Problem("剪贴板中没有可用文字")}
-        let count=try await IntentResolver.download(input,selection:selection)
+        let count=try await IntentResolver.download(input,selection:selection,intent:self)
         return .result(value:count)
     }
 }
@@ -179,28 +192,31 @@ struct TideShortcuts:AppShortcutsProvider {
 }
 
 struct AutomationGuide:View {
+    @Environment(\.colorScheme) private var scheme
     var body:some View {
         List {
+            Section {
+                ShortcutsLink()
+                    .shortcutsLinkStyle(scheme == .dark ? .dark:.light)
+                    .frame(maxWidth:.infinity)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top:4,leading:8,bottom:4,trailing:8))
+            }
             Section("试着对 Siri 说"){
                 Text("用拾流下载剪贴板链接")
                 Text("用拾流下载这个链接里的图片")
                 Text("用拾流复制作品文案")
-                Text("查看拾流下载进度")
-                Text("用拾流重试下载")
-            }
-            Section("快捷指令动作"){
-                guide("预览链接","eye","打开作品，手动选择项目和规格。")
-                guide("解析分享链接","link","传入分享文字，返回文案、网址、媒体链接或 JSON。")
-                guide("下载作品媒体","arrow.down.circle","按偏好加入队列，返回新增任务数。支持只下载实况。")
-                guide("复制作品文案","doc.on.doc","复制标题和正文，同时把原文返回给 Siri。")
-                guide("下载剪贴板链接","doc.on.clipboard","打开拾流读取链接，可能需要允许粘贴。")
-                guide("查询下载进度","list.bullet","返回进行中、已完成和失败的数量。")
-                guide("重试最近失败的下载","arrow.clockwise","仅重试最近一项失败的任务。")
             }
             Section {
-                ShortcutsLink()
-            } footer:{
-                Text("首次保存到相册需授权。Siri AI 功能取决于系统版本、设备、语言及地区。")
+                guide("预览链接","eye","选择内容和规格。")
+                guide("解析分享链接","link","返回文案、链接或 JSON。")
+                guide("下载作品媒体","arrow.down.circle","按偏好下载图片、实况或视频。")
+                guide("复制作品文案","doc.on.doc","复制并返回标题和正文。")
+                guide("下载剪贴板链接","doc.on.clipboard","从剪贴板读取分享链接。")
+                guide("查询下载进度","list.bullet","返回各状态的任务数。")
+                guide("重试最近失败的下载","arrow.clockwise","重试上次失败的任务。")
+            } header:{Text("快捷指令动作")} footer:{
+                Text("Siri 功能因设备、语言和地区而异。")
             }
         }.navigationTitle("Siri 与快捷指令").navigationBarTitleDisplayMode(.inline)
     }
