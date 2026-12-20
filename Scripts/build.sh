@@ -26,6 +26,10 @@ for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'Pl
  assert p['DTSDKName'].startswith('iphoneos27.') and (target/p['CFBundleExecutable']).stat().st_size>10000
  assert not (target/'embedded.mobileprovision').exists()
  checks.append(' '.join([p['CFBundleIdentifier'],p['DTSDKName'],p['MinimumOSVersion']]))
+metadata=(app/'Metadata.appintents/extract.actionsdata').read_bytes()
+for intent in ['ImportLink','ResolveTideLink','QueueTideMedia','ClipboardDownload','DownloadStatus','RetryLastDownload','CopyTideCaption']:
+ assert intent.encode() in metadata, intent
+print('Intent metadata markers',metadata.lower().count(b'tool'),metadata[:12])
 print(checks)
 Path('out/Build.txt').write_text('\n'.join(checks)+'\n')
 PY

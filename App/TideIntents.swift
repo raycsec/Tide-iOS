@@ -34,7 +34,6 @@ enum IntentResolver {
     }
 }
 
-@AppIntent(.tool)
 struct ImportLink:AppIntent {
     static let description=IntentDescription("在拾流打开作品预览，由用户选择项目和规格。不会开始下载。")
     static var title:LocalizedStringResource="用拾流打开链接"
@@ -46,7 +45,6 @@ struct ImportLink:AppIntent {
     }
 }
 
-@AppIntent(.tool)
 struct ResolveTideLink:AppIntent {
     static var title:LocalizedStringResource="解析分享链接"
     static var description=IntentDescription("从分享文字识别作品，将选定内容返回给下一个动作。")
@@ -58,7 +56,6 @@ struct ResolveTideLink:AppIntent {
     }
 }
 
-@AppIntent(.tool)
 struct QueueTideMedia:AppIntent {
     static var title:LocalizedStringResource="下载作品媒体"
     static var description=IntentDescription("从分享链接直接下载图片、实况、视频或全部媒体。按偏好排队，返回新增任务数。")
@@ -96,7 +93,6 @@ extension IntentResolver {
     }
 }
 
-@AppIntent(.tool)
 struct ClipboardDownload:AppIntent {
     static let title:LocalizedStringResource="下载剪贴板链接"
     static let description=IntentDescription("用户要求下载剪贴板中的链接时，打开拾流，读取分享文字并将所选媒体加入队列。返回新增任务数。")
@@ -110,7 +106,6 @@ struct ClipboardDownload:AppIntent {
     }
 }
 
-@AppIntent(.tool)
 struct DownloadStatus:AppIntent {
     static let title:LocalizedStringResource="查询下载进度"
     static let description=IntentDescription("查询当前正在下载、已完成和失败的任务数，不返回链接或文案。")
@@ -122,7 +117,6 @@ struct DownloadStatus:AppIntent {
     }
 }
 
-@AppIntent(.tool)
 struct RetryLastDownload:AppIntent {
     static let title:LocalizedStringResource="重试最近失败的下载"
     static let description=IntentDescription("重试最近一项失败的下载。已有相同任务运行时跳过，返回重试数量。")
@@ -136,7 +130,6 @@ struct RetryLastDownload:AppIntent {
     }
 }
 
-@AppIntent(.tool)
 struct CopyTideCaption:AppIntent {
     static let title:LocalizedStringResource="复制作品文案"
     static let description=IntentDescription("从作品链接提取标题和正文，复制到剪贴板并把文案原文返回给 Siri 或下一步。")
@@ -197,3 +190,20 @@ struct AutomationGuide:View {
         }} icon:{Image(systemName:symbol).foregroundStyle(Color.tide)}
     }
 }
+
+// The .tool macro emits ToolIntent conformance. Limit just the conformance
+// to the new SDK so the same actions remain discoverable on earlier iOS.
+@available(iOS 27.3, *)
+extension ImportLink:ToolIntent {}
+@available(iOS 27.3, *)
+extension ResolveTideLink:ToolIntent {}
+@available(iOS 27.3, *)
+extension QueueTideMedia:ToolIntent {}
+@available(iOS 27.3, *)
+extension ClipboardDownload:ToolIntent {}
+@available(iOS 27.3, *)
+extension DownloadStatus:ToolIntent {}
+@available(iOS 27.3, *)
+extension RetryLastDownload:ToolIntent {}
+@available(iOS 27.3, *)
+extension CopyTideCaption:ToolIntent {}
