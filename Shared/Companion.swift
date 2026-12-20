@@ -41,7 +41,7 @@ extension Transfers {
         var request=Resolver.request(url,site:item.site)
         request.timeoutInterval=TransferRecovery.requestTimeout
         let task=session(item.session).downloadTask(with:request)
-        task.priority=URLSessionTask.highPriority
+        configure(task,request:request,expected:SizeHeader.declared(url))
         let token=UUID()
         task.taskDescription=token.uuidString
         item.companion=CompanionTrack(generation:token,taskID:task.taskIdentifier)

@@ -1,7 +1,7 @@
 import Foundation
 
 enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
-    case queued, started, firstByte, background, foreground, waiting, retry, recovery
+    case queued, started, registered, firstByte, background, foreground, waiting, retry, recovery
     case paused, resumed, cancelled, failed, processing, completed, albumFailed
     case continued, expired, prepare, prepared, resolve, resolveFailed
 
@@ -9,6 +9,7 @@ enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
         switch self {
         case .queued:return tr("进入下载队列")
         case .started:return tr("启动传输")
+        case .registered:return tr("系统已登记请求")
         case .firstByte:return tr("收到首字节")
         case .background:return tr("切入后台")
         case .foreground:return tr("回到前台")

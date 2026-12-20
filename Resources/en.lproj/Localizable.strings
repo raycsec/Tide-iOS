@@ -506,3 +506,4 @@
 "链接解析失败" = "Link resolution failed";
 "尝试 %ld" = "Attempt %ld";
 "代码 %ld" = "Code %ld";
+"系统已登记请求" = "System registered requests";

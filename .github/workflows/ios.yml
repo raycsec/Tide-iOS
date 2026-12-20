@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.event_name }}
   cancel-in-progress: true
 jobs:
   ios:
@@ -45,6 +45,8 @@ jobs:
           path: |
             out/Build.txt
             out/DownloadsPaused.png
+            out/Logs.png
+            out/LogDetail.png
           retention-days: 14
       - name: Check iPhone and Duo screens
         timeout-minutes: 28

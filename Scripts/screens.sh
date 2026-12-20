@@ -126,6 +126,8 @@ grep -q 'PASS: QueueBatch export native PHLivePhoto' out/Build.txt
 background_status=0
 python3 -u Scripts/background_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
 shot "$PHONE" zh-Hans dark -QueuePauseProbe DownloadsPaused
+shot "$PHONE" zh-Hans dark -LogsProbe Logs
+shot "$PHONE" zh-Hans light -LogDetailProbe LogDetail
 if [ "$mode" = "transport" ]; then
   printf '%s' "$background_status" > build/background-status
   exit 0
@@ -182,8 +184,6 @@ touch "$data/Documents/jumpHistory"
 sleep 3
 xcrun simctl io "$PHONE" screenshot out/HistoryTop.png
 shot "$PHONE" zh-Hans light -StorageProbe Storage
-shot "$PHONE" zh-Hans dark -LogsProbe Logs
-shot "$PHONE" zh-Hans light -LogDetailProbe LogDetail
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
 xcrun simctl privacy "$PHONE" reset photos "$bundle"

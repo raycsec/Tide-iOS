@@ -88,6 +88,37 @@ import UIKit
         SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Observe only this fixture. Never wait for inventory before allowing the
+    /// runner to switch apps, and never log request URLs or session credentials.
+    private static func snapshot(_ stage: String, folder: URL, session: URLSession, row: Transfer) {
+        let targets = Set(row.asset.urls + row.asset.motion)
+        let summary = "row=\(row.phase.rawValue) bytes=\(row.receivedBytes ?? 0) " +
+            "attempt=\(row.attempt) handoffs=\(row.handoffs ?? 0) issue=\(row.responseIssueCode ?? 0)"
+        let destination = folder.appendingPathComponent("inventory-" + stage)
+        let started = ProcessInfo.processInfo.systemUptime
+        session.getAllTasks { tasks in
+            var values = [String]()
+            for task in tasks {
+                guard let url = task.originalRequest?.url, targets.contains(url) else { continue }
+                let state: String
+                switch task.state {
+                case .running: state = "running"
+                case .suspended: state = "suspended"
+                case .canceling: state = "canceling"
+                case .completed: state = "completed"
+                @unknown default: state = "unknown"
+                }
+                let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+                let code = (task.error as NSError?)?.code ?? 0
+                values.append("\(url.pathExtension) id=\(task.taskIdentifier) \(state) bytes=\(task.countOfBytesReceived) http=\(status) error=\(code)")
+            }
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            let detail = values.isEmpty ? "no matching system task" : values.sorted().joined(separator: ", ")
+            let result = "\(summary) inventory=\(elapsed)ms [\(detail)]"
+            try? Data(result.utf8).write(to: destination, options: .atomic)
+        }
+    }
+
     private static func check(folder: URL, address: URL, live: Bool, cold: Bool) async throws {
         let app = UIApplication.shared
         for _ in 0..<80 {
@@ -105,6 +136,7 @@ import UIKit
         let returned = folder.appendingPathComponent("foreground")
         let completed = folder.appendingPathComponent("completed-in-background")
         let received = folder.appendingPathComponent("received-in-background")
+        let processing = folder.appendingPathComponent("processing-in-background")
         let persisted = folder.appendingPathComponent("persisted-in-background")
         let notices = NotificationCenter.default
         let off = notices.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
@@ -135,8 +167,15 @@ import UIKit
               generations.contains(initial.generation), !FileManager.default.fileExists(atPath: entered.path)
         else { throw Problem("Foreground scheduling was not confirmed") }
         let observation = center.$rows.sink { rows in
-            if app.applicationState == .background,
-               rows.contains(where: { $0.id == id && $0.phase == .finished && generations.contains($0.generation) }) {
+            guard app.applicationState == .background,
+                  let row = rows.first(where: { $0.id == id && generations.contains($0.generation) }) else { return }
+            if let bytes = row.receivedBytes, bytes > 0, !FileManager.default.fileExists(atPath: received.path) {
+                try? Data(String(bytes).utf8).write(to: received, options: .atomic)
+            }
+            if row.phase == .processing, !FileManager.default.fileExists(atPath: processing.path) {
+                try? Data().write(to: processing, options: .atomic)
+            }
+            if row.phase == .finished, !FileManager.default.fileExists(atPath: completed.path) {
                 try? Data().write(to: completed, options: .atomic)
             }
         }
@@ -148,21 +187,33 @@ import UIKit
             zeroCheck = notices.publisher(for: UIApplication.didEnterBackgroundNotification).sink { _ in
                 guard let current = center.rows.first(where: { $0.id == id }),
                       current.phase == .running, current.progress == 0, current.attempt == 0,
+                      (current.receivedBytes ?? 0) == 0,
                       current.generation == initial.generation, current.session == Space.own else { return }
                 try? Data(id.uuidString.utf8).write(to: marker, options: .atomic)
             }
         }
         defer { observation.cancel(); zeroCheck?.cancel() }
         try Data(id.uuidString.utf8).write(to: folder.appendingPathComponent("started"), options: .atomic)
+        snapshot("start", folder: folder, session: session, row: initial)
+        var enteredAt: TimeInterval?
+        var checkpoints = [2, 10, 25, 50]
+        var observedReturn = false
         for _ in 0..<1800 {
             guard let row = center.rows.first(where: { $0.id == id }) else { throw Problem("Row disappeared") }
+            if !observedReturn, FileManager.default.fileExists(atPath: returned.path) {
+                observedReturn = true
+                snapshot("return", folder: folder, session: session, row: row)
+            }
             guard row.phase != .failed, row.phase != .cancelled else { throw Problem("Download failed: "+row.message) }
             guard generations.contains(row.generation) else { throw Problem("Transfer restarted") }
             if app.applicationState == .background,
                FileManager.default.fileExists(atPath: entered.path),
                !FileManager.default.fileExists(atPath: returned.path) {
-                if (row.receivedBytes ?? 0)>0 && !FileManager.default.fileExists(atPath: received.path) {
-                    try Data(String(row.receivedBytes ?? 0).utf8).write(to: received,options:.atomic)
+                let now = ProcessInfo.processInfo.systemUptime
+                if enteredAt == nil { enteredAt = now }
+                if let enteredAt, let checkpoint = checkpoints.first, now - enteredAt >= Double(checkpoint) {
+                    checkpoints.removeFirst()
+                    snapshot("bg\(checkpoint)", folder: folder, session: session, row: row)
                 }
                 if row.phase == .finished,!FileManager.default.fileExists(atPath: persisted.path) {
                     let saved=try JSONDecoder().decode(Transfer.self,from:Data(contentsOf:row.file("task.json")))

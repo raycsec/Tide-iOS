@@ -99,7 +99,7 @@ extension Transfers {
             request.setValue(plan.validator,forHTTPHeaderField:condition)
             request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
             let task=session(t.session).downloadTask(with:request)
-            task.priority=URLSessionTask.highPriority
+            configure(task,request:request,expected:plan.pieces[i].count)
             task.taskDescription=t.generation.uuidString+":\(i)"
             if t.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,t.attempt)))}
             identifiers[i]=task.taskIdentifier

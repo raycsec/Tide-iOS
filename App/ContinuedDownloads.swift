@@ -52,8 +52,15 @@ import Combine
         if isManaging {ids.formUnion(items.map(\.id));return}
         guard let identifier,UIApplication.shared.applicationState == .active,
               Space.defaults.object(forKey:"activity") as? Bool != false,
-              Transfers.shared.activity==nil,
-              items.count>1 || items.contains(where:{$0.dual || $0.asset.kind == .video}) else{return}
+              Transfers.shared.activity==nil else{return}
+        // Small static images with a known length already have a short handoff
+        // window. Unknown-length media may need a longer user-visible job.
+        let needsTime=items.count>1 || items.contains{item in
+            if item.dual || item.asset.kind == .video {return true}
+            guard let url=item.urls.first,let bytes=SizeHeader.declared(url) else{return true}
+            return bytes>=8*1024*1024
+        }
+        guard needsTime else{return}
         let request=BGContinuedProcessingTaskRequest(identifier:identifier,title:tr("拾流"),subtitle:tr("正在下载"))
         // Keep the existing URLSession and ActivityKit path if the OS is busy.
         request.strategy = .fail

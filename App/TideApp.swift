@@ -8,6 +8,7 @@ final class Lifecycle:NSObject,UIApplicationDelegate {
     func application(_ application:UIApplication,didFinishLaunchingWithOptions launchOptions:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool {
         ProcessingWindow.shared.register()
         ContinuedDownloads.shared.register()
+        Transfers.shared.warmForegroundSession()
         BackgroundStatus.shared.start()
         WebSessions.shared.begin()
         return true
@@ -284,6 +285,7 @@ struct Root:View {
         }
     }
     private func activate(){
+        center.warmForegroundSession()
         guard !requestingAccess else{return}
         if permissionsReady {resumeForeground();return}
         requestingAccess=true

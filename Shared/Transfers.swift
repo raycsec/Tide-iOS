@@ -132,6 +132,39 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         sessions[name]=s
         return s
     }
+    // Establish the foreground application's connection to the transfer
+    // daemon before a download tap. Never take a session from the extension.
+    #if MAIN_APP
+    private weak var warmed:URLSession?
+    func warmForegroundSession(){
+        guard UIApplication.shared.applicationState != .background,callbacks[Space.own]==nil else{return}
+        let channel=session(Space.own)
+        guard warmed !== channel else{return}
+        warmed=channel
+        channel.getAllTasks{_ in}
+    }
+    #endif
+
+    private func confirmSubmission(_ new:[Transfer]){
+        guard DiagnosticLog.isEnabled,let channel=sessions[Space.own] else{return}
+        let ids=Set(new.map(\.id))
+        let started=ProcessInfo.processInfo.systemUptime
+        channel.getAllTasks{ [weak self] tasks in
+            let running=Set(tasks.filter{$0.state == .running}.map(\.taskIdentifier))
+            Task { @MainActor in
+                guard let self,self.sessions[Space.own]===channel else{return}
+                for item in self.rows where ids.contains(item.id) && item.active {
+                    let known=Set(item.taskIDs?.map{$0.value} ?? [])
+                    let present=known.intersection(running)
+                    let companion=item.companion.map{running.contains($0.taskID)} ?? false
+                    let count=present.count+(companion ? 1:0)
+                    guard count>0 else{continue}
+                    DiagnosticLog.record(.registered,task:item.id,
+                        elapsedMS:Int((ProcessInfo.processInfo.systemUptime-started)*1000),count:count)
+                }
+            }
+        }
+    }
     func reconnect(_ name:String,completion:@escaping ()->Void) {
         guard name==Space.own || (name==Space.shareID && Space.shared != nil) else{completion();return}
         // UIKit can deliver a second completion while local work is in flight.
@@ -212,19 +245,34 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard !assets.isEmpty else{return []}
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
         let new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total)}
+        // Send the first resume() before requesting UI or doing disk I/O for
+        // the rest of a batch. start persists the real task IDs before resume.
+        _=session(Space.own)
+        batch.formUnion(new.map(\.id))
+        rows.insert(contentsOf:new.reversed(),at:0)
+        for item in new {
+            DiagnosticLog.record(.queued,task:item.id)
+            start(item)
+            DiagnosticLog.record(.started,task:item.id,elapsedMS:item.elapsedMS)
+        }
+        confirmSubmission(new)
         #if MAIN_APP
         ContinuedDownloads.shared.track(new)
         #endif
-        for item in new {
-            DiagnosticLog.record(.queued,task:item.id)
-            batch.insert(item.id);put(item)
-        }
         beginActivity(post.title)
-        for item in new {
-            DiagnosticLog.record(.started,task:item.id,elapsedMS:item.elapsedMS)
-            start(item)
-        }
         return new.map(\.id)
+    }
+    // Scheduling hints include an allowance for the headers. They are not
+    // content lengths and must never be used to display download progress.
+    func configure(_ task:URLSessionDownloadTask,request:URLRequest,expected:Int64?){
+        task.priority=URLSessionTask.highPriority
+        let headers=(request.allHTTPHeaderFields ?? [:]).reduce(0){n,pair in
+            n+pair.key.utf8.count+pair.value.utf8.count+4
+        }
+        task.countOfBytesClientExpectsToSend=Int64(4096+headers+(request.url?.absoluteString.utf8.count ?? 0))
+        if let expected,expected>0,expected<Int64.max-8192 {
+            task.countOfBytesClientExpectsToReceive=expected+8192
+        }
     }
     func start(_ source:Transfer) {
         var item=source
@@ -248,7 +296,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
         }
         let task=session(item.session).downloadTask(with:req)
-        task.priority=URLSessionTask.highPriority
+        var expected=SizeHeader.declared(url)
+        if probe {expected=min(SegmentPlan.first,expected ?? SegmentPlan.first)}
+        else if expected==nil && item.asset.kind != .video && !item.isSecond {expected=8*1024*1024}
+        configure(task,request:req,expected:expected)
         task.taskDescription=item.generation.uuidString+(probe ? ":0":"")
         item.taskIDs=[(probe ? 0:-1):task.taskIdentifier]
         if item.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,item.attempt)))}

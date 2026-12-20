@@ -356,6 +356,24 @@ struct Detail:View {
         #if MAIN_APP
         let handoff=DownloadHandoff()
         #endif
+        // Common path for single-source media and a new library. There is
+        // no PhotoKit reference to check until the first index directory
+        // exists. Do not bypass the permission or duplicate prompts.
+        let permission=PHPhotoLibrary.authorizationStatus(for:.addOnly)
+        let canWrite=permission == .authorized || permission == .limited
+        if (!toAlbum || canWrite),
+           assets.allSatisfy({$0.kind == .video || $0.photoSource != nil || $0.urls.count<=1}),
+           !FileManager.default.fileExists(atPath:PhotoIndex.root.path) {
+            let batch=DownloadBatch(items:assets,duplicates:[])
+            let request=Submission(batch:batch,post:work,toAlbum:toAlbum,needsLocalConsent:false,retries:attempts,caption:caption)
+            DiagnosticLog.record(.prepared,elapsedMS:Int((ProcessInfo.processInfo.systemUptime-start)*1000),count:assets.count)
+            saving=false
+            commit(request,keepDuplicates:true)
+            #if MAIN_APP
+            handoff.end()
+            #endif
+            return
+        }
         preparing=Task { @MainActor in
             #if MAIN_APP
             defer {handoff.end()}

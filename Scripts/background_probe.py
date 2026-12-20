@@ -19,6 +19,7 @@ def simctl(*args):
 
 
 def run(device, bundle, *, live=False, cold=False):
+    case = "cold" if cold else "live" if live else "still"
     nonce = str(uuid.uuid4()).upper()
     data = Path(simctl("get_app_container", device, bundle, "data"))
     if not data.is_absolute() or not (data / "Documents").is_dir():
@@ -33,6 +34,47 @@ def run(device, bundle, *, live=False, cold=False):
     counts = dict.fromkeys(routes.values(), 0)
     lock = threading.Lock()
     errors = []
+    diagnostic_only = threading.Event()
+    stamps = {}
+    origin = time.monotonic()
+
+    def stamp(stage):
+        with lock:
+            stamps.setdefault(stage, time.monotonic() - origin)
+
+    def diagnostics(stage):
+        with lock:
+            timing = " ".join(f"{key}={value:.2f}s" for key, value in stamps.items())
+            requests = dict(counts)
+        callbacks = [name for name in ("received", "processing", "completed", "persisted")
+                     if (folder / (name + "-in-background")).exists()]
+        print(f"Probe {case} ({stage}) GETs={requests}, callbacks={callbacks}, {timing}", flush=True)
+        for name in ("start", "bg2", "bg10", "bg25", "bg50", "return"):
+            sample = folder / ("inventory-" + name)
+            if sample.is_file():
+                print(f"  {name}: {sample.read_text()[:480]}", flush=True)
+
+    def cold_timeout():
+        # An activation can wake a delayed task. Collect that evidence, but
+        # never serve the JPEG or accept a foreground recovery as a pass.
+        diagnostic_only.set()
+        diagnostics("60s cold deadline")
+        had_get = counts["source.jpg"] > 0
+        stamp("diagnostic-launch")
+        simctl("launch", device, bundle)
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if (folder / "foreground").exists() and counts["source.jpg"] and (folder / "inventory-return").is_file():
+                break
+            time.sleep(0.1)
+        diagnostics("foreground diagnosis only")
+        if had_get:
+            reason = "GET arrived but its response did not finish within 60s"
+        elif counts["source.jpg"]:
+            reason = "first GET only observed after the diagnostic launch"
+        else:
+            reason = "no matching GET even after the diagnostic launch"
+        raise RuntimeError("cold timeout: " + reason)
 
     def in_background():
         return (folder / "background").exists() and not (folder / "foreground").exists()
@@ -45,7 +87,7 @@ def run(device, bundle, *, live=False, cold=False):
         transfer = started.read_text()
         return bool(transfer) and marker.read_text() == transfer
 
-    def wait(predicate, seconds, description):
+    def wait(predicate, seconds, description, *, until=None):
         deadline = time.monotonic() + seconds
         while True:
             if (folder / "failed").is_file():
@@ -53,6 +95,8 @@ def run(device, bundle, *, live=False, cold=False):
                 raise RuntimeError(message)
             if errors:
                 raise RuntimeError(errors[0])
+            if until is not None:
+                until()
             if predicate():
                 return
             if time.monotonic() >= deadline:
@@ -71,6 +115,10 @@ def run(device, bundle, *, live=False, cold=False):
             with lock:
                 counts[name] += 1
                 duplicate = counts[name] != 1
+            stamp(name + "-GET")
+            if diagnostic_only.is_set():
+                self.send_error(503)
+                return
             if duplicate:
                 errors.append(f"Unexpected repeat GET for {name}")
                 self.send_error(410)
@@ -87,7 +135,7 @@ def run(device, bundle, *, live=False, cold=False):
                     # that the exact row was at zero when Safari took over.
                     if not release.wait(timeout=60):
                         raise TimeoutError()
-                    if not zero_confirmed():
+                    if diagnostic_only.is_set() or not zero_confirmed():
                         errors.append("Cold response released without a zero-progress background transition")
                         return
                 self.send_response(200)
@@ -95,6 +143,7 @@ def run(device, bundle, *, live=False, cold=False):
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
+                stamp(name + "-headers")
                 cut = 0
                 if not cold:
                     cut = min(2048, len(payload) // 4)
@@ -109,11 +158,12 @@ def run(device, bundle, *, live=False, cold=False):
                     if not sent["source.jpg"].wait(timeout=2):
                         raise TimeoutError()
                     time.sleep(0.5)
-                if not in_background():
+                if diagnostic_only.is_set() or not in_background():
                     errors.append("App was not in the background when the response resumed")
                     return
                 self.wfile.write(payload[cut:])
                 self.wfile.flush()
+                stamp(name + "-sent")
                 sent[name].set()
             except (OSError, ValueError) as exc:
                 errors.append(f"Loopback {name} failed: {type(exc).__name__}")
@@ -134,22 +184,41 @@ def run(device, bundle, *, live=False, cold=False):
                      30, "foreground requests for " + ", ".join(prefix))
             if (folder / "background").exists():
                 raise RuntimeError("The app left the foreground before all requests started")
+            stamp("ready")
             simctl("launch", device, "com.apple.mobilesafari")
             wait(lambda: (folder / "background").exists(), 16, "UIApplication background notification")
+            stamp("Safari")
             if cold:
                 wait(zero_confirmed, 2, "zero progress at the background transition")
                 print("Cold start: Safari active, zero progress recorded, releasing headers and full JPEG", flush=True)
             else:
                 print(f"Background probe: Safari active, holding {len(routes)} foreground GET(s) for 5 s", flush=True)
                 time.sleep(5)
+            released = time.monotonic()
+            stamp("release")
             release.set()
-            wait(lambda: all(event.is_set() for event in sent.values()), 15 if cold else 5,
-                 "completion of loopback responses")
+            reported = False
+
+            def check_stage():
+                nonlocal reported
+                elapsed = time.monotonic() - released
+                if not reported and elapsed >= 15:
+                    reported = True
+                    diagnostics("15s since release")
+                if cold and elapsed >= 60:
+                    with lock:
+                        final = stamps.get("source.jpg-sent")
+                    if final is None or final - (released - origin) > 60:
+                        cold_timeout()
+
+            wait(lambda: all(event.is_set() for event in sent.values()), 60 if cold else 5,
+                 "completion of loopback responses", until=check_stage)
             sent_time = time.monotonic()
-            deadline = sent_time + 35
+            deadline = min(sent_time + 35, released + 60) if cold else sent_time + 35
             while time.monotonic() < deadline and not (folder / "persisted-in-background").exists():
                 if (folder / "failed").exists() or errors:
                     break
+                check_stage()
                 time.sleep(0.1)
             if (folder / "foreground").exists():
                 raise RuntimeError("App returned to the foreground before the controlled activation")
@@ -157,6 +226,8 @@ def run(device, bundle, *, live=False, cold=False):
             print("Before activating Tide: {:.1f}s since final bytes, received callback={}, finished={}, persisted={}".format(
                 time.monotonic()-sent_time, (folder / "received-in-background").exists(),
                 finished_in_background, (folder / "persisted-in-background").exists()), flush=True)
+            diagnostics("before foreground")
+            stamp("return")
             simctl("launch", device, bundle)
             wait(lambda: (folder / "foreground").exists() and (folder / "verified").exists(),
                  18, "foreground verification of the persisted row")
@@ -176,6 +247,9 @@ def run(device, bundle, *, live=False, cold=False):
             else:
                 subject = "Live Photo assembly" if live else "cold transfer" if cold else "finished state"
                 print(f"DEFERRED: {subject} confirmed after foreground activation only")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            diagnostics("failure")
+            raise
         finally:
             release.set()
             server.shutdown()
@@ -185,10 +259,11 @@ def run(device, bundle, *, live=False, cold=False):
 
 
 if __name__ == "__main__":
-    try:
-        run(*sys.argv[1:])
-        run(*sys.argv[1:], live=True)
-        run(*sys.argv[1:], cold=True)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        print(f"FAIL: background transport: {exc}")
-        sys.exit(1)
+    failed = False
+    for name, flags in (("cold", {"cold": True}), ("still", {}), ("live", {"live": True})):
+        try:
+            run(*sys.argv[1:], **flags)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            print(f"FAIL: background transport ({name}): {exc}", flush=True)
+            failed = True
+    sys.exit(1 if failed else 0)
