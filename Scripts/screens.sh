@@ -70,6 +70,10 @@ shot() {
     fi
     sleep 1
   fi
+  # Wait out the native tab and navigation transitions on loaded runners.
+  case "$flag" in
+    -LogsProbe|-LogDetailProbe|-QueuePauseProbe|-ConfigProbe) sleep 7 ;;
+  esac
   if [ "$device" = "$DUO" ]; then
     xcrun simctl io "$device" screenshot --display=3 "out/$name-inner.png" || xcrun simctl io "$device" screenshot --display=primary-1 "out/$name-inner.png"
     xcrun simctl io "$device" screenshot --display=1 "out/$name-outer.png"
