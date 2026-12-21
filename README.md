@@ -2,6 +2,22 @@
 
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
+## 1.7.4
+
+- 诊断日志可按解析、请求和任务追踪。ZIP 包含技术时间线、JSON Lines 和可用的 MetricKit 报告。构建单独保留主应用和扩展的 dSYM。
+- 「清除缓存」使用较柔和的红色，增强对比度模式保留清晰的文字边界。
+
+## 在电脑上筛查日志
+
+用 Python 3.9 或更高版本运行 Scripts/diagnose.py。它直接读取 ZIP 里的 events.jsonl，按 event_id 去重并按时间排序，全程在本机执行。系统报告以独立 JSON 存在 ZIP 中，由事件的 report 字段指向。
+
+    python Scripts/diagnose.py Tide.zip --problems
+    python Scripts/diagnose.py first.zip second.zip --trace TRACE_ID
+    python Scripts/diagnose.py Tide.zip --task TASK_ID --json
+    python Scripts/diagnose.py Tide.zip --request REQUEST_ID
+
+把大写占位符替换为事件详情中的具体编号。--problems 会隐藏正常响应和恢复结果。排查重试时，先找到异常，再用同一 trace 或 task 查看完整时间线。HTTP 状态在 fields.status，接口业务码在 fields.server.code，网络错误域及下层原因在 fields.error.domain、fields.cause1.domain 等字段。elapsed_ms 从该阶段开始计时，请勿跨阶段直接求和。请求中途取消、服务端没有响应、系统未提供网络指标时，相关字段可能为空。
+
 ## 1.7.3
 
 - 实况合成使用 AVFoundation 异步接口，音视频各自按写入速度传递原始样本。新文件完成后才替换配对文件。关闭未完成的预览可取消后续处理，已确认的下载独立执行。
@@ -43,8 +59,10 @@ iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iO
 
 ## 1.6.4
 
-- 「设置 → 诊断日志」按每次运行生成日志包。主应用与分享扩展分开记录。卡片可右滑分享 ZIP、左滑删除。点开后可查看时间线，筛选异常，长按事件可只看同一下载任务。
-- 可导出 ZIP 或 UTF-8 文本，也能复制日志。只记录事件、时间、匿名任务短编号、错误码、计数和耗时等诊断字段。日志不保存网址、作品标题、正文或账号凭据。
+- 在「设置 → 诊断日志」查看主应用和分享扩展的日志包。右滑分享 ZIP，左滑删除。可按主机、错误代码或编号搜索，点开事件查看技术字段和 JSON。点「追踪本次解析」「只看此任务」或「只看此请求」可跨日志包追踪，右上角可单独导出或分享筛选后的关联事件。
+- ZIP 内有可读的时间线、按时间排列的 events.jsonl 和可用的 MetricKit 系统报告。也可以单独导出 TXT 或复制。每条事件有独立编号，trace 对应解析及其派生下载，task 对应一次下载，fields.request_id 对应具体 HTTP 请求。旧版本的日志只显示当时已记录的字段。
+- 解析记录包含入口、提取结果、可用规格和重试退避。请求记录含方法、主机、路径模板、状态码、部分响应头和可识别的错误字段。传输记录含分片、字节数、系统调度和可用的 DNS、连接、TLS、首字节等耗时。错误保留 NSError 域、代码和底层原因。系统提供崩溃或卡顿报告时保留调用栈、偏移和二进制 UUID，配合对应构建的 dSYM 分析。
+- 日志保留在本机。不会直接写入完整请求地址、认证头、Cookie、账号表单、网页全文、媒体或剪贴板原文。错误消息经过过滤，主机名和诊断信息仍可能敏感，分享前请检查。
 - 日志默认开启，可随时关闭。总量上限 20 MB，保留 7 天，不限条数。储存空间的清除缓存也会清除日志包，保留下载、相册和历史记录。
 
 ## 1.6.3

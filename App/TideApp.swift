@@ -10,10 +10,21 @@ final class Lifecycle:NSObject,UIApplicationDelegate {
         ContinuedDownloads.shared.register()
         Transfers.shared.warmForegroundSession()
         BackgroundStatus.shared.start()
+        SystemDiagnostics.start()
         WebSessions.shared.begin()
         return true
     }
+    func applicationDidReceiveMemoryWarning(_ application:UIApplication) {
+        DiagnosticLog.record(.memoryWarning,count:Transfers.shared.rows.filter(\.active).count,
+                             fields:["state":String(application.applicationState.rawValue)])
+        Task {
+            AlbumPreview.purge()
+            await HistoryCoverStore.shared.purge()
+            await RecordCoverStore.shared.purge()
+        }
+    }
     func application(_ application:UIApplication,handleEventsForBackgroundURLSession identifier:String,completionHandler:@escaping ()->Void) {
+        RequestTrace.action("background.session.reconnect",values:["session":identifier==Space.shareID ? "share":"app"])
         Transfers.shared.reconnect(identifier,completion:completionHandler)
     }
 }
@@ -286,10 +297,9 @@ struct Root:View {
         if let text=args.first(where:{$0.name=="url" || $0.name=="text"})?.value {open(text)}
     }
     func open(_ text:String){
-        guard let url=Resolver.link(text) else {hint=tr("没有识别到有效链接");return}
+        guard let url=Resolver.link(text) else {DiagnosticLog.record(.resolveFailed,fields:["reason":"input.no_url"]);hint=tr("没有识别到有效链接");return}
         lookup?.cancel();focused=false;busy=true;tab=0;hint=""
         lookup=Task {
-            DiagnosticLog.record(.resolve)
             defer{if !Task.isCancelled {busy=false}}
             if url==link,card==nil,let clipTask {
                 await clipTask.value
@@ -301,8 +311,8 @@ struct Root:View {
                 if !Task.isCancelled {selectedInput=url;selected=post}
             } catch {
                 if !Task.isCancelled {
-                    DiagnosticLog.record(.resolveFailed,code:(error as? URLError)?.code.rawValue)
                     if let last=await HistoryItem.preview(for:url),!Task.isCancelled {
+                        RequestTrace.action("parse.snapshot_fallback",trace:last.id,values:TracePrivacy.endpoint(url))
                         selectedInput=url;selected=last
                     }else if !Task.isCancelled {hint=error.localizedDescription}
                 }
@@ -348,9 +358,9 @@ struct Root:View {
             link=u
             // Reuse the saved cover before the network response. Refresh the
             // card in place without replacing a viewer the user already opened.
-            if let last=await HistoryItem.preview(for:u),!Task.isCancelled {card=last}
+            if let last=await HistoryItem.preview(for:u),!Task.isCancelled {card=last;RequestTrace.action("clipboard.snapshot",trace:last.id,values:TracePrivacy.endpoint(u))}
             guard !Task.isCancelled,Site.detect(u) != .web || direct || u.host?.lowercased()=="t.cn" else{return}
-            if let post=try? await Resolver.resolve(u,retries:0),!Task.isCancelled,
+            if let post=try? await Resolver.resolve(u,retries:0,origin:"clipboard"),!Task.isCancelled,
                card==nil || !post.images.isEmpty || !post.videos.isEmpty {card=post}
         }
     }

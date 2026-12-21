@@ -72,7 +72,7 @@ struct ShareRoot:View {
                 let s=(value as? URL)?.absoluteString ?? (value as? String) ?? ((value as? Data).flatMap{String(data:$0,encoding:.utf8)} ?? "")
                 if let url=Resolver.link(s){
                     input=url
-                    do {post=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,preview:true)}
+                    do {post=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,preview:true,origin:"share")}
                     catch {status=error.localizedDescription}
                     return
                 }

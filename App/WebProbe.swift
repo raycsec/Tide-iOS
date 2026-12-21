@@ -37,6 +37,23 @@ import AVFoundation
                 try Data(contentsOf:preview).write(to:root.appendingPathComponent("image.png"),options:.atomic)
             }
             try original.write(to:root.appendingPathComponent("sample.mp4"),options:.atomic)
+            // Exercise the same resolver, retry policy and archive as the app.
+            let target=host.appendingPathComponent("diagnostic.html").appending(queryItems:[
+                URLQueryItem(name:"token",value:"DO-NOT-EXPORT-QUERY"),URLQueryItem(name:"w",value:"640")
+            ])
+            let testPost=try await Resolver.resolve(target,retries:1,preview:true,origin:"simulator")
+            let key=RequestTrace.short(testPost.id)
+            let log=await DiagnosticLog.entries().filter{$0.trace==key}
+            let calls=log.filter{$0.event == .request && $0.fields?["stage"]=="web.document"}
+            guard testPost.images.count==1,calls.count==2,Set(calls.compactMap{$0.fields?["request_id"]}).count==2,
+                  log.contains(where:{$0.event == .httpFailure && $0.code==403 && $0.fields?["server.code"]=="10008" &&
+                      $0.fields?["server.message"]?.contains("permission denied")==true && $0.attempt==1}),
+                  log.contains(where:{$0.event == .resolveRetry && $0.fields?["backoff_ms"]=="350"}),
+                  log.contains(where:{$0.event == .response && $0.code==200 && $0.attempt==2}),
+                  log.contains(where:{$0.event == .resolved && $0.fields?["images"]=="1"}) else{
+                throw Problem("Diagnostic HTTP trace did not contain 403, retry and successful parse")
+            }
+            report("PASS: one trace linked two HTTP GETs, 403 server code 10008, retry 350 ms, 200 and parsed image")
             let url=host.appendingPathComponent("index.html")
             let ordered=try await WebConcurrency.ordered(Array(0..<128),workers:4){index in
                 try await Task.sleep(for:.milliseconds(1+index%4))
@@ -100,6 +117,17 @@ import AVFoundation
                 guard queue.rows.contains(where:{$0.id==id && $0.phase == .finished}) else{throw Problem("Stream timeout")}
             }
             guard scanOK else{throw Problem("WebKit discovery incomplete")}
+            let normal=RequestTrace.short(post.id)
+            let all=await DiagnosticLog.entries().filter{$0.trace==key || $0.trace==normal}
+            guard all.contains(where:{$0.event == .httpFailure && $0.code==503 && $0.task != nil}),
+                  all.contains(where:{$0.event == .retry && $0.task != nil}),
+                  all.contains(where:{$0.event == .completed && $0.task != nil})
+            else {throw Problem("Missing stream retry and completion in diagnostic archive")}
+            let archive=try DiagnosticArchive.package(name:"Tide.txt",entries:all)
+            guard archive.range(of:Data(token.utf8))==nil,archive.range(of:Data("DO-NOT-EXPORT".utf8))==nil
+            else {throw Problem("Unexpected diagnostic field")}
+            try archive.write(to:root.appendingPathComponent("DiagnosticsSample.zip"),options:.atomic)
+            report("PASS: exported HTTP 503, isolated segment retry and completed transfer in diagnostic archive")
             report("PASS: web transfer suite complete")
             var result=post
             result.title="城市影像 · 夏日特辑"

@@ -46,12 +46,17 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
             r.timeoutInterval=10
             r.setValue("bytes=\(start)-\(end)",forHTTPHeaderField:"Range")
             r.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+            let began=RequestTrace.now
+            let stage=sound ? "preview.audio.range":"preview.video.range"
             do {
                 let (stream,response)=try await connection.bytes(for:r)
                 defer{stream.task.cancel()}
                 guard let http=response as? HTTPURLResponse,http.statusCode==206,
                       let n=SizeHeader.length(http),n>start,
-                      let field=http.value(forHTTPHeaderField:"Content-Range"),field.hasPrefix("bytes \(start)-") else{continue}
+                      let field=http.value(forHTTPHeaderField:"Content-Range"),field.hasPrefix("bytes \(start)-") else{
+                    RequestTrace.readFailure(r,response,stage:stage,reason:"range.invalid",start:began)
+                    continue
+                }
                 let count=Int(min(n-1,end)-start+1)
                 var chunk=Data();chunk.reserveCapacity(count)
                 for try await byte in stream {
@@ -59,7 +64,11 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
                     if chunk.count>=count {break}
                 }
                 if chunk.count==count {return (chunk,n)}
-            }catch {continue}
+                RequestTrace.readFailure(r,response,stage:stage,reason:"range.incomplete",start:began)
+            }catch {
+                RequestTrace.readFailure(r,stage:stage,reason:"range.transport",start:began,error:error)
+                continue
+            }
         }
         throw Problem("视频无法读取。")
     }
@@ -185,7 +194,12 @@ enum MovieFolders {
                 guard let self,self.identity==ticket else{return}
                 if status == .readyToPlay {
                     self.loading=false;self.timeout?.cancel();self.player.play()
-                } else if status == .failed {failed()}
+                } else if status == .failed {
+                    let err=item.error as NSError?
+                    DiagnosticLog.record(.decodingError,code:err?.code,fields:["stage":"preview.avplayer"].merging(
+                        err.map{RequestTrace.error($0)} ?? [:]){$1})
+                    failed()
+                }
             }
         }
         player.replaceCurrentItem(with:item)
@@ -271,22 +285,34 @@ enum MovieFolders {
                     if resource.w>0,resource.h>0 {item.preferredMaximumResolution=CGSize(width:resource.w,height:resource.h)}
                 }
                 self.install(item,ticket:ticket,failed:failed)
-            }catch{if !Task.isCancelled {failed()}}
+            }catch{if !Task.isCancelled {
+                DiagnosticLog.record(.decodingError,code:(error as NSError).code,
+                    fields:RequestTrace.error(error).merging(["stage":"preview.video","buffer":String(buffer),"platform":site.rawValue]){$1})
+                failed()
+            }}
         }
     }
     private nonisolated static func download(_ urls:[URL],site:Site,file:URL,session:URLSession) async throws {
         guard !urls.isEmpty else{return}
         for url in urls.prefix(3){
             try Task.checkCancellation()
+            let request=Resolver.request(url,site:site)
+            let began=RequestTrace.now
             do {
-                let (temp,response)=try await session.download(for:Resolver.request(url,site:site))
+                let (temp,response)=try await session.download(for:request)
                 defer {try? FileManager.default.removeItem(at:temp)}
                 guard let r=response as? HTTPURLResponse,(200...299).contains(r.statusCode),
-                      !(r.mimeType ?? "").contains("html") else{continue}
+                      !(r.mimeType ?? "").contains("html") else{
+                    RequestTrace.readFailure(request,response,stage:"preview.buffer",reason:"media.invalid",start:began)
+                    continue
+                }
                 try Task.checkCancellation()
                 try FileManager.default.moveItem(at:temp,to:file)
                 return
-            } catch {continue}
+            } catch {
+                RequestTrace.readFailure(request,stage:"preview.buffer",reason:"read",start:began,error:error)
+                continue
+            }
         }
         throw Problem("视频无法读取。")
     }

@@ -184,3 +184,4 @@ precondition(RetryPolicy.count(16)==9 && RetryPolicy.count(-1)==0 && RetryPolicy
 print("PASS: AUTO, 16K, portrait fallback, fractional frame rates and up to nine retries")
 
 try WebTest.run()
+try LogChecks.run()

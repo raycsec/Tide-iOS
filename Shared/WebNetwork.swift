@@ -49,23 +49,28 @@ enum WebNetwork {
         try Task.checkCancellation()
         var req=Resolver.request(url,site:.web)
         req.timeoutInterval=timeout
-        let (bytes,reply)=try await (localOnly ? strict:client).bytes(for:req)
-        defer {bytes.task.cancel()}
-        guard let http=reply as? HTTPURLResponse,let final=http.url,WebLink.isPublic(final) else{throw StreamIssue.invalid}
-        guard (200...299).contains(http.statusCode) else{throw Problem(TransferIssueText.status(http.statusCode))}
-        let mime=(http.mimeType ?? "").lowercased()
-        if mime.hasPrefix("image/") || (mime.hasPrefix("video/") && !mime.contains("mpegurl")) {
-            return Resolver.Page(url:final,body:"",mime:mime)
+        let trace=PageRequest(req,stage:localOnly ? "web.sameOrigin":"web.document")
+        return try await trace.perform {
+            let (bytes,reply)=try await (localOnly ? strict:client).bytes(for:req)
+            defer {bytes.task.cancel()}
+            guard let http=reply as? HTTPURLResponse,let final=http.url,WebLink.isPublic(final) else{throw StreamIssue.invalid}
+            guard (200...299).contains(http.statusCode) else{await trace.reject(http,from:bytes);throw Problem(TransferIssueText.status(http.statusCode))}
+            let mime=(http.mimeType ?? "").lowercased()
+            if mime.hasPrefix("image/") || (mime.hasPrefix("video/") && !mime.contains("mpegurl")) {
+                trace.response(http)
+                return Resolver.Page(url:final,body:"",mime:mime)
+            }
+            guard http.expectedContentLength<=Int64(limit) else{trace.response(http,reason:"web.limit");throw StreamIssue.tooLarge}
+            var data=Data()
+            data.reserveCapacity(min(limit,max(0,Int(http.expectedContentLength))))
+            for try await byte in bytes {
+                guard data.count<limit else{trace.response(http,reason:"web.limit");throw StreamIssue.tooLarge}
+                data.append(byte)
+                if data.count & 8191 == 0 {try Task.checkCancellation()}
+            }
+            trace.response(http,body:data)
+            return Resolver.Page(url:final,body:decode(data,encoding:http.textEncodingName),mime:mime)
         }
-        guard http.expectedContentLength<=Int64(limit) else{throw StreamIssue.tooLarge}
-        var data=Data()
-        data.reserveCapacity(min(limit,max(0,Int(http.expectedContentLength))))
-        for try await byte in bytes {
-            guard data.count<limit else{throw StreamIssue.tooLarge}
-            data.append(byte)
-            if data.count & 8191 == 0 {try Task.checkCancellation()}
-        }
-        return .init(url:final,body:decode(data,encoding:http.textEncodingName),mime:mime)
     }
     /// Only the identity key explicitly published for this VOD is requested.
     /// No browser state, redirects to a different origin, or on-disk caching.
@@ -112,8 +117,10 @@ enum WebNetwork {
         guard WebLink.isPublic(url),!Task.isCancelled else{return nil}
         var req=Resolver.request(url,site:.web)
         req.httpMethod="HEAD";req.timeoutInterval=5
+        let trace=PageRequest(req,stage:"web.verify")
         do {
-            let (_,r)=try await client.data(for:req)
+            let (_,r)=try await trace.perform {try await client.data(for:req)}
+            trace.response(r)
             guard let response=r as? HTTPURLResponse else{return nil}
             switch response.statusCode {
             case 410,404:return false

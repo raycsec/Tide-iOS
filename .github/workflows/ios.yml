@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.event_name }}
+  group: ${{ github.workflow }}-sdk27.3-${{ github.ref_name }}-${{ github.event_name }}
   cancel-in-progress: true
 jobs:
   ios:
@@ -26,7 +26,7 @@ jobs:
           xcrun simctl list devices available | head -30 || true
       - name: Parser tests
         run: |
-          swiftc -swift-version 5 Shared/Language.swift Shared/WebCatalog.swift Shared/WebMarkup.swift Shared/WebScan.swift Shared/WebNetwork.swift Shared/WebMovieInfo.swift Shared/StreamManifest.swift Shared/DASH.swift Shared/Sources.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/LiveImport.swift Shared/Ranges.swift Shared/LiveJPEG.swift App/AccountCheck.swift Tests/JPEGTest.swift Tests/WebTest.swift Tests/main.swift -o /tmp/parse-test
+          swiftc -swift-version 5 Shared/Language.swift Shared/DiagnosticLog.swift Shared/RequestTrace.swift Shared/PageRequest.swift Tests/LogEnvironment.swift Shared/WebCatalog.swift Shared/WebMarkup.swift Shared/WebScan.swift Shared/WebNetwork.swift Shared/WebMovieInfo.swift Shared/StreamManifest.swift Shared/DASH.swift Shared/Sources.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/LiveImport.swift Shared/Ranges.swift Shared/LiveJPEG.swift App/AccountCheck.swift Tests/JPEGTest.swift Tests/WebTest.swift Tests/main.swift -o /tmp/parse-test
           /tmp/parse-test
       - name: Build for iPhone
         run: bash Scripts/build.sh
@@ -34,6 +34,12 @@ jobs:
         with:
           name: Tide-unsigned
           path: out/Tide.ipa
+          retention-days: 14
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Tide-symbols
+          path: out/Tide-dSYM.zip
+          if-no-files-found: error
           retention-days: 14
       - name: Check background transfers and Live Photos
         timeout-minutes: 31
@@ -47,6 +53,8 @@ jobs:
             out/DownloadsPaused.png
             out/Logs.png
             out/LogDetail.png
+            out/LogEvent.png
+            out/DiagnosticsSample.zip
             out/WebGallery.png
             out/ActivityDark.png
             out/ActivityLight.png

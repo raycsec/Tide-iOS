@@ -174,43 +174,49 @@ enum Resolver {
         var json:Object {(try? JSONSerialization.jsonObject(with:Data(body.utf8))) as? Object ?? [:]}
     }
     static func fetch(_ u:URL,site:Site) async throws -> Page {
-        let (stream,response)=try await URLSession.shared.bytes(for:request(u,site:site))
-        let final=response.url ?? u
-        let status=(response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else {throw Problem(fmt("平台返回 HTTP %ld，请检查链接或稍后重试。",status))}
-        let mime=response.mimeType ?? ""
-        if mime.hasPrefix("video/") || mime.hasPrefix("image/") {return Page(url:final,body:"",mime:mime)}
-        var data=Data()
-        for try await byte in stream {
-            data.append(byte)
-            if data.count>6*1024*1024 {throw Problem("页面过大，请分享单条作品的链接。")}
+        let req=request(u,site:site)
+        let trace=PageRequest(req,stage:"resolver."+site.rawValue)
+        return try await trace.perform {
+            let (stream,response)=try await URLSession.shared.bytes(for:req)
+            defer {stream.task.cancel()}
+            let final=response.url ?? u
+            let status=(response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status) else {
+                await trace.reject(response,from:stream)
+                throw Problem(fmt("平台返回 HTTP %ld，请检查链接或稍后重试。",status))
+            }
+            let mime=response.mimeType ?? ""
+            if mime.hasPrefix("video/") || mime.hasPrefix("image/") {
+                trace.response(response)
+                return Page(url:final,body:"",mime:mime)
+            }
+            var data=Data()
+            for try await byte in stream {
+                data.append(byte)
+                if data.count>6*1024*1024 {
+                    trace.response(response,body:data,reason:"page.limit")
+                    throw Problem("页面过大，请分享单条作品的链接。")
+                }
+            }
+            trace.response(response,body:data)
+            return Page(url:final,body:String(decoding:data,as:UTF8.self),mime:mime)
         }
-        return Page(url:final,body:String(decoding:data,as:UTF8.self),mime:mime)
     }
-    static func resolve(_ u:URL,retries:Int=2,preview:Bool=false) async throws -> Post {
+    static func resolve(_ u:URL,retries:Int=2,preview:Bool=false,origin:String="manual") async throws -> Post {
         #if MAIN_APP
         let site=Site.detect(u)
         if [.red,.bili,.douyin,.weibo].contains(site){await WebSessions.shared.synchronize(site)}
         #endif
-        var last:Error=Problem("无法解析此链接。")
-        let allowed=RetryPolicy.count(retries)
-        for i in 0...allowed {
-            try Task.checkCancellation()
-            do {
-                var post=try await load(u,preview:preview)
-                post.images=post.images.filter{!$0.urls.isEmpty}
-                post.videos=post.videos.filter{!$0.urls.isEmpty}
-                if post.site != .web {post.videos.sort(by:VideoProfile.higher)}
-                guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty || post.warning != nil || post.webScan != nil else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
-                if post.title.isEmpty {post.title=String(post.text.prefix(36))}
-                if post.title.isEmpty {post.title=post.site.label+tr("作品")}
-                return post
-            } catch {
-                last=error
-                if i<allowed {try await Task.sleep(nanoseconds:UInt64(i+1)*350_000_000)}
-            }
+        return try await RequestTrace.resolve(u,from:origin,retries:RetryPolicy.count(retries),preview:preview) {
+            var post=try await load(u,preview:preview)
+            post.images=post.images.filter{!$0.urls.isEmpty}
+            post.videos=post.videos.filter{!$0.urls.isEmpty}
+            if post.site != .web {post.videos.sort(by:VideoProfile.higher)}
+            guard !post.images.isEmpty || !post.videos.isEmpty || !post.text.isEmpty || post.warning != nil || post.webScan != nil else {throw Problem("页面没有公开的媒体或文案，可能需要登录。")}
+            if post.title.isEmpty {post.title=String(post.text.prefix(36))}
+            if post.title.isEmpty {post.title=post.site.label+tr("作品")}
+            return post
         }
-        throw last
     }
     static func load(_ u:URL,preview:Bool=false) async throws -> Post {
         let site=Site.detect(u)

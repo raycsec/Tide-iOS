@@ -76,7 +76,18 @@ struct WebTools:View {
         .onDisappear{if scanning {cancel()}}
     }
 
-    private enum Operation {case verify,related,silent,staticOnly,rendered([RenderedMedia.Item])}
+    private enum Operation {
+        case verify,related,silent,staticOnly,rendered([RenderedMedia.Item])
+        var name:String {
+            switch self {
+            case .verify:return "web.verify"
+            case .related:return "web.related"
+            case .silent:return "web.dynamic"
+            case .staticOnly:return "web.static"
+            case .rendered:return "web.rendered"
+            }
+        }
+    }
     private func cancel(){
         generation=UUID();task?.cancel();task=nil;busy=false;scanning=false;status=""
     }
@@ -93,62 +104,75 @@ struct WebTools:View {
             let handoff=DownloadHandoff()
             defer{handoff.end()}
             #endif
-            do{
-                let result:Post
-                switch operation {
-                case .verify:
-                    let checked=try await ExpandedWeb.verify(post){done,max in
-                        await MainActor.run {
-                            guard generation==ticket else{return}
-                            finished=done;total=max
+            let start=RequestTrace.now
+            let trace=post.id
+            await RequestTrace.$current.withValue(trace) { @MainActor in
+                RequestTrace.action(operation.name+".start",values:RequestTrace.result(post))
+                do{
+                    let result:Post
+                    switch operation {
+                    case .verify:
+                        let checked=try await ExpandedWeb.verify(post){done,max in
+                            await MainActor.run {
+                                guard generation==ticket else{return}
+                                finished=done;total=max
+                            }
                         }
+                        guard !Task.isCancelled,generation==ticket else{return}
+                        result=checked.post
+                        status=fmt("已移除 %ld 个失效地址",checked.removed)
+                        if checked.unknown>0 {status+=" · "+fmt("%ld 个待确认",checked.unknown)}
+                    case .staticOnly,.silent:
+                        let headless:RenderedPage?
+                        if case .silent=operation {headless=RenderedPage(post.source,automatic:true)}
+                        else {headless=nil}
+                        defer{headless?.view.stopLoading()}
+                        let first=try await ExpandedWeb.supplement(post){frame in
+                            await MainActor.run {
+                                if !Task.isCancelled,generation==ticket {apply(frame)}
+                            }
+                        }
+                        guard !Task.isCancelled,generation==ticket else{return}
+                        if info.hasPending {apply(first)}
+                        let supplemented=try await ExpandedWeb.gallery(first,enabled:gallery)
+                        guard !Task.isCancelled,generation==ticket else{return}
+                        if supplemented.images.count != first.images.count || supplemented.videos.count != first.videos.count {
+                            apply(supplemented)
+                        }
+                        var latest=supplemented
+                        if let headless {
+                            _=try await RenderedPage.silent(post.source,using:headless){items in
+                                let next=try await RenderedMedia.merge(items,into:latest)
+                                guard !Task.isCancelled,generation==ticket else{throw CancellationError()}
+                                latest=next
+                                apply(next)
+                            }
+                            latest.webScan?.dynamic=true
+                        }
+                        result=latest
+                    case .related:result=try await ExpandedWeb.related(post)
+                    case .rendered(let items):result=try await RenderedMedia.merge(items,into:post)
                     }
                     guard !Task.isCancelled,generation==ticket else{return}
-                    result=checked.post
-                    status=fmt("已移除 %ld 个失效地址",checked.removed)
-                    if checked.unknown>0 {status+=" · "+fmt("%ld 个待确认",checked.unknown)}
-                case .staticOnly,.silent:
-                    let headless:RenderedPage?
-                    if case .silent=operation {headless=RenderedPage(post.source,automatic:true)}
-                    else {headless=nil}
-                    defer{headless?.view.stopLoading()}
-                    let first=try await ExpandedWeb.supplement(post){frame in
-                        await MainActor.run {
-                            if !Task.isCancelled,generation==ticket {apply(frame)}
-                        }
+                    if case .silent=operation,
+                       result.images.count==post.images.count && result.clipGroups.count==post.clipGroups.count {
+                        status=""
+                    }else if status.isEmpty {
+                        let photos=max(0,result.images.count-post.images.count)
+                        let movies=max(0,result.clipGroups.count-post.clipGroups.count)
+                        status=photos+movies==0 ? tr("未发现新媒体"):fmt("新增 %ld 张图片 · %ld 段视频",photos,movies)
                     }
-                    guard !Task.isCancelled,generation==ticket else{return}
-                    if info.hasPending {apply(first)}
-                    let supplemented=try await ExpandedWeb.gallery(first,enabled:gallery)
-                    guard !Task.isCancelled,generation==ticket else{return}
-                    if supplemented.images.count != first.images.count || supplemented.videos.count != first.videos.count {
-                        apply(supplemented)
+                    DiagnosticLog.record(.resolved,elapsedMS:RequestTrace.elapsed(start),trace:trace,
+                        fields:RequestTrace.result(result).merging(["stage":operation.name]){$1})
+                    apply(result)
+                }catch{
+                    if !Task.isCancelled {
+                        DiagnosticLog.record(.resolveWarning,code:(error as NSError).code,elapsedMS:RequestTrace.elapsed(start),
+                            trace:trace,fields:RequestTrace.error(error).merging(["stage":operation.name]){$1})
+                        status=tr("动态扫描未完成，可重试。")
                     }
-                    var latest=supplemented
-                    if let headless {
-                        _=try await RenderedPage.silent(post.source,using:headless){items in
-                            let next=try await RenderedMedia.merge(items,into:latest)
-                            guard !Task.isCancelled,generation==ticket else{throw CancellationError()}
-                            latest=next
-                            apply(next)
-                        }
-                        latest.webScan?.dynamic=true
-                    }
-                    result=latest
-                case .related:result=try await ExpandedWeb.related(post)
-                case .rendered(let items):result=try await RenderedMedia.merge(items,into:post)
                 }
-                guard !Task.isCancelled,generation==ticket else{return}
-                if case .silent=operation,
-                   result.images.count==post.images.count && result.clipGroups.count==post.clipGroups.count {
-                    status=""
-                }else if status.isEmpty {
-                    let photos=max(0,result.images.count-post.images.count)
-                    let movies=max(0,result.clipGroups.count-post.clipGroups.count)
-                    status=photos+movies==0 ? tr("未发现新媒体"):fmt("新增 %ld 张图片 · %ld 段视频",photos,movies)
-                }
-                apply(result)
-            }catch{if !Task.isCancelled {status=tr("动态扫描未完成，可重试。")}}
+            }
         }
     }
 }

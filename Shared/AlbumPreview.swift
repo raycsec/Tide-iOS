@@ -217,6 +217,7 @@ struct PreviewPicture<Content: View>: View {
     let source: PreviewSource
     var full = false
     var showsProgress = true
+    var trace: UUID? = nil
     @ViewBuilder let content: (UIImage) -> Content
     @State private var bitmap: UIImage?
     @State private var displayed: UUID?
@@ -242,6 +243,7 @@ struct PreviewPicture<Content: View>: View {
             } else if showsProgress { PreviewWait() }
         }
         .task(id: Request(source: source, full: full, revision: revision)) {
+            let started = RequestTrace.now
             let ticket = UUID()
             generation = ticket
             failed = false
@@ -255,6 +257,11 @@ struct PreviewPicture<Content: View>: View {
             }
             guard !Task.isCancelled, ticket == generation else { return }
             generation = UUID()
+            if full {
+                let origin=frame.map {String(describing:$0.origin)} ?? (bitmap == nil ? "unavailable":"thumbnail")
+                DiagnosticLog.record(origin=="unavailable" ? .decodingError:.lookup,elapsedMS:RequestTrace.elapsed(started),
+                    trace:trace,fields:RequestTrace.media(source.item).merging(["stage":"photo.full","outcome":origin]){$1})
+            }
             if let frame {
                 displayed = source.item.id
                 renderedURL = requestedURL

@@ -87,6 +87,8 @@ struct PhotoViewer:View {
     var source:URL?=nil
     var files:[Transfer]=[]
     var localFormats:[UUID:String]=[:]
+    var trace:UUID?=nil
+    private var activeTrace:UUID? {files.indices.contains(position) ? files[position].traceID:trace}
     private var detail:String {
         var copy=current
         if copy.codec==nil {
@@ -131,7 +133,7 @@ struct PhotoViewer:View {
     // Only the toolbar layer below needs the display's safe area.
     @ViewBuilder private func pages(in size:CGSize)->some View {
         if items.count == 1 {
-            ZoomPage(source:preview(items[0],at:0),fill:fill,active:true,chrome:$chrome)
+            ZoomPage(source:preview(items[0],at:0),fill:fill,active:true,chrome:$chrome,trace:activeTrace)
                 .frame(width:size.width,height:size.height)
         }else{
             ScrollView(.horizontal) {
@@ -139,7 +141,7 @@ struct PhotoViewer:View {
                     ForEach(items.indices,id:\.self){offset in
                         Group {
                             if abs(offset-position)<=1 {
-                                ZoomPage(source:preview(items[offset],at:offset),fill:fill,active:offset==position,chrome:$chrome)
+                                ZoomPage(source:preview(items[offset],at:offset),fill:fill,active:offset==position,chrome:$chrome,trace:activeTrace)
                             }else{Color.black}
                         }
                         .frame(width:size.width,height:size.height)
@@ -180,7 +182,9 @@ struct PhotoViewer:View {
         }
         .background(.black,ignoresSafeAreaEdges:.all)
         .statusBarHidden(!chrome).preferredColorScheme(.dark)
-        .onChange(of:index){_,_ in fill=false}
+        .onChange(of:index){_,value in fill=false;RequestTrace.action("photo.page",trace:activeTrace,values:["index":String(value)])}
+        .onChange(of:fill){_,flag in RequestTrace.action(flag ? "photo.fill":"photo.fit",trace:activeTrace)}
+        .onChange(of:showOptions){_,flag in if flag {RequestTrace.action("photo.specifications",trace:activeTrace)}}
         .liveShare($liveShare)
         .sheet(isPresented:$showOptions){
             if let options {options(current)}
@@ -196,6 +200,7 @@ struct PhotoViewer:View {
                     if !readOnly {
                         Button {
                             if chosen {picked.remove(current.id)} else {picked.insert(current.id)}
+                            RequestTrace.action(chosen ? "photo.select":"photo.deselect",trace:activeTrace,values:["index":String(position)])
                             UISelectionFeedbackGenerator().selectionChanged()
                         } label:{
                             ViewThatFits(in:.horizontal) {
@@ -301,6 +306,7 @@ private struct ZoomPage:View {
     let fill:Bool
     let active:Bool
     @Binding var chrome:Bool
+    let trace:UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var playback: PHLivePhoto?
@@ -317,7 +323,7 @@ private struct ZoomPage:View {
     }
     var body:some View {
         GeometryReader { geo in
-            PreviewPicture(source:source,full:active){ image in
+            PreviewPicture(source:source,full:active,trace:trace){ image in
                 ZStack {
                     Image(uiImage:image).resizable().scaledToFill()
                         .frame(width:geo.size.width,height:geo.size.height).clipped()
@@ -342,10 +348,12 @@ private struct ZoomPage:View {
             playback=nil
             failed=false
             guard active,source.isLive else{return}
+            let start=RequestTrace.now
             let live=await source.livePhoto(full:true)
             guard !Task.isCancelled else{return}
             playback=live
             failed=live==nil
+            DiagnosticLog.record(live==nil ? .decodingError:.lookup,elapsedMS:RequestTrace.elapsed(start),trace:trace,fields:["stage":"photo.motion","outcome":live==nil ? "unavailable":"ready"])
         }
         .onDisappear{playback=nil}
     }

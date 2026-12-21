@@ -70,7 +70,16 @@ struct Detail:View {
     }
     private func options(_ item:Resource)->PhotoOptions {
         let image=post.images.first{$0.id==item.id} ?? item
-        let binding=Binding<URL?>(get:{overrides[image.id]},set:{overrides[image.id]=$0})
+        let binding=Binding<URL?>(get:{overrides[image.id]},set:{ url in
+            overrides[image.id]=url
+            var info=RequestTrace.media(image)
+            if let url,let selected=versions[image.id]?.first(where:{$0.url==url}) {
+                info["codec"]=selected.format
+                info["resolution"]="\(selected.w)x\(selected.h)"
+            }
+            info["operation"]=url == nil ? "image.auto":"image.variant"
+            DiagnosticLog.record(.selection,trace:post.id,fields:info)
+        })
         return PhotoOptions(image:image,site:post.site,source:post.source,preference:preference,choices:versions[image.id] ?? [],choice:binding,loaded:{values in versions[image.id]=values})
     }
     private func measure(_ item:Resource)async{
@@ -204,6 +213,7 @@ struct Detail:View {
             }
         }
         .task(id:post.id){
+            RequestTrace.action(history==nil ? "preview.open":"history.open",trace:post.id,values:RequestTrace.result(post))
             if history==nil {
                 let missing=await PreviewIndex.shared.uncachedImages(post)
                 if !Task.isCancelled {await PhotoInspector.prewarm(missing,site:post.site)}
@@ -257,7 +267,7 @@ struct Detail:View {
         .fullScreenCover(isPresented:$viewer) {
             let snapshot=gallery.isEmpty ? post.images:gallery
             if !snapshot.isEmpty {
-                PhotoViewer(items:snapshot.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options,source:post.source,localFormats:localFormats)
+                PhotoViewer(items:snapshot.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options,source:post.source,localFormats:localFormats,trace:post.id)
                     .task(id:position){if snapshot.indices.contains(position){await inspectVisible(snapshot[position])}}
             }
         }
@@ -311,6 +321,7 @@ struct Detail:View {
     private func showPhoto(_ offset:Int) {
         let items=visiblePhotos
         guard items.indices.contains(offset) else{return}
+        RequestTrace.action("photo.open",trace:post.id,values:["index":String(offset),"total":String(items.count)])
         gallery=items
         position=offset
         viewer=true
@@ -362,7 +373,10 @@ struct Detail:View {
             .overlay{Circle().strokeBorder(.white.opacity(0.35),lineWidth:0.75).allowsHitTesting(false)}
             .frame(width:52,height:52).contentShape(.rect)
     }
-    func toggle(_ item:Resource) {if picked.contains(item.id){picked.remove(item.id)}else{picked.insert(item.id)}}
+    func toggle(_ item:Resource) {
+        if picked.contains(item.id){picked.remove(item.id)}else{picked.insert(item.id)}
+        RequestTrace.action(picked.contains(item.id) ? "image.select":"image.deselect",trace:post.id,values:RequestTrace.media(item))
+    }
     @ViewBuilder private func videoSection(_ v:Resource)->some View {
         if usesWebClips {
             WebMovies(groups:post.clipGroups,source:post.source,history:history != nil,selection:$webClips){video in
@@ -416,7 +430,7 @@ struct Detail:View {
             TideToggle("下载时复制文案",isOn:$withText).font(.subheadline)
         }.frame(maxWidth:.infinity,alignment:.leading).panel()
     }
-    func copy(_ s:String){UIPasteboard.general.string=s;notice=tr("文案已复制")}
+    func copy(_ s:String){RequestTrace.action("caption.copy",trace:post.id);UIPasteboard.general.string=s;notice=tr("文案已复制")}
     var selectionCount:Int {picked.count+(usesWebClips ? webClips.selected.count:(movie ? 1:0))}
     var dock:some View {
         let layout=typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing:8)):AnyLayout(HStackLayout(spacing:12))
@@ -470,7 +484,7 @@ struct Detail:View {
         notice=""
         saving=true
         let start=ProcessInfo.processInfo.systemUptime
-        DiagnosticLog.record(.prepare,count:assets.count)
+        DiagnosticLog.record(.prepare,count:assets.count,trace:work.id,fields:["album":String(toAlbum),"format":TracePrivacy.text(format,limit:12),"retry_limit":String(attempts)])
         if let video=assets.first(where:{$0.kind == .video}){
             Task {await ForegroundPlan.prepare(video,site:work.site)}
         }
@@ -487,7 +501,7 @@ struct Detail:View {
            !FileManager.default.fileExists(atPath:PhotoIndex.root.path) {
             let batch=DownloadBatch(items:assets,duplicates:[])
             let request=Submission(batch:batch,post:work,toAlbum:toAlbum,needsLocalConsent:false,retries:attempts,caption:caption)
-            DiagnosticLog.record(.prepared,elapsedMS:Int((ProcessInfo.processInfo.systemUptime-start)*1000),count:assets.count)
+            DiagnosticLog.record(.prepared,elapsedMS:Int((ProcessInfo.processInfo.systemUptime-start)*1000),count:assets.count,trace:work.id,fields:["path":"single_source"])
             saving=false
             commit(request,keepDuplicates:true)
             #if MAIN_APP
@@ -506,7 +520,7 @@ struct Detail:View {
             let waiting=DownloadBatch.available(prepared,post:work,queue:center.rows)
             let batch=await DownloadBatch.checked(waiting,post:work)
             guard !Task.isCancelled else{return}
-            DiagnosticLog.record(.prepared,elapsedMS:Int((ProcessInfo.processInfo.systemUptime-start)*1000),count:waiting.count)
+            DiagnosticLog.record(.prepared,elapsedMS:Int((ProcessInfo.processInfo.systemUptime-start)*1000),count:waiting.count,trace:work.id,fields:["duplicates":String(batch.duplicateCount),"album_allowed":String(canAdd),"active_skipped":String(prepared.count-waiting.count)])
             saving=false
             preparing=nil
             guard !waiting.isEmpty else {
@@ -521,6 +535,7 @@ struct Detail:View {
     }
     private func commit(_ request:Submission,keepDuplicates:Bool) {
         let assets=request.batch.selected(keepDuplicates:keepDuplicates)
+        RequestTrace.action("download.confirm",trace:request.post.id,values:["keep_duplicates":String(keepDuplicates),"selected":String(assets.count)])
         if let caption=request.caption {copy(caption)}
         guard !assets.isEmpty else{
             notice=tr("全部已在相册中")+(request.caption == nil ? "":" · "+tr("文案已复制"))
@@ -546,6 +561,7 @@ struct Detail:View {
                         let v=post.videos[i]
                         Button {
                             let name=current?.sounds.indices.contains(audioIndex)==true ? current?.sounds[audioIndex].title:nil
+                            DiagnosticLog.record(.selection,trace:post.id,fields:RequestTrace.media(v).merging(["operation":"video.variant"]){$1})
                             videoIndex=i
                             audioIndex=v.sounds.firstIndex(where:{$0.title==name}) ?? 0
                         }label:{
@@ -565,7 +581,7 @@ struct Detail:View {
                 if let v=current,!v.sounds.isEmpty {
                     Section("音轨"){
                         ForEach(v.sounds.indices,id:\.self){i in
-                            Button {audioIndex=i} label:{
+                            Button {audioIndex=i;RequestTrace.action("audio.variant",trace:post.id,values:["index":String(i)])} label:{
                                 HStack {
                                     Text(tr(v.sounds[i].title));Spacer()
                                     FileSizeText(sources:Array(v.sounds[i].urls.prefix(1)),site:post.site)

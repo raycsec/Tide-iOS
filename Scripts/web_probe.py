@@ -1,5 +1,7 @@
 """Test the real simulator pipeline using local generated media and disposable test keys."""
 import collections
+import json
+import zipfile
 import http.server
 import os
 import shutil
@@ -96,7 +98,16 @@ def test(device, bundle):
                 "vod.mpd": ("application/dash+xml", mpd),
             }
             headers, status = {}, 200
-            if name in fixtures:
+            if name == "diagnostic.html":
+                if occurrence == 1:
+                    mime, status = "application/json", 403
+                    data = json.dumps({"code": 10008, "message": "permission denied token=DO-NOT-EXPORT-MESSAGE",
+                                       "account": "DO-NOT-EXPORT-ACCOUNT", "url": "DO-NOT-EXPORT-BODY"}).encode()
+                    headers["Set-Cookie"] = "session=DO-NOT-EXPORT-COOKIE"
+                    headers["X-Request-ID"] = "10F4A9120000ABCD"
+                else:
+                    mime, data = "text/html", b'<html><title>DO-NOT-EXPORT-TITLE</title><img src="first.png"></html>'
+            elif name in fixtures:
                 mime, text = fixtures[name]
                 data = text.encode()
             elif name == "dead.png":
@@ -166,6 +177,30 @@ def test(device, bundle):
                        "first.key": 1, "second.key": 1, "blocked.ts": 0}.items()):
                     raise RuntimeError("Unexpected retries, key fetch or segment count")
                 print("PASS: two identity keys, one isolated retry, exact DASH ranges, no protected requests", flush=True)
+                sample = root / "DiagnosticsSample.zip"
+                with zipfile.ZipFile(sample) as z:
+                    assert z.testzip() is None and set(z.namelist()) == {"Tide.txt", "events.jsonl"}
+                    for f in z.namelist():
+                        text = z.read(f).decode()
+                        assert "DO-NOT-EXPORT" not in text and token not in text and "://" not in text
+                    entries = [json.loads(line) for line in z.read("events.jsonl").splitlines()]
+                    assert all(e["schema"] == 2 for e in entries)
+                    denied = next(e for e in entries if e.get("code") == 403)
+                    assert denied["fields"]["server.code"] == "10008" and denied["fields"]["query.w"] == "640"
+                    assert denied["fields"]["header.x-request-id"] == "10F4A9120000ABCD"
+                    trace = [e for e in entries if e["trace"] == denied["trace"]]
+                    assert [e["event"] for e in trace if e["event"] in ("resolve","request","httpFailure","resolveRetry","response","resolved")] == [
+                        "resolve","request","httpFailure","resolveRetry","request","response","resolved"]
+                    assert counts["diagnostic.html"] == 2
+                    for order, status in enumerate((403, 200), start=1):
+                        pair = [e for e in trace if e.get("attempt") == order and e["category"] == "http"]
+                        assert len(pair) == 2 and pair[-1]["fields"]["status"] == str(status)
+                        assert pair[0]["fields"]["request_id"] == pair[1]["fields"]["request_id"]
+                    other = next(e for e in entries if e["event"] == "httpFailure" and e.get("code") == 503)
+                    task = [e for e in entries if e.get("task") == other["task"]]
+                    assert all(any(e["event"] == kind for e in task) for kind in ("request", "retry", "completed"))
+                shutil.copyfile(sample, "out/DiagnosticsSample.zip")
+                print("PASS: diagnostic ZIP CRC, JSONL, correlated request pairs, HTTP/transfer retry and redaction", flush=True)
                 time.sleep(13)
                 # Capture the existing UI. Do not relaunch the fixture or
                 # repeat any downloads if the host's screenshot tool stalls.

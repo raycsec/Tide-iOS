@@ -328,8 +328,11 @@ import WebKit
         let initial=await DiagnosticLog.packages()
         let existing=Set(initial.map(\.id))
         await DiagnosticLog.beginTestPackage()
-        DiagnosticLog.record(.firstByte,task:live.id,bytes:4096,elapsedMS:75)
-        DiagnosticLog.record(.failed,task:live.id,bytes:4096,attempt:2,code:-1001,elapsedMS:3025)
+        let trace=UUID()
+        let issue=NSError(domain:NSURLErrorDomain,code:-1001,userInfo:[NSUnderlyingErrorKey:NSError(domain:NSPOSIXErrorDomain,code:60)])
+        DiagnosticLog.record(.firstByte,task:live.id,bytes:4096,elapsedMS:75,trace:trace)
+        DiagnosticLog.record(.failed,task:live.id,bytes:4096,attempt:2,code:-1001,elapsedMS:3025,
+            trace:trace,fields:RequestTrace.error(issue))
         let firstList=await DiagnosticLog.packages()
         guard let first=firstList.first(where:{!existing.contains($0.id)}),first.count>=2,
               first.problems>=1,first.bytes>0,!first.isExtension
@@ -338,7 +341,7 @@ import WebKit
         let shortID=String(live.id.uuidString.prefix(8))
         guard entries.contains(where:{$0.event == .firstByte && $0.task==shortID && $0.bytes==4096}),
               let failure=entries.first(where:{$0.event == .failed && $0.task==shortID && $0.code == -1001}),
-              failure.attempt==2,failure.elapsedMS==3025
+              failure.attempt==2,failure.elapsedMS==3025,failure.fields?["cause1.code"]=="60"
         else {throw Problem("Recorded timing or failure code missing")}
         let text=DiagnosticLog.report(entries)
         let uuid=#"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"#
@@ -358,7 +361,21 @@ import WebKit
         else {throw Problem("Disabling logging changed history or allowed a new event")}
         DiagnosticLog.setEnabled(true)
         await DiagnosticLog.beginTestPackage()
-        DiagnosticLog.record(.queued,task:movie.id)
+        DiagnosticLog.record(.queued,task:movie.id,trace:trace)
+        let selected=RequestTrace.short(trace)
+        let both=await DiagnosticLog.matching(package:nil,limit:100){$0.trace==selected}
+        guard both.count==3,both.first?.event == .queued,both.last?.event == .firstByte
+        else {throw Problem("Cross-package trace filter failed")}
+        let sampleURL=URL(string:"https://api.example.org/api/OMIT?token=OMIT")!
+        guard let api=HTTPURLResponse(url:sampleURL,statusCode:200,httpVersion:"1.1",
+            headerFields:["Content-Type":"application/json","Set-Cookie":"cookie=OMIT"]) else{throw Problem("API test response")}
+        RequestTrace.$current.withValue(trace){
+            let probe=PageRequest(URLRequest(url:sampleURL),stage:"test.api")
+            probe.response(api,body:Data(#"{"success":false,"code":-8,"message":"permission denied","url":"OMIT"}"#.utf8))
+        }
+        let apiEvents=await DiagnosticLog.matching(package:nil,limit:2){$0.trace==selected && $0.event == .apiFailure}
+        guard let event=apiEvents.first,event.fields?["status"]=="200",event.fields?["server.code"]=="-8",
+              !event.technical.contains("OMIT") else{throw Problem("Application error in HTTP 200 response")}
         let known=Set(firstList.map(\.id))
         let secondList=await DiagnosticLog.packages()
         guard let second=secondList.first(where:{!known.contains($0.id)}),
@@ -374,7 +391,7 @@ import WebKit
         let after=await DiagnosticLog.packages()
         let preserved=try originals.map{try Data(contentsOf:$0)}
         guard after.isEmpty,before==preserved else {throw Problem("Cache cleanup left logs or changed downloads or history")}
-        return "PASS: diagnostic log records, opt-out, package deletion, redacted TXT in ZIP and cache cleanup preserving history and media"
+        return "PASS: diagnostic log records, opt-out, package deletion, redacted TXT in ZIP and cache cleanup preserving history and media\nPASS: cross-package trace lookup, NSError causes, HTTP 200 API rejection and credential redaction"
     }
     private static func firstByteFixture()throws->String {
         let url=URL(string:"https://example.org/large.mp4")!

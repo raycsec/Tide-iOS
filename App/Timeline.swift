@@ -71,6 +71,7 @@ struct Timeline:View {
         refresh()
     }
     private func remove(_ item:HistoryListing){
+        RequestTrace.action("history.remove",values:TracePrivacy.endpoint(item.entry.record.url))
         guard HistoryItem.remove(item.entry.record) else{storageFailure=true;return}
         if selection==item.id {selection=nil}
         groups.removeAll{$0.id==item.id}
@@ -378,6 +379,9 @@ struct HistoryDetail:View {
         if stored==nil {
             let existing=await record.snapshot()
             if Task.isCancelled {return}
+            if let post=existing {
+                RequestTrace.action("history.snapshot",trace:post.id,values:RequestTrace.result(post))
+            } else {RequestTrace.action("history.missing",values:TracePrivacy.endpoint(record.url))}
             stored=existing
         }
         // Keep a stable viewer and selection when returning from full screen.
@@ -396,7 +400,7 @@ struct HistoryDetail:View {
                 return
             }
             #endif
-            let currentPage=try await Resolver.resolve(record.url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2)
+            let currentPage=try await Resolver.resolve(record.url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,origin:"history")
             let result=try await ExpandedWeb.restoreGallery(currentPage,previous:stored)
             guard !Task.isCancelled else{return}
             if let last=stored,(!last.images.isEmpty || !last.videos.isEmpty) &&

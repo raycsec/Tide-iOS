@@ -17,6 +17,9 @@ extension Color {
     static let well=adaptive(0xF0F4F7,0x29323D)
     static let action=adaptive(0xDDEBF2,0x354957)
     static let onAction=adaptive(0x21495F,0xD4EFFA)
+    // Muted on grouped list backgrounds. Keep the confirmation sheet native.
+    static let cacheAction=adaptive(0x9B4245,0xCA6969)
+    static let strongCacheAction=adaptive(0x843339,0xE39696)
     static let downloadIssue=adaptive(0x92404B,0xF3AFAD)
     static let downloadComplete=adaptive(0x1D684F,0x8ADCB7)
 }

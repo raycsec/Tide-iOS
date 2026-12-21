@@ -11,7 +11,7 @@ cat build/activity-result.txt
 swift Scripts/icon.swift
 command -v xcodegen || brew install xcodegen
 xcodegen generate
-xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/DD CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" COMPILER_INDEX_STORE_ENABLE=NO -quiet build
+xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/DD CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf-with-dsym GCC_GENERATE_DEBUGGING_SYMBOLS=YES -quiet build
 ditto build/DD/Build/Products/Release-iphoneos/Tide.app build/Payload/Tide.app
 python3 - <<'PY'
 from pathlib import Path
@@ -46,3 +46,18 @@ PY
 (cd build && /usr/bin/zip -qry ../out/Tide.ipa Payload)
 shasum -a 256 out/Tide.ipa | tee -a out/Build.txt
 cat build/activity-result.txt >> out/Build.txt
+# Keep symbols outside the installable and reject mismatched release builds.
+mkdir -p build/Symbols
+for product in Tide.app TideShare.appex TideActivity.appex; do
+  name=$(echo "$product" | cut -d. -f1)
+  dsym="build/DD/Build/Products/Release-iphoneos/$product.dSYM"
+  base="build/Payload/Tide.app"
+  if [[ "$product" != Tide.app ]]; then base+="/PlugIns/$product"; fi
+  binary=$(xcrun dwarfdump --uuid "$base/$name" | awk '{print $2}' | sort)
+  symbol=$(xcrun dwarfdump --uuid "$dsym" | awk '{print $2}' | sort)
+  test -n "$binary" && test "$binary" = "$symbol" || { echo "Mismatched dSYM for $name"; exit 1; }
+  ditto "$dsym" "build/Symbols/$product.dSYM"
+  printf 'dSYM %s %s\n' "$name" "$symbol" | tee -a out/Build.txt
+done
+(cd build && /usr/bin/zip -qry ../out/Tide-dSYM.zip Symbols)
+shasum -a 256 out/Tide-dSYM.zip | tee -a out/Build.txt

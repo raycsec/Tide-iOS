@@ -117,6 +117,8 @@ enum LocalStorage {
     }
 }
 struct StorageView:View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    private var clearInk:Color {contrast == .increased ? .strongCacheAction:.cacheAction}
     @State private var library:PhotoIndex.Totals?
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
@@ -149,11 +151,14 @@ struct StorageView:View {
                 Section{
                     Button(role:.destructive){confirm=true}label:{
                         HStack{
-                            Label("清除缓存",systemImage:"trash")
+                            Label {Text("清除缓存").foregroundStyle(clearInk)} icon:{
+                                Image(systemName:"trash").foregroundStyle(Color.tide)
+                            }
                             Spacer()
-                            if working {ProgressView()} else {Text(DiskReport.bytes(r.cache)).monospacedDigit()}
-                        }
-                    }.disabled(working)
+                            if working {ProgressView().tint(.tide)}
+                            else {Text(DiskReport.bytes(r.cache)).monospacedDigit().foregroundStyle(clearInk)}
+                        }.contentShape(.rect)
+                    }.tint(clearInk).disabled(working)
                     if !result.isEmpty {Text(result).font(.footnote).foregroundStyle(.secondary)}
                 }footer:{
                     Text("清除缓存和日志包。保留相册、下载文件、历史和账号。")

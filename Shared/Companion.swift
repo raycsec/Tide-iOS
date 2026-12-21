@@ -45,6 +45,7 @@ extension Transfers {
         let token=UUID()
         task.taskDescription=token.uuidString
         item.companion=CompanionTrack(generation:token,taskID:task.taskIdentifier)
+        traceStart(item,task,stage:item.asset.kind == .live ? "download.motion":"download.audio")
         return task
     }
 

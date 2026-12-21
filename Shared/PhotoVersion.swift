@@ -259,6 +259,8 @@ actor PhotoInspector {
     }
     private static func read(_ url:URL,site:Site,network:URLSession) async ->PhotoVersion? {
         guard !Task.isCancelled else{return nil}
+        let began=RequestTrace.now
+        var probe:URLRequest?
         do {
             let source:CGImageSource
             let size:Int64?
@@ -271,11 +273,15 @@ actor PhotoInspector {
                 request.timeoutInterval=3
                 request.setValue("bytes=0-65535",forHTTPHeaderField:"Range")
                 request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+                probe=request
                 let (stream,reply)=try await network.bytes(for:request)
                 defer{stream.task.cancel()}
                 guard let http=reply as? HTTPURLResponse,
                       http.statusCode==200 || SizeHeader.partial(http)?.start==0,
-                      !(http.mimeType ?? "").contains("html") else{return nil}
+                      !(http.mimeType ?? "").contains("html") else{
+                    RequestTrace.readFailure(request,reply,stage:"image.variant",reason:"media.invalid",start:began)
+                    return nil
+                }
                 size=SizeHeader.length(http) ?? SizeHeader.declared(url)
                 source=CGImageSourceCreateIncremental(nil)
                 var data=Data()
@@ -291,7 +297,10 @@ actor PhotoInspector {
                 CGImageSourceUpdateData(source,data as CFData,size==Int64(data.count))
             }
             return metadata(source,url:url,bytes:size)
-        } catch {return nil}
+        } catch {
+            if let probe {RequestTrace.readFailure(probe,stage:"image.variant",reason:"read",start:began,error:error)}
+            return nil
+        }
     }
     private static func metadata(_ source:CGImageSource,url:URL,bytes:Int64?)->PhotoVersion? {
         guard let type=CGImageSourceGetType(source) as String?,

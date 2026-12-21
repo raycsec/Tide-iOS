@@ -85,7 +85,7 @@ shot() {
   fi
   # Wait out the native tab and navigation transitions on loaded runners.
   case "$flag" in
-    -LogsProbe|-LogDetailProbe|-QueuePauseProbe|-ConfigProbe|-PrefsProbe) sleep 7 ;;
+    -LogsProbe|-LogDetailProbe|-QueuePauseProbe|-ConfigProbe|-PrefsProbe|-StorageProbe|-PhotoProbe) sleep 7 ;;
     -MixedProbe|-PreviewProbe) sleep 6 ;;
   esac
   if [ "$device" = "$DUO" ]; then
@@ -201,9 +201,12 @@ grep -q 'PASS: async Live Photo video' out/Build.txt
 background_status=0
 python3 -u Scripts/background_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
 shot "$PHONE" zh-Hans dark -QueuePauseProbe DownloadsPaused
+python3 -u Scripts/web_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
 shot "$PHONE" zh-Hans dark -LogsProbe Logs
 shot "$PHONE" zh-Hans light -LogDetailProbe LogDetail
-python3 -u Scripts/web_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
+touch "$data/Documents/openLogEvent"
+sleep 3
+xcrun simctl io "$PHONE" screenshot out/LogEvent.png
 if [ "$mode" = "transport" ]; then
   printf '%s' "$background_status" > build/background-status
   exit 0
@@ -259,6 +262,14 @@ touch "$data/Documents/jumpHistory"
 sleep 3
 xcrun simctl io "$PHONE" screenshot out/HistoryTop.png
 shot "$PHONE" zh-Hans light -StorageProbe Storage
+xcrun simctl ui "$PHONE" appearance dark
+sleep 3
+xcrun simctl io "$PHONE" screenshot out/StorageDark.png
+if xcrun simctl ui "$PHONE" increase_contrast enabled; then
+  sleep 2
+  xcrun simctl io "$PHONE" screenshot out/StorageContrast.png
+  xcrun simctl ui "$PHONE" increase_contrast disabled
+fi
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
 xcrun simctl privacy "$PHONE" reset photos "$bundle"
@@ -308,5 +319,7 @@ grep -q '^PASS: background cold start,' out/Build.txt
 grep -q '^PASS: SF Symbol scroll-to-top button appeared' out/Build.txt
 grep -q '^PASS: first byte, unknown length' out/Build.txt
 grep -q '^PASS: diagnostic log' out/Build.txt
+grep -q '^PASS: cross-package trace lookup' out/Build.txt
+grep -q '^PASS: diagnostic ZIP CRC' out/Build.txt
 grep -q '^PASS: web transfer suite complete' out/Build.txt
 grep -q '^PASS: two identity keys' out/Build.txt

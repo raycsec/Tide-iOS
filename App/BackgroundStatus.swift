@@ -56,12 +56,11 @@ struct BackgroundReport:Codable,Equatable {
     func start(){
         guard observers.isEmpty else{return}
         let notifications=NotificationCenter.default
-        if UIApplication.shared.applicationState != .background {DiagnosticLog.record(.foreground)}
         notifications.publisher(for:UIApplication.didEnterBackgroundNotification).sink { [weak self] _ in
             self?.begin()
         }.store(in:&observers)
         notifications.publisher(for:UIApplication.willEnterForegroundNotification).sink { [weak self] _ in
-            DiagnosticLog.record(.foreground)
+            self?.transition(.foreground)
             self?.observation=nil
         }.store(in:&observers)
         if UIApplication.shared.applicationState == .background {begin()}
@@ -72,8 +71,19 @@ struct BackgroundReport:Codable,Equatable {
             self.recordIfNeeded()
         }.store(in:&observers)
     }
+    private func transition(_ event:DiagnosticEvent) {
+        guard DiagnosticLog.isEnabled else{return}
+        let active=Transfers.shared.rows.filter(\.active)
+        for row in active {
+            let fields=row.traceFields.merging(["low_power":String(ProcessInfo.processInfo.isLowPowerModeEnabled),
+                "thermal_state":String(ProcessInfo.processInfo.thermalState.rawValue),
+                "progress":String(row.progress),"session_tasks":String(row.taskIDs?.count ?? 0)]){$1}
+            DiagnosticLog.record(event,task:row.id,bytes:row.receivedBytes,attempt:row.attempt,
+                elapsedMS:row.elapsedMS,count:active.count,trace:row.traceID,fields:fields)
+        }
+    }
     private func begin(){
-        DiagnosticLog.record(.background,count:Transfers.shared.rows.filter(\.active).count)
+        transition(.background)
         observation=BackgroundObservation(rows:Transfers.shared.rows)
         last=nil
         recordIfNeeded()

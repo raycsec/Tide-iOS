@@ -13,7 +13,7 @@ extension Transfers {
         for i in t.plan?.pieces.indices ?? 0..<0 {try? FileManager.default.removeItem(at:t.file("part-\(i)"))}
     }
     func fallback(_ item:Transfer) {
-        DiagnosticLog.record(.recovery,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:item.responseIssueCode)
+        DiagnosticLog.record(.recovery,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:item.responseIssueCode,trace:item.traceID,fields:item.traceFields)
         stopTasks(item)
         clearParts(item)
         if let url=item.urls.dropFirst(max(0,item.attempt-item.retries)).first {
@@ -103,6 +103,7 @@ extension Transfers {
             task.taskDescription=t.generation.uuidString+":\(i)"
             if t.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,t.attempt)))}
             identifiers[i]=task.taskIdentifier
+            traceStart(t,task,stage:"download.segment",part:i)
             tasks.append(task)
         }
         updated.taskIDs=identifiers

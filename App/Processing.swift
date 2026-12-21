@@ -101,6 +101,7 @@ private final class FinalizationJob:@unchecked Sendable {
             // UIKit calls this synchronously on the main thread. Deferring
             // endBackgroundTask to a new Task risks suspension before it runs.
             guard let self,self.assertion?.generation==generation else{return}
+            DiagnosticLog.record(.expired,fields:["stage":"background.export"])
             self.stopAssertion()
         }
         if token != .invalid {assertion=(generation,token)}
@@ -143,6 +144,7 @@ private final class FinalizationJob:@unchecked Sendable {
         request.requiresNetworkConnectivity=false
         request.earliestBeginDate=Date(timeIntervalSinceNow:60)
         BGTaskScheduler.shared.submitTaskRequest(request){[weak self] error in
+            if let error {RequestTrace.action("background.finalize.rejected",values:RequestTrace.error(error))}
             let accepted=error==nil
             Task { @MainActor in
                 guard let self else{return}

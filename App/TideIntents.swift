@@ -27,15 +27,14 @@ enum IntentResolver {
     }
     static func resolve(_ input:String)async throws->Post {
         let retries=Space.defaults.object(forKey:"retries") as? Int ?? 2
-        DiagnosticLog.record(.resolve)
         let post:Post
         let url=try link(input)
         do {
-            let initial=try await Resolver.resolve(url,retries:retries)
+            let initial=try await Resolver.resolve(url,retries:retries,origin:"intent")
             post=try await ExpandedWeb.gallery(initial,enabled:Space.defaults.object(forKey:"web.gallery") as? Bool ?? true)
         }
         catch {
-            if !Task.isCancelled {DiagnosticLog.record(.resolveFailed,code:(error as? URLError)?.code.rawValue)}
+            if !Task.isCancelled {RequestTrace.action("intent.failed",values:RequestTrace.error(error))}
             throw error
         }
         try Task.checkCancellation()

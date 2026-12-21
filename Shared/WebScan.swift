@@ -176,7 +176,15 @@ enum ExpandedWeb {
                 do {
                     let page=try await WebNetwork.read(link,limit:WebConcurrency.documentBytes,timeout:6)
                     return (video.id,try variants(page,seed:video),nil)
-                } catch {return (video.id,[],(error as? StreamIssue) ?? .invalid)}
+                } catch {
+                    if !Task.isCancelled {
+                        DiagnosticLog.record(.resolveWarning,code:(error as NSError).code,trace:input.id,
+                            fields:TracePrivacy.endpoint(link).merging(RequestTrace.error(error)){$1}.merging([
+                                "stage":"web.manifest","reason":(error as? StreamIssue)?.rawValue ?? "read_failed"
+                            ]){$1})
+                    }
+                    return (video.id,[],(error as? StreamIssue) ?? .invalid)
+                }
             }
             for (index,result) in results.enumerated() {
                 let (id,choices,issue)=result

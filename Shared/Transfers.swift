@@ -66,6 +66,7 @@ struct Transfer:Identifiable,Codable {
     var generation=UUID()
     var fileExt="jpg"
     var liveBatch:UUID?=nil
+    var traceID:UUID?=nil
     var folder:URL {Space.root.appendingPathComponent(id.uuidString,isDirectory:true)}
     func file(_ s:String)->URL {folder.appendingPathComponent(s)}
     var primary:URL {
@@ -99,6 +100,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     static let shared=Transfers()
     @Published private(set) var rows:[Transfer]=[]
     var previewSnapshot:Task<PreviewDownloads,Never>?
+    let requestTraces=NSMapTable<URLSessionTask,TransferTrace>(keyOptions:[.weakMemory,.objectPointerPersonality],valueOptions:.strongMemory)
     var sessions:[String:URLSession]=[:]
     var callbacks=[String:[()->Void]]()
     var processing=Set<UUID>()
@@ -167,7 +169,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                     let count=present.count+(companion ? 1:0)
                     guard count>0 else{continue}
                     DiagnosticLog.record(.registered,task:item.id,
-                        elapsedMS:Int((ProcessInfo.processInfo.systemUptime-started)*1000),count:count)
+                        elapsedMS:Int((ProcessInfo.processInfo.systemUptime-started)*1000),count:count,trace:item.traceID,fields:item.traceFields)
                 }
             }
         }
@@ -212,17 +214,17 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             // Covers tiny files delivered directly to didFinishDownloadingTo.
             // lastProgressAt survives a retry even when the byte count resets.
             if previous.active && previous.lastProgressAt==nil && (t.receivedBytes ?? 0)>0 {
-                DiagnosticLog.record(.firstByte,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS)
+                DiagnosticLog.record(.firstByte,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS,trace:t.traceID)
             }
             if !t.active || previous.generation != t.generation || previous.lastProgressAt != t.lastProgressAt {
                 waitingNotices[t.id]=nil
             }
             if previous.phase != t.phase {
                 switch t.phase {
-                case .finished:DiagnosticLog.record(.completed,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS)
-                case .failed:DiagnosticLog.record(.failed,task:t.id,bytes:t.receivedBytes,attempt:t.attempt,code:t.responseIssueCode,elapsedMS:t.elapsedMS)
-                case .cancelled:DiagnosticLog.record(.cancelled,task:t.id,bytes:t.receivedBytes)
-                case .paused:DiagnosticLog.record(.paused,task:t.id,bytes:t.receivedBytes,code:t.responseIssueCode)
+                case .finished:DiagnosticLog.record(.completed,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS,trace:t.traceID,fields:t.traceFields)
+                case .failed:DiagnosticLog.record(.failed,task:t.id,bytes:t.receivedBytes,attempt:t.attempt,code:t.responseIssueCode,elapsedMS:t.elapsedMS,trace:t.traceID,fields:t.traceFields)
+                case .cancelled:DiagnosticLog.record(.cancelled,task:t.id,bytes:t.receivedBytes,trace:t.traceID)
+                case .paused:DiagnosticLog.record(.paused,task:t.id,bytes:t.receivedBytes,code:t.responseIssueCode,trace:t.traceID,fields:t.traceFields)
                 default:break
                 }
             }
@@ -243,12 +245,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         // transport later supplies a more specific numeric error.
         if let old=waitingNotices[item.id],old != 0 || code==nil {return}
         waitingNotices[item.id]=code ?? 0
-        DiagnosticLog.record(.waiting,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:code,elapsedMS:item.elapsedMS)
+        DiagnosticLog.record(.waiting,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:code,elapsedMS:item.elapsedMS,trace:item.traceID,fields:item.traceFields)
     }
     func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int,liveIntent:Bool=false)->[UUID] {
         guard !assets.isEmpty else{return []}
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
-        var new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total)}
+        var new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total,traceID:post.id)}
         // Send the first resume() before requesting UI or doing disk I/O for
         // the rest of a batch. start persists the real task IDs before resume.
         _=session(Space.own)
@@ -257,9 +259,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         #endif
         rows.insert(contentsOf:new.reversed(),at:0)
         for item in new {
-            DiagnosticLog.record(.queued,task:item.id)
+            DiagnosticLog.record(.queued,task:item.id,trace:item.traceID,fields:item.traceFields)
             start(item)
-            DiagnosticLog.record(.started,task:item.id,elapsedMS:item.elapsedMS)
+            DiagnosticLog.record(.started,task:item.id,elapsedMS:item.elapsedMS,trace:item.traceID)
         }
         confirmSubmission(new)
         #if MAIN_APP
@@ -313,6 +315,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         task.taskDescription=item.generation.uuidString+(probe ? ":0":"")
         item.taskIDs=[(probe ? 0:-1):task.taskIdentifier]
         if item.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,item.attempt)))}
+        traceStart(item,task,stage:probe ? "download.rangeProbe":item.isSecond ? "download.secondary":"download.main",part:probe ? 0:nil)
         put(item);task.resume()
     }
     func urlSession(_ session:URLSession,taskIsWaitingForConnectivity task:URLSessionTask){
@@ -331,6 +334,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             item.responseIssueCode=http.statusCode
             item.diagnostic=http.statusCode==206 ? tr("分段信息已失效"):
                 http.statusCode==200 ? tr("服务器不支持当前分段"):TransferIssue.http(http.statusCode)
+            requestTrace(downloadTask,for:item)?.log(.decodingError,task:downloadTask,more:["failure":"range.response_mismatch"])
             downloadTask.cancel();fallback(item);return
         }
         reportBytes(item,task:downloadTask,written:totalBytesWritten,expected:totalBytesExpectedToWrite)
@@ -338,12 +342,15 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL) {
         guard var item=row(downloadTask,in:session) else{return}
         sessionResets.remove(item.session)
+        let diagnostic=requestTrace(downloadTask,for:item)
+        diagnostic?.received(downloadTask,location:location)
         if item.isStream {receiveStream(item,task:downloadTask,file:location);return}
         let http=downloadTask.response as? HTTPURLResponse
         let code=http?.statusCode ?? 0
         let mime=http?.mimeType ?? ""
         let partner=item.ownsCompanion(downloadTask)
         func invalid(_ reason:String){
+            diagnostic?.log(.decodingError,task:downloadTask,more:["failure":TracePrivacy.text(tr(reason))])
             item.responseIssueCode=http?.statusCode
             if partner {companionFailed(item,reason:reason)}
             else {error(item,reason)}
@@ -403,6 +410,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             try? FileManager.default.removeItem(at:dest)
             try FileManager.default.moveItem(at:location,to:dest)
         } catch {
+            diagnostic?.log(.decodingError,task:downloadTask,more:RequestTrace.error(error).merging(["operation":"file.move"]){$1})
             if partner {invalid("写入失败，请检查剩余空间。")}
             else {fail(item,"写入失败，请检查剩余空间。")}
             return
@@ -417,6 +425,14 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         else {finish(item)}
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
+        defer {requestTraces.removeObject(forKey:task)}
+        if let e,DiagnosticLog.isEnabled {
+            let trace=requestTraces.object(forKey:task) ?? row(task,in:session).flatMap{requestTrace(task,for:$0)}
+            let cancelled=(e as? URLError)?.code == .cancelled
+            trace?.log(cancelled ? .operation:.transportError,task:task,more:RequestTrace.error(e).merging([
+                "operation":cancelled ? "request.cancelled":"request.failed"
+            ]){$1},code:(e as NSError).code)
+        }
         guard var item=row(task,in:session) else{return}
         if let e {item.responseIssueCode=(e as? URLError)?.code.rawValue}
         if item.isStream {
@@ -450,7 +466,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         t.diagnostic=tr(reason)
         t.attempt+=1
         if t.attempt<t.urls.count+t.retries {
-            DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:t.attempt,code:t.responseIssueCode)
+            DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:t.attempt,code:t.responseIssueCode,trace:t.traceID,fields:t.traceFields)
             t.progress=t.isSecond ? 0.55:t.companionProgress
             start(t)
         } else {fail(t,reason)}
@@ -469,7 +485,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         t.phase = .processing;t.progress=0.96
         t.message=t.asset.kind == .live ? tr("合成实况"):t.dual ? tr("合并音视频"):tr("保存中")
         put(t)
-        DiagnosticLog.record(.processing,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS)
+        DiagnosticLog.record(.processing,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS,trace:t.traceID,fields:t.traceFields)
         Task {
             defer {
                 #if MAIN_APP
@@ -484,9 +500,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                     try await Library.merge(t.primary,audio:t.secondary,out:t.resultURL)
                 }
                 if t.album && !t.saved {
-                    do {try await Library.add(t);t.saved=true}
+                    do {
+                        try await Library.add(t);t.saved=true
+                        DiagnosticLog.record(.saved,task:t.id,trace:t.traceID,fields:RequestTrace.media(t.asset))
+                    }
                     catch {
-                        DiagnosticLog.record(.albumFailed,task:t.id,bytes:t.receivedBytes)
+                        DiagnosticLog.record(.albumFailed,task:t.id,bytes:t.receivedBytes,trace:t.traceID,fields:RequestTrace.error(error))
                         // The final file is complete. A PhotoKit error can be
                         // retried from Downloads without rebuilding the media.
                         t.phase = .finished;t.progress=1
@@ -500,6 +519,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 if t.usedBackup {t.message += tr(" · 使用备用源")}
                 put(t)
             }catch{
+                DiagnosticLog.record(.decodingError,task:t.id,code:(error as NSError).code,trace:t.traceID,
+                                     fields:RequestTrace.error(error).merging(["stage":"media.assemble"]){$1})
                 let detail=(error as? Problem)?.errorDescription ?? (tr("媒体处理失败")+" · "+String((error as NSError).code))
                 fail(t,detail+(t.exportFiles.isEmpty ? "" : tr(" 原件已保留。")))
             }
@@ -517,7 +538,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             throw Problem("本机文件不完整，请重新下载。")
         }
         guard await Library.prepare() else{
-            DiagnosticLog.record(.albumFailed,task:t.id,bytes:t.receivedBytes)
+            DiagnosticLog.record(.albumFailed,task:t.id,bytes:t.receivedBytes,trace:t.traceID,fields:["failure":"photos.permission_denied"])
             throw Problem("请允许添加到相册，文件仍保留在下载中。")
         }
         try Task.checkCancellation()
@@ -531,11 +552,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         // Once PhotoKit commits, record the result even if the caller went away.
         do {try await Library.add(t)}
         catch {
-            DiagnosticLog.record(.albumFailed,task:t.id,bytes:t.receivedBytes)
+            DiagnosticLog.record(.albumFailed,task:t.id,bytes:t.receivedBytes,trace:t.traceID,fields:RequestTrace.error(error))
             throw error
         }
         guard rows.contains(where:{$0.id==t.id && $0.generation==t.generation && $0.phase == .finished}) else{return}
         t.saved=true;t.album=true;t.generation=UUID()
+        DiagnosticLog.record(.saved,task:t.id,trace:t.traceID,fields:t.traceFields)
         t.message=t.asset.kind == .live ? tr("实况已存入相册"):tr("已存入相册")
         if t.usedBackup {t.message+=tr(" · 使用备用源")}
         put(t)
@@ -543,7 +565,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     func retry(_ item:Transfer,liveIntent:Bool=false) {
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
               t.phase == .failed || t.phase == .cancelled else{return}
-        DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:0,code:t.responseIssueCode)
+        DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:0,code:t.responseIssueCode,trace:t.traceID,fields:t.traceFields)
         t.session=Space.own
         t.handoffs=nil
         #if MAIN_APP
@@ -584,6 +606,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard !processing.contains(item.id),rows.contains(where:{
             $0.id==item.id && $0.generation==item.generation && !$0.active
         }) else{return}
+        RequestTrace.action("download.remove",trace:item.traceID,task:item.id,values:item.traceFields)
         if item.canResume {stopTasks(item);cancelCompanion(item)}
         if item.isStream {dropStream(item,files:false)}
         PhotoIndex.preserveBeforeRemoval(item)

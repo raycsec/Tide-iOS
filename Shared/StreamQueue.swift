@@ -101,7 +101,7 @@ extension Transfers {
                     guard !Task.isCancelled,rows.contains(where:{$0.id==id && $0.generation==generation && $0.canPause}) else{return}
                     var retry=latest;retry.attempt+=1
                     streamLoaders[id]=nil
-                    DiagnosticLog.record(.retry,task:id,attempt:retry.attempt,code:(error as? URLError)?.code.rawValue)
+                    DiagnosticLog.record(.retry,task:id,attempt:retry.attempt,code:(error as? URLError)?.code.rawValue,trace:retry.traceID,fields:RequestTrace.error(error))
                     startStream(retry)
                 }else{streamError(latest,error)}
             }
@@ -136,6 +136,7 @@ extension Transfers {
             task.taskDescription=item.generation.uuidString+":\(i)"
             if let retry=work.retries[i],retry>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,retry)))}
             scheduled[i]=task.taskIdentifier;fresh.append(task)
+            traceStart(item,task,stage:"download.stream",part:i,retry:work.retries[i])
         }
         for i in replace {schedule(i)}
         while scheduled.count<lanes && work.cursor<work.plan.count {
@@ -149,7 +150,7 @@ extension Transfers {
         put(item)
         for task in fresh {task.resume()}
         if !fresh.isEmpty && scheduled.count==fresh.count {
-            DiagnosticLog.record(.registered,task:item.id,count:fresh.count)
+            DiagnosticLog.record(.registered,task:item.id,count:fresh.count,trace:item.traceID,fields:item.traceFields)
         }
     }
 
@@ -206,7 +207,7 @@ extension Transfers {
         if retries<t.retries && ![401,403,404,410].contains(code ?? 0) {
             work.retries[index]=retries+1
             t.attempt=max(t.attempt,retries+1)
-            DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:retries+1,code:code)
+            DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:retries+1,code:code,trace:t.traceID,fields:t.traceFields)
             sendStream(t,work:work,replace:[index])
         }else{
             t.taskIDs=nil
@@ -232,7 +233,7 @@ extension Transfers {
                 pause(item);return
             }
             latest.handoffs=(item.handoffs ?? 0)+1
-            DiagnosticLog.record(.recovery,task:item.id,bytes:item.receivedBytes,count:missing.count)
+            DiagnosticLog.record(.recovery,task:item.id,bytes:item.receivedBytes,count:missing.count,trace:item.traceID,fields:item.traceFields)
         }
         sendStream(latest,work:work,replace:missing)
     }
@@ -253,7 +254,7 @@ extension Transfers {
         put(item)
         streamWork[item.id]=nil
         let plan=work.plan
-        DiagnosticLog.record(.processing,task:item.id,bytes:item.receivedBytes,count:plan.count)
+        DiagnosticLog.record(.processing,task:item.id,bytes:item.receivedBytes,count:plan.count,trace:item.traceID,fields:item.traceFields)
         Task {
             defer{
                 #if MAIN_APP

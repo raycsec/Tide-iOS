@@ -4,6 +4,9 @@ enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
     case queued, started, registered, firstByte, background, foreground, waiting, retry, recovery
     case paused, resumed, cancelled, failed, processing, completed, albumFailed
     case continued, expired, prepare, prepared, resolve, resolveFailed
+    case resolved, resolveRetry, resolveCancelled, resolveWarning, operation, lookup
+    case request, response, httpFailure, apiFailure, transportError, metrics, decodingError, selection, saved
+    case crash, hang, cpuException, diskException, launchDiagnostic, memoryWarning
 
     var label:String {
         switch self {
@@ -29,11 +32,33 @@ enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
         case .prepared:return tr("下载准备完成")
         case .resolve:return tr("开始解析链接")
         case .resolveFailed:return tr("链接解析失败")
+        case .resolved:return tr("解析结果")
+        case .resolveRetry:return tr("解析重试")
+        case .resolveCancelled:return tr("取消解析")
+        case .resolveWarning:return tr("解析警告")
+        case .operation:return tr("操作")
+        case .lookup:return tr("预览来源")
+        case .request:return tr("发出请求")
+        case .response:return tr("收到响应")
+        case .httpFailure:return tr("HTTP 异常")
+        case .apiFailure:return tr("接口返回错误")
+        case .transportError:return tr("网络错误")
+        case .metrics:return tr("网络耗时")
+        case .decodingError:return tr("数据校验失败")
+        case .selection:return tr("选定规格")
+        case .saved:return tr("已存入相册")
+        case .crash:return tr("崩溃报告")
+        case .hang:return tr("卡顿报告")
+        case .cpuException:return tr("CPU 异常")
+        case .diskException:return tr("磁盘写入异常")
+        case .launchDiagnostic:return tr("启动诊断")
+        case .memoryWarning:return tr("内存警告")
         }
     }
     var isProblem:Bool {
         switch self {
-        case .retry,.recovery,.failed,.albumFailed,.expired,.resolveFailed:return true
+        case .retry,.recovery,.failed,.albumFailed,.expired,.resolveFailed,.resolveRetry,.resolveWarning,
+             .httpFailure,.apiFailure,.transportError,.decodingError,.crash,.hang,.cpuException,.diskException,.memoryWarning:return true
         default:return false
         }
     }
@@ -50,9 +75,77 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
     let elapsedMS:Int?
     let count:Int?
 
-    // Even a decoded record can only supply a number, never arbitrary text.
+    // Keep v1 entries readable. These additional fields are absent in old runs.
+    let trace: String?
+    let fields: [String:String]?
+    let systemReport: Data?
+    let processID:Int32?
+    let build:String?
+    private static let os: String = {
+        let n=ProcessInfo.processInfo.operatingSystemVersion
+        return "\(n.majorVersion).\(n.minorVersion).\(n.patchVersion)"
+    }()
+    let osVersion:String?
+    let process:String?
+    private static let appBuild=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String
+    var hasReport:Bool { systemReport != nil }
+    var reportName:String {"MetricKit-"+String(id.uuidString.prefix(12))+".json"}
+    var detail:String {
+        var lines=[String]()
+        if let processID {lines.append("pid="+String(processID))}
+        if let build {lines.append("build="+build)}
+        if let process {lines.append("process="+process)}
+        if let osVersion {lines.append("os="+osVersion)}
+        if let trace {lines.append("trace="+trace)}
+        if let fields {
+            for key in fields.keys.sorted() {lines.append(key+"="+(fields[key] ?? ""))}
+        }
+        if hasReport {lines.append("report="+reportName)}
+        return lines.joined(separator:"\n")
+    }
+    var technical:String {
+        var fields=["event="+event.rawValue]
+        if let task {fields.append("task="+task)}
+        if let attempt {fields.append("attempt=\(attempt)")}
+        if let code {fields.append("code=\(code)")}
+        if let count {fields.append("count=\(count)")}
+        if let bytes {fields.append("bytes=\(bytes)")}
+        if let elapsedMS {fields.append("elapsed_ms=\(elapsedMS)")}
+        if !detail.isEmpty {fields.append(detail)}
+        return fields.joined(separator:"\n")
+    }
+    var summary:String {
+        guard let fields else{return ""}
+        let keys=["operation","method","status","host","route","stage","platform","error.domain","error.code","error.message","failure","server.message","reason","media","resolution","signal","hang_ms","outcome"]
+        return keys.compactMap{fields[$0]}.filter{!$0.isEmpty}.joined(separator:" · ")
+    }
+    var category:String {
+        switch event {
+        case .crash,.hang,.cpuException,.diskException,.launchDiagnostic,.memoryWarning:return "system"
+        case .resolve,.resolved,.resolveFailed,.resolveRetry,.resolveCancelled,.resolveWarning:return "parse"
+        case .request,.response,.httpFailure,.apiFailure,.transportError,.metrics,.decodingError:return "http"
+        case .foreground,.background,.operation,.lookup,.selection:return "action"
+        default:return "transfer"
+        }
+    }
+    var priority:Int {
+        switch event {
+        case .crash,.hang,.cpuException,.diskException:return 6
+        case .resolveFailed,.failed,.albumFailed,.transportError,.httpFailure,.apiFailure,.decodingError:return 5
+        case .resolveWarning,.resolveRetry,.retry,.recovery,.expired,.memoryWarning:return 4
+        case .resolved,.completed,.saved:return 3
+        case .resolve,.started,.queued,.processing,.operation,.lookup,.selection,.response:return 2
+        default:return 1
+        }
+    }
+    var headline:String {
+        let keys=["server.code","server.errno","status","operation","error.domain","media","reason"]
+        let item=keys.lazy.compactMap{fields?[$0]}.first
+        let list:[String?]=[fields?["platform"],event.label,item]
+        return list.compactMap{$0}.filter{!$0.isEmpty}.joined(separator:" · ")
+    }
     var task:String? {shortID.map {String(format:"%08X",$0)}}
-    fileprivate init(_ event:DiagnosticEvent,task:UUID?,bytes:Int64?,attempt:Int?,code:Int?,elapsedMS:Int?,count:Int?){
+    fileprivate init(_ event:DiagnosticEvent,task:UUID?,bytes:Int64?,attempt:Int?,code:Int?,elapsedMS:Int?,count:Int?,trace:UUID?,fields:[String:String],systemReport:Data?){
         id=UUID()
         date=Date()
         self.event=event
@@ -62,22 +155,54 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
         self.code=code
         self.elapsedMS=elapsedMS
         self.count=count
+        self.trace=trace.map{ RequestTrace.short($0) }
+        self.fields=fields.isEmpty ? nil:fields
+        self.systemReport=systemReport
+        processID=ProcessInfo.processInfo.processIdentifier
+        build=Self.appBuild
+        osVersion=Self.os
+        #if MAIN_APP
+        process="app"
+        #else
+        process="share"
+        #endif
     }
     private static let stamp:DateFormatter = {
         let f=DateFormatter()
         f.locale=Locale(identifier:"en_US_POSIX")
-        f.dateFormat="yyyy-MM-dd HH:mm:ss.SSS"
+        f.dateFormat="yyyy-MM-dd HH:mm:ss.SSS ZZZZZ"
         return f
     }()
     var line:String {
-        var fields=[Self.stamp.string(from:date),event.label]
+        var fields=[Self.stamp.string(from:date),event.rawValue,event.label]
         if let task {fields.append("#"+task)}
         if let bytes {fields.append("\(bytes) B")}
         if let attempt {fields.append(fmt("尝试 %ld",attempt))}
         if let code {fields.append(String(format:tr("代码 %ld"),code))}
         if let elapsedMS {fields.append("\(elapsedMS) ms")}
         if let count {fields.append(fmt("%ld 项",count))}
-        return fields.joined(separator:" · ")
+        return fields.joined(separator:" · ")+(detail.isEmpty ? "":"\n"+detail)
+    }
+
+    // Flat on disk, chronological in the exported JSON Lines. A MetricKit
+    // payload is its own JSON member so tools do not need to decode base64.
+    func jsonLine(_ stamp:ISO8601DateFormatter) throws -> Data {
+        var row:[String:Any]=["schema":2,"event":event.rawValue,"at":stamp.string(from:date),
+                             "event_id":id.uuidString,"category":category,"problem":event.isProblem]
+        row["pid"]=processID
+        row["build"]=build
+        row["os"]=osVersion
+        row["process"]=process
+        row["trace"]=trace
+        row["task"]=task
+        row["code"]=code
+        row["attempt"]=attempt
+        row["bytes"]=bytes
+        row["count"]=count
+        row["elapsed_ms"]=elapsedMS
+        row["fields"]=fields
+        if hasReport {row["report"]=reportName}
+        return try JSONSerialization.data(withJSONObject:row,options:[.sortedKeys,.withoutEscapingSlashes])
     }
 }
 
@@ -89,6 +214,19 @@ struct DiagnosticPackage:Identifiable,Sendable {
     let problems:Int
     let bytes:Int64
     let isExtension:Bool
+    let highlight: String
+    let rank: Int
+    let technicalCount:Int
+    static func make(id:UUID,rows:[DiagnosticEntry],bytes:Int64,share:Bool,previous:DiagnosticPackage?=nil)->DiagnosticPackage? {
+        guard let start=rows.map(\.date).min(),let end=rows.map(\.date).max(),let best=rows.max(by:{
+            $0.priority==$1.priority ? $0.date<$1.date:$0.priority<$1.priority
+        }) else{return nil}
+        let keep=(previous?.rank ?? 0)>best.priority
+        return DiagnosticPackage(id:id,start:previous?.start ?? start,end:max(previous?.end ?? end,end),
+            count:(previous?.count ?? 0)+rows.count,problems:(previous?.problems ?? 0)+rows.filter{$0.event.isProblem}.count,
+            bytes:bytes,isExtension:share,highlight:keep ? (previous?.highlight ?? best.headline):best.headline,
+            rank:max(previous?.rank ?? 0,best.priority),technicalCount:(previous?.technicalCount ?? 0)+rows.filter{$0.priority>1}.count)
+    }
 }
 
 enum DiagnosticLog {
@@ -123,9 +261,14 @@ enum DiagnosticLog {
     #endif
 
     static func record(_ event:DiagnosticEvent, task:UUID?=nil, bytes:Int64?=nil, attempt:Int?=nil,
-                       code:Int?=nil, elapsedMS:Int?=nil, count:Int?=nil) {
+                       code:Int?=nil, elapsedMS:Int?=nil, count:Int?=nil, trace:UUID?=nil,
+                       fields:@autoclosure ()->[String:String]=[:],systemReport:Data?=nil,
+                       file:StaticString=#fileID,line:UInt=#line,function:StaticString=#function) {
         guard isEnabled else{return}
-        let entry=DiagnosticEntry(event,task:task,bytes:bytes,attempt:attempt,code:code,elapsedMS:elapsedMS,count:count)
+        var metadata=fields()
+        metadata["at_source"]="\(file):\(line)"
+        metadata["function"]=String(describing:function)
+        let entry=DiagnosticEntry(event,task:task,bytes:bytes,attempt:attempt,code:code,elapsedMS:elapsedMS,count:count,trace:trace ?? RequestTrace.current,fields:metadata,systemReport:systemReport)
         queue.async {
             pending.append(entry)
             if pending.count==1 {queue.async {flush()}}
@@ -175,14 +318,18 @@ enum DiagnosticLog {
         if current==file.id {current=nil}
     }
     private static func write(_ data:Data,to url:URL)throws {
+        #if os(iOS)
         try data.write(to:url,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to:url,options:.atomic)
+        #endif
     }
     private static func encode(_ rows:[DiagnosticEntry])throws->Data {
         var data=Data()
         for row in rows {data.append(try encoder.encode(row));data.append(10)}
         return data
     }
-    private static func read(_ file:File,offset:Int=0,limit:Int=Int.max)throws->[DiagnosticEntry] {
+    private static func read(_ file:File,offset:Int=0,limit:Int=Int.max,accept:(DiagnosticEntry)->Bool={_ in true})throws->[DiagnosticEntry] {
         guard limit>0 else{return []}
         let bytes=try Data(contentsOf:file.url,options:.mappedIfSafe)
         var rows=[DiagnosticEntry](),skipped=0
@@ -192,7 +339,7 @@ enum DiagnosticLog {
             let start=bytes[..<end].lastIndex(of:10).map{$0+1} ?? bytes.startIndex
             defer {end=start}
             if skipped<offset {skipped+=1;continue}
-            if let row=try? decoder.decode(DiagnosticEntry.self,from:bytes[start..<end]) {rows.append(row)}
+            if let row=try? decoder.decode(DiagnosticEntry.self,from:bytes[start..<end]),accept(row) {rows.append(row)}
         }
         return rows
     }
@@ -254,9 +401,8 @@ enum DiagnosticLog {
                 try handle.seekToEnd()
                 try handle.write(contentsOf:added)
                 if let old=summaries[id],old.bytes==Int64(active.size) {
-                    summaries[id]=DiagnosticPackage(id:id,start:old.start,end:batch.last!.date,
-                        count:old.count+batch.count,problems:old.problems+batch.filter{$0.event.isProblem}.count,
-                        bytes:old.bytes+Int64(added.count),isExtension:old.isExtension)
+                    summaries[id]=DiagnosticPackage.make(id:id,rows:batch,
+                        bytes:old.bytes+Int64(added.count),share:old.isExtension,previous:old)
                 }
             }else{
                 var data=try active.map{try Data(contentsOf:$0.url)} ?? Data()
@@ -285,9 +431,7 @@ enum DiagnosticLog {
             try trim(root).compactMap{file -> DiagnosticPackage? in
                 if let known=summaries[file.id],known.bytes==Int64(file.size) {return known}
                 let rows=try read(file)
-                guard let start=rows.last?.date,let end=rows.first?.date else{return nil}
-                let summary=DiagnosticPackage(id:file.id,start:start,end:end,count:rows.count,
-                    problems:rows.filter{$0.event.isProblem}.count,bytes:Int64(file.size),isExtension:file.isExtension)
+                guard let summary=DiagnosticPackage.make(id:file.id,rows:rows,bytes:Int64(file.size),share:file.isExtension) else{return nil}
                 summaries[file.id]=summary
                 return summary
             }.sorted{$0.end>$1.end}
@@ -297,6 +441,22 @@ enum DiagnosticLog {
         await access([DiagnosticEntry]()){root in
             guard let file=try trim(root).first(where:{$0.id==package}) else{return []}
             return try read(file,offset:max(0,offset),limit:limit)
+        }
+    }
+    /// Match on the serial reader before retaining rows, even across app
+    /// and share runs. Never bring a full cache of payloads into SwiftUI.
+    static func matching(package:UUID?,limit:Int,accept:@escaping @Sendable (DiagnosticEntry)->Bool)async->[DiagnosticEntry] {
+        await access([DiagnosticEntry]()){root in
+            guard limit>0 else{return []}
+            var rows=[DiagnosticEntry]()
+            for file in try trim(root).reversed() where package==nil || package==file.id {
+                rows.append(contentsOf:try read(file,limit:limit,accept:accept))
+                if rows.count>limit {
+                    rows.sort{$0.date>$1.date}
+                    rows.removeLast(rows.count-limit)
+                }
+            }
+            return rows.sorted{$0.date>$1.date}
         }
     }
     static func entries()async->[DiagnosticEntry] {
@@ -326,7 +486,17 @@ enum DiagnosticLog {
         _=await access(false){_ in current=nil;return true}
     }
     #endif
-    static func report(_ entries:[DiagnosticEntry])->String {
+    static func jsonLines(_ entries:[DiagnosticEntry])throws->Data {
+        let time=ISO8601DateFormatter()
+        time.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+        var data=Data()
+        for entry in entries.sorted(by:{$0.date<$1.date}) {
+            data.append(try entry.jsonLine(time))
+            data.append(10)
+        }
+        return data
+    }
+    static func report(_ entries:[DiagnosticEntry],includePayload:Bool=true)->String {
         func number(_ key:String)->String {
             guard let raw=Bundle.main.object(forInfoDictionaryKey:key) as? String,
                   !raw.isEmpty,raw.utf8.count<=32,raw.utf8.allSatisfy({$0==46 || (48...57).contains($0)}) else{return "–"}
@@ -335,6 +505,12 @@ enum DiagnosticLog {
         let os=ProcessInfo.processInfo.operatingSystemVersion
         let version=number("CFBundleShortVersionString"),build=number("CFBundleVersion")
         let title="\(tr("拾流")) \(version) (\(build)) · iOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
-        return ([title,""]+entries.sorted{$0.date<$1.date}.map(\.line)).joined(separator:"\n")+"\n"
+        let rows=entries.sorted{$0.date<$1.date}
+        let traces=Set(rows.compactMap(\.trace))
+        let header="schema=2 events=\(entries.count) problems=\(rows.filter{$0.event.isProblem}.count) traces=\(traces.count)"
+        return ([title,header,""]+rows.map{entry in
+            if includePayload,let payload=entry.systemReport {return entry.line+"\n"+String(decoding:payload,as:UTF8.self)}
+            return entry.line
+        }).joined(separator:"\n")+"\n"
     }
 }

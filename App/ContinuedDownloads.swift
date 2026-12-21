@@ -67,9 +67,14 @@ import Combine
         let token=UUID()
         submission=token
         BGTaskScheduler.shared.submitTaskRequest(request){error in
-            guard error != nil else{return}
+            guard let error else{return}
+            let failure=RequestTrace.error(error)
             Task { @MainActor in
                 guard self.submission==token else{return}
+                for row in Transfers.shared.rows where self.ids.contains(row.id) {
+                    RequestTrace.action("background.continued.rejected",trace:row.traceID,task:row.id,
+                        values:failure.merging(["fallback":"URLSession"]) {$1})
+                }
                 self.submission=nil
                 self.ids.removeAll()
                 let center=Transfers.shared
@@ -85,13 +90,13 @@ import Combine
         guard submission != nil,job==nil else{task.setTaskCompleted(success:false);return}
         submission=nil
         job=task
-        DiagnosticLog.record(.continued,count:ids.count)
+        DiagnosticLog.record(.continued,count:ids.count,fields:["stage":"background.continued"])
         previous = .distantPast
         task.progress.totalUnitCount=1000
         task.expirationHandler={ [weak task] in
             Task { @MainActor in
                 guard let task,self.job===task else{return}
-                DiagnosticLog.record(.expired,count:self.ids.count)
+                DiagnosticLog.record(.expired,count:self.ids.count,fields:["stage":"background.continued"])
                 let cancel=task.progress.isCancelled
                 let tracked=self.ids
                 self.complete(false)
@@ -166,7 +171,7 @@ import Combine
         let id=UUID()
         generation=id
         token=UIApplication.shared.beginBackgroundTask(withName:"Tide.TransferHandoff"){[weak self] in
-            DiagnosticLog.record(.expired,count:self?.ids.count)
+            DiagnosticLog.record(.expired,count:self?.ids.count,fields:["stage":"background.initial"])
             self?.end(id)
         }
         return token != .invalid

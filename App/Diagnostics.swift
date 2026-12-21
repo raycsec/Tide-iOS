@@ -13,22 +13,25 @@ private enum LogAction:Equatable {case share,saveZip,saveText,copy}
     private(set) var filename=""
     private(set) var type=UTType.zip
 
-    func run(_ action:LogAction,package:DiagnosticPackage) {
+    func run(_ action:LogAction,package:DiagnosticPackage,matching filter:LogQuery?=nil) {
         guard !busy else{return}
         busy=true
         Task {
             defer {busy=false}
-            let entries=await DiagnosticLog.entries(package:package.id)
+            let entries:[DiagnosticEntry]
+            if let filter,filter.connected {
+                entries=await DiagnosticLog.matching(package:nil,limit:Int.max) {filter.accepts($0)}
+            }else {entries=await DiagnosticLog.entries(package:package.id)}
             guard !entries.isEmpty else{message=tr("日志包已清理");return}
             let formatter=DateFormatter()
             formatter.locale=Locale(identifier:"en_US_POSIX")
             formatter.dateFormat="yyyyMMdd-HHmmss"
-            let stem="Tide-"+formatter.string(from:package.start)+"-"+String(package.id.uuidString.prefix(5))
+            let stem=(filter == nil ? "Tide-":"Tide-Trace-")+formatter.string(from:package.start)+"-"+String(package.id.uuidString.prefix(5))
             do {
                 let zipped=action == .share || action == .saveZip
-                let bytes=await Task.detached(priority:.userInitiated){
-                    let text=DiagnosticLog.report(entries)
-                    return zipped ? DiagnosticArchive.zip(name:stem+".txt",text:text):Data(text.utf8)
+                let bytes=try await Task.detached(priority:.userInitiated){
+                    if zipped {return try DiagnosticArchive.package(name:stem+".txt",entries:entries)}
+                    return Data(DiagnosticLog.report(entries).utf8)
                 }.value
                 switch action {
                 case .share:
@@ -89,8 +92,9 @@ private struct PackageCard:View {
                 .font(.title3).foregroundStyle(Color.tide)
                 .frame(width:42,height:48).background(Color.tide.opacity(0.12),in:.rect(cornerRadius:11))
             VStack(alignment:.leading,spacing:5) {
+                Text(package.highlight).font(.headline).lineLimit(2)
                 Text(package.start,format:.dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute().second())
-                    .font(.headline).monospacedDigit()
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 HStack(spacing:6){
                     Text(package.isExtension ? tr("分享扩展"):tr("主应用"))
                     Text("·")
@@ -128,7 +132,7 @@ struct DiagnosticLogView:View {
                     .onChange(of:enabled){_,value in DiagnosticLog.setEnabled(value)}
                 LabeledContent("日志缓存",value:DiskReport.bytes(total)+" / 20 MB")
             } footer:{
-                Text("仅在本机记录，保留 7 天，最多 20 MB。")
+                Text("本机保留 7 天，最多 20 MB。含请求主机、错误摘要和系统诊断，分享前请检查。")
             }
             if !loaded {
                 ProgressView()
@@ -195,30 +199,76 @@ struct DiagnosticLogView:View {
     }
 }
 
+private enum EventScope:String,CaseIterable {
+    case all,issues,parse,http,transfer,action,system
+    var label:String {
+        switch self {
+        case .all:return tr("全部事件")
+        case .issues:return tr("异常")
+        case .parse:return tr("解析")
+        case .http:return "HTTP"
+        case .transfer:return tr("下载")
+        case .action:return tr("操作")
+        case .system:return tr("系统诊断")
+        }
+    }
+}
+
+private struct LogQuery:Equatable,Sendable {
+    var scope=EventScope.all
+    var term=""
+    var task:String?
+    var trace:String?
+    var request:String?
+    var limit=150
+    var revision=0
+    var connected:Bool {trace != nil || task != nil || request != nil}
+    func accepts(_ row:DiagnosticEntry)->Bool {
+        if let trace,row.trace != trace {return false}
+        if let task,row.task != task {return false}
+        if let request,row.fields?["request_id"] != request {return false}
+        switch scope {
+        case .all:break
+        case .issues:if !row.event.isProblem{return false}
+        default:if row.category != scope.rawValue{return false}
+        }
+        if !term.isEmpty {
+            return row.event.label.localizedCaseInsensitiveContains(term) || row.technical.localizedCaseInsensitiveContains(term)
+        }
+        return true
+    }
+    func load(_ package:UUID)async->([DiagnosticEntry],Bool) {
+        let found=await DiagnosticLog.matching(package:connected ? nil:package,limit:limit+1) {accepts($0)}
+        return (Array(found.prefix(limit)),found.count>limit)
+    }
+}
+
 struct DiagnosticDetailView:View {
     let id:UUID
     @StateObject private var output=LogOutput()
     @State private var package:DiagnosticPackage?
     @State private var rows=[DiagnosticEntry]()
-    @State private var problemsOnly=false
-    @State private var filter:String?
-    @State private var limit=150
+    @State private var query=LogQuery()
     @State private var loading=true
+    @State private var more=false
+    @State private var selected:DiagnosticEntry?
     @State private var depth=ListDepth()
-    @State private var revision=0
     @Environment(\.scenePhase) private var phase
-    private var visible:[DiagnosticEntry] {
-        if filter==nil && !problemsOnly {return rows}
-        return rows.filter{(!problemsOnly || $0.event.isProblem) && (filter==nil || $0.task==filter)}
+
+    private func focus(trace:String?=nil,task:String?=nil,request:String?=nil) {
+        selected=nil
+        query=LogQuery(task:task,trace:trace,request:request)
     }
     var body:some View {
-        let events=visible
         List {
             if let package {
-                Section{
+                Section {
                     PackageCard(package:package)
-                    if let filter {
-                        Button {self.filter=nil} label:{
+                    Picker("事件",selection:$query.scope) {
+                        ForEach(EventScope.allCases,id:\.self){scope in Text(scope.label).tag(scope)}
+                    }.pickerStyle(.menu)
+                    if let filter=query.trace ?? query.task ?? query.request {
+                        Button {focus()} label:{
                             HStack{
                                 Text("#"+filter).monospacedDigit()
                                 Spacer()
@@ -226,68 +276,160 @@ struct DiagnosticDetailView:View {
                             }
                         }
                     }
-                    Picker("事件",selection:$problemsOnly){
-                        Text("全部事件").tag(false)
-                        Text("异常").tag(true)
-                    }.pickerStyle(.segmented)
-                } footer:{
-                    Text("日志包不含链接、文案或账号凭据。")
+                }footer:{
+                    Text(query.connected ? tr("正在查看所有日志包中的关联事件。"):tr("点按事件查看原始字段。ZIP 含 TXT、JSONL 和可用的系统报告。"))
                 }
                 Section {
-                    ForEach(events.enumerated(),id:\.element.id){index,entry in
-                        EventRow(entry:entry)
+                    ForEach(rows.enumerated(),id:\.element.id){index,entry in
+                        Button {selected=entry} label:{EventRow(entry:entry).contentShape(.rect)}
+                            .buttonStyle(.plain)
                             .observeDepth(depth,id:entry.id,offset:index)
                             .contextMenu{
+                                if let trace=entry.trace {
+                                    Button("追踪本次解析",systemImage:"link"){focus(trace:trace)}
+                                }
                                 if let task=entry.task {
-                                    Button("只看此任务",systemImage:"line.3.horizontal.decrease"){
-                                        problemsOnly=false
-                                        filter=task
-                                    }
+                                    Button("只看此任务",systemImage:"line.3.horizontal.decrease"){focus(task:task)}
+                                }
+                                if let request=entry.fields?["request_id"] {
+                                    Button("只看此请求",systemImage:"network"){focus(request:request)}
                                 }
                                 Button("复制",systemImage:"doc.on.doc"){UIPasteboard.general.string=entry.line}
                             }
                     }
-                    if !loading && events.isEmpty {Text("没有匹配事件").foregroundStyle(.secondary)}
-                    if !problemsOnly && filter==nil && rows.count<package.count {
-                        Button("加载更多"){limit+=150;revision+=1}.disabled(loading)
-                    }
+                    if !loading && rows.isEmpty {Text("没有匹配事件").foregroundStyle(.secondary)}
+                    if more {Button("加载更多"){query.limit+=150}.disabled(loading)}
                 }
-            } else if !loading {
+            }else if !loading {
                 ContentUnavailableView("日志包已清理",systemImage:"doc.badge.clock")
             }
             if loading {ProgressView()}
         }
-        .jumpToTop(depth,first:events.first?.id,last:events.last?.id,count:events.count)
+        .jumpToTop(depth,first:rows.first?.id,last:rows.last?.id,count:rows.count)
         .navigationTitle("日志详情").navigationBarTitleDisplayMode(.inline)
+        .searchable(text:$query.term,prompt:"搜索主机、错误码或任务编号")
         .toolbar{
             if let package {
                 ToolbarItem(placement:.topBarTrailing){
                     Menu {
+                        if query.connected {
+                            Button("分享关联事件",systemImage:"link"){output.run(.share,package:package,matching:query)}
+                            Button("导出关联事件 ZIP",systemImage:"archivebox"){output.run(.saveZip,package:package,matching:query)}
+                            Divider()
+                        }
                         OutputOptions(package:package,output:output)
                     }label:{Label("导出日志",systemImage:"square.and.arrow.up")}
                     .disabled(output.busy)
                 }
             }
         }
+        .sheet(item:$selected){entry in
+            EventInspector(entry:entry){trace,task,request in focus(trace:trace,task:task,request:request)}
+        }
         .modifier(OutputPresenter(output:output))
-        .onChange(of:problemsOnly){_,_ in revision+=1}
-        .onChange(of:filter){_,_ in revision+=1}
-        .onChange(of:phase){_,state in if state == .active {revision+=1}}
-        .task(id:revision){await reload()}
+        .onChange(of:phase){_,state in if state == .active{query.revision+=1}}
+        .onChange(of:query.scope){_,_ in query.limit=150}
+        .onChange(of:query.term){_,_ in query.limit=150}
+        .onReceive(NotificationCenter.default.publisher(for:DiagnosticLog.changed)
+            .debounce(for:.milliseconds(700),scheduler:RunLoop.main)){_ in
+                if selected==nil && query.term.isEmpty {query.revision+=1}
+            }
+        .task(id:query){
+            if !query.term.isEmpty {
+                do {try await Task.sleep(for:.milliseconds(220))} catch {return}
+            }
+            await reload()
+        }
         .refreshable{await reload()}
+        #if DEBUG && targetEnvironment(simulator)
+        .task {
+            let args=ProcessInfo.processInfo.arguments
+            if args.contains("-TideUITest") && args.contains("-LogDetailProbe"),
+               await SimulatorProbe.awaitSignal("openLogEvent") {
+                selected=rows.first(where:{$0.event == .httpFailure && $0.code==403}) ?? rows.first(where:{$0.event.isProblem})
+            }
+        }
+        #endif
     }
     private func reload()async{
+        let pending=query
         loading=true
         let value=await DiagnosticLog.packages().first{$0.id==id}
-        let amount=(problemsOnly || filter != nil) ? Int.max:limit
-        let entries=await DiagnosticLog.entries(package:id,limit:amount)
-        guard !Task.isCancelled else{return}
-        package=value;rows=entries;loading=false
+        guard !Task.isCancelled,query==pending else{return}
+        let result=await pending.load(id)
+        guard !Task.isCancelled,query==pending else{return}
+        package=value;rows=result.0;more=result.1;loading=false
+    }
+}
+
+private struct EventInspector:View {
+    let entry:DiagnosticEntry
+    let select:(String?,String?,String?)->Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var json=""
+    private var content:String {
+        let detail=String(decoding:entry.systemReport ?? Data(),as:UTF8.self)
+        return (json.isEmpty ? entry.line:json)+(detail.isEmpty ? "":"\n"+detail)
+    }
+    var body:some View {
+        NavigationStack {
+            List {
+                Section {
+                    EventRow(entry:entry)
+                    if let trace=entry.trace {Button("追踪本次解析"){select(trace,nil,nil)}}
+                    if let task=entry.task {Button("只看此任务"){select(nil,task,nil)}}
+                    if let request=entry.fields?["request_id"] {Button("只看此请求"){select(nil,nil,request)}}
+                }
+                Section("技术字段") {
+                    Text(verbatim:entry.technical)
+                        .font(.system(.footnote,design:.monospaced)).textSelection(.enabled)
+                        .fixedSize(horizontal:false,vertical:true)
+                }
+                if entry.hasReport {
+                    Section("MetricKit") {
+                        DisclosureGroup("系统报告"){
+                            Text(verbatim:String(decoding:(entry.systemReport ?? Data()).prefix(24576),as:UTF8.self))
+                                .font(.system(.caption,design:.monospaced)).textSelection(.enabled)
+                        }
+                        if (entry.systemReport?.count ?? 0)>24576 {Text("完整报告可从 ZIP 导出。").foregroundStyle(.secondary)}
+                    }
+                }
+                if !json.isEmpty {
+                    Section("JSON") {
+                        Text(verbatim:json).font(.system(.caption,design:.monospaced)).textSelection(.enabled)
+                    }
+                }
+            }.navigationTitle("事件详情").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.topBarLeading){
+                    Button("复制",systemImage:"doc.on.doc"){UIPasteboard.general.string=content}
+                }
+                ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}
+            }
+        }
+        .task {
+            if let data=try? DiagnosticLog.jsonLines([entry]),
+               let object=try? JSONSerialization.jsonObject(with:data),
+               let pretty=try? JSONSerialization.data(withJSONObject:object,options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]) {
+                json=String(decoding:pretty,as:UTF8.self)
+            }
+        }
+        .presentationDragIndicator(.visible)
     }
 }
 
 private struct EventRow:View {
     let entry:DiagnosticEntry
+    private var symbol:String {
+        if entry.event.isProblem {return "exclamationmark.triangle.fill"}
+        switch entry.category {
+        case "http":return "network"
+        case "parse":return "doc.text.magnifyingglass"
+        case "transfer":return "arrow.down.circle"
+        case "system":return "waveform.path.ecg"
+        default:return "hand.tap"
+        }
+    }
     private var details:String {
         var fields=[String]()
         if let id=entry.task {fields.append("#"+id)}
@@ -300,10 +442,9 @@ private struct EventRow:View {
     }
     var body:some View {
         HStack(alignment:.top,spacing:12){
-            Image(systemName:entry.event.isProblem ? "exclamationmark.triangle.fill":"circle.fill")
-                .font(entry.event.isProblem ? .caption:.system(size:8))
+            Image(systemName:symbol).font(.subheadline)
                 .foregroundStyle(entry.event.isProblem ? Color.orange:Color.tide)
-                .frame(width:16,height:22)
+                .frame(width:20,height:22)
             VStack(alignment:.leading,spacing:5) {
                 HStack {
                     Text(entry.event.label).font(.body.weight(.medium))
@@ -311,9 +452,13 @@ private struct EventRow:View {
                     Text(entry.date,format:.dateTime.hour().minute().second())
                         .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
+                if !entry.summary.isEmpty {
+                    Text(verbatim:entry.summary).font(.system(.caption,design:.monospaced))
+                        .lineLimit(3).fixedSize(horizontal:false,vertical:true)
+                }
                 let fields=details
                 if !fields.isEmpty {Text(fields).font(.caption).monospacedDigit().foregroundStyle(.secondary)}
-            }
+            }.frame(maxWidth:.infinity,alignment:.leading)
         }.padding(.vertical,4).accessibilityElement(children:.combine)
     }
 }
