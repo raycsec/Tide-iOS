@@ -39,7 +39,10 @@ import AVFoundation
         else { throw Problem("Missing Photos video track") }
         let playback = PreviewPlayer()
         playback.player.isMuted = true
-        playback.play(localMovie)
+        // Start from a parsed resource without an already resolved file.
+        // A successful Photos lookup must not ask for the queue snapshot.
+        Transfers.shared.previewSnapshot=nil
+        playback.play(PreviewSource(movie.asset,site:movie.site,source:movie.source))
         defer { playback.stop() }
         for _ in 0..<80 {
             if playback.player.currentTime().seconds > 0.05 || !playback.issue.isEmpty { break }
@@ -47,6 +50,7 @@ import AVFoundation
         }
         guard playback.issue.isEmpty, playback.player.currentTime().seconds > 0.05 else { throw Problem("Album playback failed") }
 
+        guard Transfers.shared.previewSnapshot==nil else { throw Problem("Queue index read before Photos playback") }
         let wrongPost = PreviewSource(still.asset, site: still.site, source: URL(string: "https://example.org/other")!)
         var unrelated = still.asset
         unrelated.key = "different-key"
@@ -83,6 +87,7 @@ import AVFoundation
         return """
         PASS: album-only still, grid, history cover and viewer \(cg.width)x\(cg.height), first image \(firstTime)
         PASS: native Photos Live Photo and movie playback, local video poster fallback
+        PASS: album video started without indexing the download queue
         PASS: different posts, keys, formats and cancelled cells isolated, 12/12 concurrent reads after purge
         """
     }

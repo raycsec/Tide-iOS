@@ -114,7 +114,9 @@ enum MovieFolders {
     private var scratch:URL?
     func stop(){
         identity=UUID()
-        worker?.cancel();timeout?.cancel();observation=nil
+        worker?.cancel();worker=nil
+        timeout?.cancel();timeout=nil
+        observation=nil
         player.pause();player.replaceCurrentItem(with:nil)
         loaders.forEach{$0.cancel()};loaders=[]
         if let scratch=scratch {
@@ -127,34 +129,56 @@ enum MovieFolders {
         stop()
         let ticket=identity
         loading=true;issue="";message=tr("正在载入视频…")
-        worker=Task {
+        worker=Task { [weak self] in
             let match=await source.match()
-            guard !Task.isCancelled,identity==ticket else{return}
-            let url=await match.download()?.main
-            let local=url.flatMap{FileManager.default.isReadableFile(atPath:$0.path) ? $0:nil}
-            if let asset=match.asset {
-                var movie=await AlbumPreview.video(asset)
-                if movie==nil && local==nil && !Task.isCancelled {movie=await AlbumPreview.video(asset,cloud:true)}
-                guard !Task.isCancelled,identity==ticket else{return}
-                if let movie {
-                    install(movie,ticket:ticket){[weak self] in
-                        self?.playBackup(source,local:local)
-                    }
-                    return
+            guard !Task.isCancelled,self?.identity==ticket else{return}
+            // Do not build a potentially large queue index while a playable
+            // item is available from Photos on the device.
+            if let asset=match.asset,let movie=await AlbumPreview.video(asset) {
+                guard !Task.isCancelled,self?.identity==ticket else{return}
+                self?.install(movie,ticket:ticket,deadline:.seconds(12)){[weak self] in
+                    self?.resolveBackup(source,match:match,allowCloud:false)
                 }
+            }else if !Task.isCancelled,self?.identity==ticket {
+                self?.resolveBackup(source,match:match,allowCloud:true)
             }
-            playBackup(source,local:local)
+        }
+    }
+    private func resolveBackup(_ source:PreviewSource,match:PreviewSource.Match,allowCloud:Bool) {
+        stop()
+        let ticket=identity
+        loading=true
+        worker=Task { [weak self] in
+            let url=await match.download()?.main
+            guard !Task.isCancelled,self?.identity==ticket else{return}
+            let local=url.flatMap{FileManager.default.isReadableFile(atPath:$0.path) ? $0:nil}
+            if allowCloud,local==nil,let asset=match.asset,let movie=await AlbumPreview.video(asset,cloud:true) {
+                guard !Task.isCancelled,self?.identity==ticket else{return}
+                self?.install(movie,ticket:ticket,deadline:.seconds(25)){[weak self] in
+                    self?.playBackup(source,local:nil)
+                }
+            }else if !Task.isCancelled,self?.identity==ticket {
+                self?.playBackup(source,local:local)
+            }
         }
     }
     private func playBackup(_ source:PreviewSource,local:URL?) {
         guard let local else{play(source.item,site:source.site);return}
         stop()
         loading=true;issue=""
-        install(AVPlayerItem(url:local),ticket:identity){[weak self] in
+        install(AVPlayerItem(url:local),ticket:identity,deadline:.seconds(12)){[weak self] in
             self?.play(source.item,site:source.site)
         }
     }
-    private func install(_ item:AVPlayerItem,ticket:UUID,failed:@escaping ()->Void) {
+    private func install(_ item:AVPlayerItem,ticket:UUID,deadline:Duration?=nil,failed:@escaping ()->Void) {
+        if let deadline {
+            timeout?.cancel()
+            timeout=Task { [weak self] in
+                do {try await Task.sleep(for:deadline)}catch{return}
+                guard !Task.isCancelled,self?.loading==true,self?.identity==ticket else{return}
+                failed()
+            }
+        }
         observation=item.observe(\.status,options:[.initial,.new]){[weak self] item,_ in
             let status=item.status
             Task { @MainActor in
@@ -279,14 +303,14 @@ struct MoviePreview:View {
                     VideoPlayer(player:model.player)
                         .opacity(model.loading ? 0:1)
                     if model.loading {
-                        MediaThumbnail(source:source).opacity(0.50).accessibilityHidden(true)
+                        MediaThumbnail(source:source,showsProgress:false).opacity(0.50).accessibilityHidden(true)
                         PreviewWait().tint(.white).accessibilityLabel(model.message)
                     }
                 }else{
                     ContentUnavailableView {
                         Label("视频无法读取。",systemImage:"exclamationmark.triangle")
                     }description:{Text(model.issue)}actions:{
-                        Button("重试"){model.play(source)}.buttonStyle(.borderedProminent)
+                        Button("重试",systemImage:"arrow.clockwise"){model.play(source)}.buttonStyle(PhotoControlStyle(inset:18))
                     }
                 }
             }.navigationBarTitleDisplayMode(.inline)

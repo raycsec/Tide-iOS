@@ -274,6 +274,7 @@ grep -q 'PASS: album-only still' out/Build.txt
 grep -q 'PASS: scrolling joins preview readers' out/Build.txt
 grep -q 'PASS: instant history by case-sensitive' out/Build.txt
 grep -q 'PASS: native Photos Live Photo and movie playback' out/Build.txt
+grep -q 'PASS: album video started without indexing' out/Build.txt
 grep -q 'PASS: different posts, keys, formats' out/Build.txt
 grep -q 'PASS: re-save paired media' out/Build.txt
 grep -q 'PASS: active movie preview' out/Build.txt

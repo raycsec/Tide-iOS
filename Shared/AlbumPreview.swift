@@ -216,6 +216,7 @@ struct PreviewWait: View {
 struct PreviewPicture<Content: View>: View {
     let source: PreviewSource
     var full = false
+    var showsProgress = true
     @ViewBuilder let content: (UIImage) -> Content
     @State private var bitmap: UIImage?
     @State private var displayed: UUID?
@@ -237,7 +238,7 @@ struct PreviewPicture<Content: View>: View {
                     Button("重新加载", systemImage: "arrow.clockwise") { revision += 1 }
                         .buttonStyle(PhotoControlStyle(inset:18))
                 } else { SiteBadge(site: source.site) }
-            } else { PreviewWait() }
+            } else if showsProgress { PreviewWait() }
         }
         .task(id: Request(source: source, full: full, revision: revision)) {
             let ticket = UUID()
@@ -262,9 +263,10 @@ struct PreviewPicture<Content: View>: View {
 
 struct MediaThumbnail: View {
     let source: PreviewSource
+    var showsProgress = true
     var body: some View {
         Color.well.overlay {
-            PreviewPicture(source: source) { image in
+            PreviewPicture(source: source, showsProgress: showsProgress) { image in
                 Image(uiImage: image).resizable().scaledToFill()
             }
         }.clipped().allowsHitTesting(false)
