@@ -272,10 +272,18 @@ import WebKit
                index.range(of:Data("TestAa19".utf8))==nil {
                 lines.append("PASS: instant history by case-sensitive share link, no raw short link in index")
             }else{lines.append("FAIL: share link lookup") }
+            let coverFile=HistoryItem(sample).snapshotURL
+            let cover=await HistoryCoverStore.shared.read(coverFile)
+            let warmCover=await HistoryCoverStore.shared.read(coverFile)
             let temp=URL.temporaryDirectory.appendingPathComponent("TideMovies").appendingPathComponent(UUID().uuidString)
             MovieFolders.reserve(temp)
             try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
             await LocalStorage.clear()
+            if let cover,let first=sample.images.first ?? sample.videos.first,
+               cover.item==first,warmCover?.item==first,cover.source==sample.source,
+               let restored=await HistoryCoverStore.shared.read(coverFile),restored.item==first {
+                lines.append("PASS: history cover matches first resource before and after cache clear")
+            }else{lines.append("FAIL: history cover restoration")}
             let retained=FileManager.default.fileExists(atPath:temp.path)
             MovieFolders.release(temp)
             LocalStorage.trim(all:true)

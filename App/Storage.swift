@@ -101,6 +101,7 @@ enum LocalStorage {
         AlbumPreview.purge()
         await PreviewIndex.shared.purge()
         await RecordCoverStore.shared.purge()
+        await HistoryCoverStore.shared.purge()
         await PairCache.shared.purge()
         await MediaSize.shared.purge()
         await PhotoInspector.shared.purge()

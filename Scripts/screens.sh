@@ -278,6 +278,7 @@ grep -q 'PASS: ImageIO native versions' out/Build.txt
 grep -q 'PASS: partially inspected versions' out/Build.txt
 grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
 grep -q 'PASS: album-only still' out/Build.txt
+grep -q 'PASS: history cover matches first resource' out/Build.txt
 grep -q 'PASS: scrolling joins preview readers' out/Build.txt
 grep -q 'PASS: instant history by case-sensitive' out/Build.txt
 grep -q 'PASS: native Photos Live Photo and movie playback' out/Build.txt

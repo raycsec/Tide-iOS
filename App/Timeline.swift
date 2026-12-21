@@ -232,6 +232,7 @@ private struct HistoryRow:View {
     private struct CoverKey: Equatable {
         let url:URL
         let date:Date
+        let thumbnail:URL?
         let file:UUID?
     }
     @State private var first:PreviewSource?
@@ -254,18 +255,21 @@ private struct HistoryRow:View {
                         .accessibilityLabel("已收藏")
                 }
             }
-            .task(id:CoverKey(url:entry.record.url,date:entry.record.date,file:entry.files.first?.id)){
+            .task(id:CoverKey(url:entry.record.url,date:entry.record.date,thumbnail:entry.record.thumb,file:entry.files.first?.id)){
                 // Removing the last download leaves the same history row on
                 // screen. Switch back to its Photos-backed snapshot as well.
                 if entry.files.isEmpty {
-                    checked=false
-                    first=nil
-                    let post=await entry.record.snapshot()
+                    // Retain the visible image while rechecking this same work.
+                    // Loading the list never decodes every item in a gallery.
+                    let cover=await HistoryCoverStore.shared.read(entry.record.snapshotURL)
                     guard !Task.isCancelled else{return}
-                    if let post,let item=post.images.first ?? post.videos.first {
-                        first=PreviewSource(item,site:post.site,source:post.source)
+                    if let cover,cover.site==entry.record.site,let item=cover.item {
+                        first=PreviewSource(item,site:cover.site,source:cover.source)
                     }else{first=nil}
                     checked=true
+                }else{
+                    first=nil
+                    checked=false
                 }
             }
             VStack(alignment:.leading,spacing:5) {
