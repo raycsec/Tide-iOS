@@ -66,7 +66,10 @@ struct CopyLinkButton:View {
     }
     var body:some View {
         Group {
-            if glass {copy.buttonStyle(PhotoControlStyle(selected:copied))}
+            if glass {
+                copy.buttonStyle(PhotoControlStyle(selected:copied))
+                    .accessibilityIdentifier("viewer.copy")
+            }
             else {copy.buttonStyle(.plain).foregroundStyle(Color.tide)}
         }
         .onDisappear{reset?.cancel();copied=false}
@@ -119,15 +122,21 @@ struct PhotoViewer:View {
 
     private var gallery:some View {
         ZStack {
-            TabView(selection:$index) {
-                ForEach(Array(items.enumerated()),id:\.element.id){offset,item in
-                    Group {
-                        if abs(offset-position)<=1 {
-                            ZoomPage(source:preview(item,at:offset),fill:fill,active:offset==position,chrome:$chrome)
-                        } else {Color.black}
-                    }.tag(offset)
+            // Keep the page viewport edge-to-edge even when the status
+            // area sits on the side. Only the controls use the safe area.
+            GeometryReader { viewport in
+                TabView(selection:$index) {
+                    ForEach(Array(items.enumerated()),id:\.element.id){offset,item in
+                        Group {
+                            if abs(offset-position)<=1 {
+                                ZoomPage(source:preview(item,at:offset),fill:fill,active:offset==position,chrome:$chrome)
+                            } else {Color.black}
+                        }.tag(offset)
+                    }
                 }
-            }.tabViewStyle(.page(indexDisplayMode:.never)).ignoresSafeArea()
+                .tabViewStyle(.page(indexDisplayMode:.never))
+                .frame(width:viewport.size.width,height:viewport.size.height)
+            }.ignoresSafeArea()
             if chrome {
                 LinearGradient(stops:[
                     .init(color:.black.opacity(0.42),location:0),
@@ -151,7 +160,7 @@ struct PhotoViewer:View {
         .liveShare($liveShare)
         .sheet(isPresented:$showOptions){
             if let options {options(current)}
-            else {SavedPhotoInfo(resource:current,site:site)}
+            else {SavedPhotoInfo(resource:current,preview:preview(current,at:position))}
         }
         .accessibilityAction(.escape){dismiss()}
     }
@@ -225,7 +234,7 @@ struct PhotoViewer:View {
                             ShareLink(item:url){Image(systemName:"square.and.arrow.up")}
                                 .buttonStyle(PhotoControlStyle()).accessibilityLabel("分享").accessibilityIdentifier("viewer.share")
                         } else {
-                            CopyLinkButton(url:url,compact:true,glass:true).accessibilityIdentifier("viewer.copy")
+                            CopyLinkButton(url:url,compact:true,glass:true)
                         }
                     }
                 }.frame(maxWidth:560)
@@ -241,7 +250,7 @@ struct PhotoViewer:View {
 
 private struct SavedPhotoInfo:View {
     let resource:Resource
-    let site:Site
+    let preview:PreviewSource
     @Environment(\.dismiss) private var dismiss
     var body:some View {
         NavigationStack {
@@ -255,7 +264,7 @@ private struct SavedPhotoInfo:View {
                     LabeledContent("实况时长",value:String(format:"%.1f s",Double(resource.motionMillis)/1000))
                 }
                 LabeledContent("文件大小"){
-                    FileSizeText(sources:resource.fileComponents,site:site)
+                    PreviewFileSize(source:preview)
                 }
             }.navigationTitle("图片规格").navigationBarTitleDisplayMode(.inline)
             .toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}

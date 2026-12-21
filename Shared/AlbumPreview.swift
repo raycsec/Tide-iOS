@@ -220,6 +220,7 @@ struct PreviewPicture<Content: View>: View {
     @ViewBuilder let content: (UIImage) -> Content
     @State private var bitmap: UIImage?
     @State private var displayed: UUID?
+    @State private var renderedURL: URL?
     @State private var failed = false
     @State private var revision = 0
     @State private var generation = UUID()
@@ -244,18 +245,26 @@ struct PreviewPicture<Content: View>: View {
             let ticket = UUID()
             generation = ticket
             failed = false
-            if displayed != source.item.id { bitmap = nil }
+            if displayed != source.item.id { bitmap = nil; renderedURL = nil }
+            let requestedURL = source.remoteImages.first
             let frame = await source.picture(full: full) { preview in
-                guard !Task.isCancelled, ticket == generation, bitmap == nil else { return }
+                guard !Task.isCancelled, ticket == generation, bitmap == nil || renderedURL != requestedURL else { return }
                 displayed = source.item.id
+                renderedURL = requestedURL
                 bitmap = preview
             }
             guard !Task.isCancelled, ticket == generation else { return }
             generation = UUID()
             if let frame {
                 displayed = source.item.id
+                renderedURL = requestedURL
                 bitmap = frame.image
-            } else { failed = bitmap == nil }
+            } else {
+                // Never pass the previous selection off as the new format
+                // after the specific rendition the user chose has failed.
+                if renderedURL != requestedURL { bitmap = nil }
+                failed = bitmap == nil
+            }
         }
         .onDisappear { generation = UUID() }
     }

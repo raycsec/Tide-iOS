@@ -2,54 +2,48 @@ import XCTest
 
 final class ViewerControls: XCTestCase {
     @MainActor
-    func testAlbumCopyLink() throws {
+    private func open(_ fixture: String) -> XCUIApplication {
         continueAfterFailure = false
-        let app=XCUIApplication()
-        app.launchArguments=["-TideUITest","-GalleryDarkProbe","-AppleLanguages","(zh-Hans)"]
+        let app = XCUIApplication()
+        app.launchArguments = ["-TideUITest", fixture, "-AppleLanguages", "(zh-Hans)"]
         app.launch()
-        let copy=app.buttons["viewer.copy"]
-        XCTAssertTrue(copy.waitForExistence(timeout:45),"No link button for the album-only resource")
-        print("GALLERY-HIT",copy.identifier,copy.label,copy.frame,copy.isHittable)
-        XCTAssertTrue(copy.isHittable)
-        XCTAssertGreaterThanOrEqual(copy.frame.width,51)
-        XCTAssertGreaterThanOrEqual(copy.frame.height,51)
-        XCTAssertFalse(copy.frame.intersects(app.buttons["viewer.quality"].frame))
-        copy.coordinate(withNormalizedOffset:CGVector(dx:0.88,dy:0.5)).tap()
-        let close=app.buttons["viewer.close"]
-        close.coordinate(withNormalizedOffset:CGVector(dx:0.87,dy:0.5)).tap()
-        XCTAssertTrue(close.waitForNonExistence(timeout:15))
+        let tile = app.descendants(matching: .any)["photo.preview.0"]
+        XCTAssertTrue(tile.waitForExistence(timeout: 45), "No photo tile\n" + app.debugDescription)
+        tile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons["viewer.close"].waitForExistence(timeout: 30), app.debugDescription)
+        return app
+    }
+
+    @MainActor @discardableResult
+    private func target(_ name: String, in app: XCUIApplication) throws -> CGRect {
+        let button = app.buttons["viewer." + name]
+        XCTAssertTrue(button.waitForExistence(timeout: 10), name + "\n" + app.debugDescription)
+        let snapshot = try button.snapshot()
+        let frame = snapshot.frame
+        let hittable = button.isHittable
+        print("GALLERY-HIT", snapshot.identifier, snapshot.label, frame, hittable)
+        XCTAssertTrue(hittable, name)
+        XCTAssertGreaterThanOrEqual(frame.width, 51.95, name)
+        XCTAssertGreaterThanOrEqual(frame.height, 51.95, name)
+        return frame
     }
 
     @MainActor
     func testGalleryControls() throws {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["-TideUITest", "-CheckVersions", "-AppleLanguages", "(zh-Hans)"]
-        app.launch()
-        var finished = false
-        defer {
-            if !finished {
-                print("Gallery accessibility tree after failure", app.debugDescription)
-            }
-        }
-        let tile = app.descendants(matching: .any)["photo.preview.0"]
-        XCTAssertTrue(tile.waitForExistence(timeout: 40), "No photo tile")
-        tile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let app = open("-CheckVersions")
         let close = app.buttons["viewer.close"]
         let select = app.buttons["viewer.select"]
         let zoom = app.buttons["viewer.fit"]
         let quality = app.buttons["viewer.quality"]
-        let share = app.buttons["viewer.share"]
-        XCTAssertTrue(close.waitForExistence(timeout: 30))
-        for (button, name) in [(close,"close"), (select,"select"), (zoom,"zoom"), (quality,"specs"), (share,"share")] {
-            XCTAssertTrue(button.waitForExistence(timeout: 10),name)
-            print("GALLERY-HIT",button.identifier,button.label,button.frame,button.isHittable)
-            XCTAssertTrue(button.isHittable, button.identifier)
-            XCTAssertGreaterThanOrEqual(button.frame.size.width, 51, button.identifier)
-            XCTAssertGreaterThanOrEqual(button.frame.size.height, 51, button.identifier)
-        }
-        XCTAssertFalse(zoom.frame.intersects(quality.frame))
-        XCTAssertFalse(quality.frame.intersects(share.frame))
+        let closeRect = try target("close", in: app)
+        let selectRect = try target("select", in: app)
+        let zoomRect = try target("fit", in: app)
+        let specsRect = try target("quality", in: app)
+        let shareRect = try target("share", in: app)
+        XCTAssertFalse(closeRect.intersects(selectRect))
+        XCTAssertFalse(zoomRect.intersects(specsRect))
+        XCTAssertFalse(specsRect.intersects(shareRect))
+
         let initial = select.label
         select.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5)).tap()
         XCTAssertNotEqual(select.label, initial)
@@ -60,12 +54,15 @@ final class ViewerControls: XCTestCase {
         XCTAssertNotEqual(zoom.label, fitLabel)
         zoom.tap()
         XCTAssertEqual(zoom.label, fitLabel)
+
         quality.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5)).tap()
         let done = app.buttons["photo.options.done"]
-        XCTAssertTrue(done.waitForExistence(timeout: 15))
+        XCTAssertTrue(done.waitForExistence(timeout: 15), app.debugDescription)
         let png = app.buttons["photo.version.PNG.720"]
-        XCTAssertTrue(png.waitForExistence(timeout: 10))
-        if !png.isHittable { app.swipeUp() }
+        // In a medium sheet a List only creates its on-screen rows.
+        if !png.waitForExistence(timeout: 5) || !png.isHittable { app.swipeUp() }
+        XCTAssertTrue(png.waitForExistence(timeout: 15), "No PNG option\n" + app.debugDescription)
+        XCTAssertTrue(png.isHittable, app.debugDescription)
         png.tap()
         XCTAssertTrue(done.waitForNonExistence(timeout: 15))
         XCTAssertTrue(quality.label.contains("PNG"), quality.label)
@@ -76,6 +73,25 @@ final class ViewerControls: XCTestCase {
         XCTAssertTrue(done.waitForNonExistence(timeout: 15))
         close.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5)).tap()
         XCTAssertTrue(close.waitForNonExistence(timeout: 15))
-        finished = true
+    }
+
+    @MainActor
+    func testSourceCopyLink() throws {
+        // Navigate via the actual tile, independently of screenshot timing.
+        let app = open("-CheckAlbumLink")
+        let copyRect = try target("copy", in: app)
+        let quality = app.buttons["viewer.quality"]
+        XCTAssertFalse(copyRect.intersects(quality.frame))
+        quality.tap()
+        // The URL cannot load. A successful row requires Photos metadata.
+        let jpeg = app.buttons["photo.version.JPEG.1440"]
+        XCTAssertTrue(jpeg.waitForExistence(timeout: 15), app.debugDescription)
+        let done = app.buttons["photo.options.done"]
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 15))
+        app.buttons["viewer.copy"].coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5)).tap()
+        let close = app.buttons["viewer.close"]
+        close.coordinate(withNormalizedOffset: CGVector(dx: 0.87, dy: 0.5)).tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 15))
     }
 }

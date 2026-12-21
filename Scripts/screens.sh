@@ -89,6 +89,7 @@ shot() {
     -MixedProbe|-PreviewProbe) sleep 6 ;;
   esac
   if [ "$device" = "$DUO" ]; then
+    if [ "$flag" = "-GalleryProbe" ]; then sleep 4; fi
     xcrun simctl io "$device" screenshot --display=3 "out/$name-inner.png" || xcrun simctl io "$device" screenshot --display=primary-1 "out/$name-inner.png"
     xcrun simctl io "$device" screenshot --display=1 "out/$name-outer.png"
   else
@@ -110,11 +111,16 @@ if [ "$mode" = "viewer" ]; then
   install "$PHONE"
   shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
   shot "$PHONE" zh-Hans dark -GalleryDarkProbe GalleryDark
+  if xcrun simctl ui "$PHONE" increase_contrast enabled; then
+    sleep 2
+    xcrun simctl io "$PHONE" screenshot out/GalleryContrast.png
+    xcrun simctl ui "$PHONE" increase_contrast disabled
+  fi
   xcrun simctl terminate "$PHONE" "$bundle" || true
   rc=0
   xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -parallel-testing-enabled NO -only-testing:TideViewerTests/ViewerControls -resultBundlePath build/ViewerControls.xcresult test > build/viewer.log 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
-    tail -200 build/viewer.log
+    tail -500 build/viewer.log
     xcrun simctl io "$PHONE" screenshot out/ViewerFailure.png || true
     xcrun xcresulttool get test-results summary --path build/ViewerControls.xcresult | tee out/Viewer.txt || true
     exit "$rc"
@@ -125,7 +131,7 @@ if [ "$mode" = "viewer" ]; then
     echo 'FAIL: copy button did not write the fixture URL' | tee -a out/Viewer.txt
     exit 1
   fi
-  echo 'PASS: Photos-only dark gallery, copied source link via outer edge' | tee -a out/Viewer.txt
+  echo 'PASS: Photos-only dark gallery, offline JPEG specs and copied source link via outer edge' | tee -a out/Viewer.txt
   xcrun xcresulttool get test-results summary --path build/ViewerControls.xcresult > build/viewer-summary.json
   python3 - <<'PY' | tee -a out/Viewer.txt
 import json
@@ -269,6 +275,7 @@ xcrun simctl shutdown "$DUO" || true
 grep -q 'PASS: WebKit mainland account checks' out/Build.txt
 grep -q 'PASS: partial 2/3, complete 3/3' out/Build.txt
 grep -q 'PASS: ImageIO native versions' out/Build.txt
+grep -q 'PASS: partially inspected versions' out/Build.txt
 grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
 grep -q 'PASS: album-only still' out/Build.txt
 grep -q 'PASS: scrolling joins preview readers' out/Build.txt

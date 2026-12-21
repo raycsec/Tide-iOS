@@ -144,7 +144,7 @@ struct Root:View {
             }
             if args.contains("-GalleryProbe"){selected=sample}
             else if args.contains("-CheckVersions"){selected=SimulatorProbe.photoExample()}
-            else if args.contains("-GalleryDarkProbe"){
+            else if args.contains("-GalleryDarkProbe") || args.contains("-CheckAlbumLink"){
                 do {selected=try await SimulatorProbe.blackAlbumPhoto()}
                 catch {hint=error.localizedDescription}
             }

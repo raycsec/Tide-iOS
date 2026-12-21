@@ -71,12 +71,14 @@ struct Detail:View {
     private func options(_ item:Resource)->PhotoOptions {
         let image=post.images.first{$0.id==item.id} ?? item
         let binding=Binding<URL?>(get:{overrides[image.id]},set:{overrides[image.id]=$0})
-        return PhotoOptions(image:image,site:post.site,preference:preference,choices:versions[image.id] ?? [],choice:binding,loaded:{values in versions[image.id]=values})
+        return PhotoOptions(image:image,site:post.site,source:post.source,preference:preference,choices:versions[image.id] ?? [],choice:binding,loaded:{values in versions[image.id]=values})
     }
     private func measure(_ item:Resource)async{
         guard versions[item.id]==nil else{return}
         let available=await PhotoInspector.inspect(item,site:post.site)
-        if !Task.isCancelled {versions[item.id]=available}
+        // A sheet opened during the probe may have already recovered more
+        // choices. Never overwrite them with a late, partial grid response.
+        if !Task.isCancelled,versions[item.id]==nil {versions[item.id]=available}
     }
     private func inspectVisible(_ item:Resource)async {
         guard versions[item.id]==nil,!Task.isCancelled else{return}

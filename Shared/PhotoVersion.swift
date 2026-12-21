@@ -145,6 +145,18 @@ actor PhotoInspector {
         await shared.collect(urls,site:site,purpose:.visible)
         return await shared.known(urls)
     }
+    /// A background probe is time boxed. Opening the sheet must still offer
+    /// versions which were slow or temporarily unavailable during that probe.
+    static func complete(_ item:Resource, site:Site, known:[PhotoVersion]) async -> [PhotoVersion] {
+        var byURL = [URL:PhotoVersion]()
+        for version in known {byURL[version.url]=version}
+        let missing=item.urls.filter{byURL[$0]==nil}
+        if !missing.isEmpty {
+            await shared.collect(missing,site:site,purpose:.visible,retryUnavailable:true)
+            for version in await shared.known(missing) {byURL[version.url]=version}
+        }
+        return item.urls.compactMap{byURL.removeValue(forKey:$0)}
+    }
     private func known(_ urls:[URL])->[PhotoVersion] {urls.compactMap{results[$0]}}
 
     // Called before the preview is downsampled. Never transfer a CGImageSource
@@ -177,10 +189,11 @@ actor PhotoInspector {
         }
     }
     #endif
-    private func collect(_ urls:[URL],site:Site,purpose:Purpose) async {
+    private func collect(_ urls:[URL],site:Site,purpose:Purpose,retryUnavailable:Bool=false) async {
         guard !Task.isCancelled,!urls.isEmpty else{return}
         let now=ContinuousClock.now
         unavailable=unavailable.filter{$0.value>now}
+        if retryUnavailable {for url in urls {unavailable[url]=nil}}
         let missing=urls.filter{results[$0]==nil && unavailable[$0]==nil}
         guard !missing.isEmpty else{return}
         let (stream,signal)=AsyncStream<Void>.makeStream()
@@ -194,7 +207,10 @@ actor PhotoInspector {
         #endif
         guard !Task.isCancelled else{return}
         let id=UUID()
-        let deadline=now.advanced(by:purpose.budget)
+        // File reads have no network round trip. A cold ImageIO start may
+        // be delayed by system load. Keep the short download budget intact.
+        let localRead = purpose == .visible && missing.allSatisfy(\.isFileURL)
+        let deadline=now.advanced(by:localRead ? .seconds(8):purpose.budget)
         guard deadline>ContinuousClock.now else{return}
         let timer=Task {
             do {try await Task.sleep(until:deadline,clock:.continuous)}catch{return}
@@ -220,7 +236,8 @@ actor PhotoInspector {
                 guard flights.count<concurrent else{break}
                 if flights[url] != nil {continue}
                 let ticket=UUID(),network=session
-                let task=Task.detached(priority:.utility){[weak self] in
+                let priority:TaskPriority = request.purpose == .warm ? .utility:.userInitiated
+                let task=Task.detached(priority:priority){[weak self] in
                     let value=await Self.read(url,site:request.site,network:network)
                     guard !Task.isCancelled else{return}
                     await self?.finished(url,ticket:ticket,value:value)

@@ -73,10 +73,17 @@ import WebKit
             try fm.copyItem(at:original,to:record.primary)
             try await Library.add(record)
         }
-        guard let frame=await source.localFrame(pixels:320),frame.origin == .photos else{
-            throw Problem("Missing black album-only photo")
+        guard let saved=await source.soleSavedPhoto(), saved.version.url==url,
+              saved.version.w==1440,saved.version.h==810,saved.version.format=="JPEG" else{
+            throw Problem("Missing saved image specifications")
         }
-        return post
+        // On a freshly booted simulator Photos may be indexing the new
+        // asset. Never show this fixture unless it came from the library.
+        for _ in 0..<4 {
+            if let frame=await source.localFrame(pixels:320),frame.origin == .photos {return post}
+            try await Task.sleep(for:.milliseconds(200))
+        }
+        throw Problem("Missing black album-only photo")
     }
     static func photoExample()->Post {
         var post=example()
@@ -123,7 +130,17 @@ import WebKit
         ]
         let failed=checks.filter{!$0.1}.map{$0.0}
         guard failed.isEmpty else{return detail+"\nFAIL: ImageIO "+failed.joined(separator:", ")}
-        return detail+"\nPASS: ImageIO native versions, AUTO, preferred format, fallback, batch and manual selection"
+        let recoveryURL=URL.temporaryDirectory.appendingPathComponent("late-\(UUID().uuidString).bin")
+        let pending=Resource(kind:.image,urls:[item.urls[0],recoveryURL,item.urls[2]])
+        let before=await PhotoInspector.inspect(pending,site:.web)
+        guard before.map(\.url)==[item.urls[0],item.urls[2]] else{return detail+"\nFAIL: expected two initial variants"}
+        do {try FileManager.default.copyItem(at:item.urls[1],to:recoveryURL)}
+        catch {return detail+"\nFAIL: staging late variant"}
+        defer {try? FileManager.default.removeItem(at:recoveryURL)}
+        let after=await PhotoInspector.complete(pending,site:.web,known:before)
+        guard after.map(\.url)==pending.urls,after[1].format=="PNG",after[1].w==720,
+              after[0]==before[0],after[2]==before[1] else{return detail+"\nFAIL: partial metadata recovery"}
+        return detail+"\nPASS: ImageIO native versions, AUTO, preferred format, fallback, batch and manual selection\nPASS: partially inspected versions restored a late PNG without losing the other choices"
     }
     static func run() async {
         let remote=URL(string:"https://raw.githubusercontent.com/github/explore/main/topics/swift/swift.png")!

@@ -96,8 +96,21 @@ extension PreviewSource {
     struct Info {
         var size:String
         var format:String? = nil
+        var width:Int = 0
+        var height:Int = 0
     }
-    func displayInfo() async -> Info {
+    // A single already-saved version needs no network inspection, even
+    // when its original CDN URL is expired. Do not alter the download choice.
+    func soleSavedPhoto() async -> (version:PhotoVersion,size:String)? {
+        guard item.kind != .video,item.urls.count==1,let url=item.urls.first,!url.isFileURL else{return nil}
+        let info=await displayInfo(localOnly:true)
+        guard !Task.isCancelled,let format=info.format,!format.isEmpty else{return nil}
+        let w=info.width>0 ? info.width:item.w
+        let h=info.height>0 ? info.height:item.h
+        guard w>0,h>0 else{return nil}
+        return (PhotoVersion(url:url,format:format,w:w,h:h,bytes:nil),info.size)
+    }
+    func displayInfo(localOnly:Bool=false) async -> Info {
         let local=await match()
         let unknown=Info(size:tr("未知"))
         guard !Task.isCancelled else{return unknown}
@@ -112,7 +125,8 @@ extension PreviewSource {
                 let sizes=parts.compactMap{$0.dataSize}
                 if !sizes.isEmpty,sizes.count==parts.count {
                     let n=sizes.reduce(Int64(0)){$0+Int64($1)}
-                    if n>0 {return Info(size:ByteCountFormatter.string(fromByteCount:n,countStyle:.file),format:format)}
+                    if n>0 {return Info(size:ByteCountFormatter.string(fromByteCount:n,countStyle:.file),format:format,
+                                        width:asset.pixelWidth,height:asset.pixelHeight)}
                 }
             }
         }
@@ -125,7 +139,10 @@ extension PreviewSource {
                 return Info(size:result,format:format)
             }
         }
-        if local.asset != nil {return Info(size:unknown.size,format:format)}
+        if let asset=local.asset {
+            return Info(size:unknown.size,format:format,width:asset.pixelWidth,height:asset.pixelHeight)
+        }
+        guard !localOnly else{return unknown}
         do{try await Task.sleep(for:.milliseconds(140))}catch{return unknown}
         return Info(size:await MediaSize.total(item.fileComponents,site:site))
     }

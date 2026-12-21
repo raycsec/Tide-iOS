@@ -65,7 +65,7 @@ jobs:
 
   ipad:
     runs-on: xcode-27
-    timeout-minutes: 38
+    timeout-minutes: 46
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     steps:
@@ -81,7 +81,7 @@ jobs:
           path: out/Pad*.png
           retention-days: 14
       - name: Verify gallery controls on iPhone
-        timeout-minutes: 19
+        timeout-minutes: 25
         run: bash Scripts/screens.sh viewer
       - uses: actions/upload-artifact@v6
         if: always() && hashFiles('out/Gallery*.png', 'out/Viewer*.png', 'out/Viewer.txt') != ''
