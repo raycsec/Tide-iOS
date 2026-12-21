@@ -55,6 +55,8 @@ jobs:
             out/Logs.png
             out/LogDetail.png
             out/LogEvent.png
+            out/TaskLog.png
+            out/TaskTiming.png
             out/DiagnosticsSample.zip
             out/BackgroundSample.zip
             out/WebGallery.png

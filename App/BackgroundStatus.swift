@@ -55,6 +55,25 @@ struct BackgroundReport:Codable,Equatable {
 
     func start(){
         guard observers.isEmpty else{return}
+        // Only restored work gets an event. A new PID proves a process
+        // boundary, not a crash. The next inventory reports what iOS holds.
+        if DiagnosticLog.isEnabled {
+            let restored=Transfers.shared.rows.filter(\.active)
+            for item in restored {
+                let state=UIApplication.shared.applicationState
+                var info=item.traceFields
+                info["operation"]="background.task.restored"
+                info["app_state"]=state == .background ? "background":state == .active ? "active":"inactive"
+                info["session"]=item.session==Space.shareID ? "share":"app"
+                info["session_tasks"]=String(item.taskIDs?.count ?? 0)
+                info["companion_pending"]=String(item.companion?.pending == true)
+                if let last=item.lastProgressAt {
+                    info["since_progress_ms"]=String(max(0,Int(exactly:(-last.timeIntervalSinceNow*1000).rounded()) ?? 0))
+                }
+                DiagnosticLog.record(.operation,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,
+                                     elapsedMS:item.elapsedMS,count:restored.count,trace:item.traceID,fields:info)
+            }
+        }
         let notifications=NotificationCenter.default
         notifications.publisher(for:UIApplication.didEnterBackgroundNotification).sink { [weak self] _ in
             self?.begin()

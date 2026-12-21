@@ -273,6 +273,16 @@ import UIKit
         defer { observation.cancel(); zeroCheck?.cancel() }
         try Data(id.uuidString.utf8).write(to: folder.appendingPathComponent("started"), options: .atomic)
         snapshot("start", folder: folder, session: session, row: initial)
+        if cold {
+            // The host's simctl launch may take seconds. Switch directly
+            // after enqueue, even before the first socket has connected.
+            // The sole permitted destination is this round's loopback page.
+            let page = address.appendingPathExtension("foreground")
+            app.open(page, options: [:], completionHandler: { ok in
+                let marker = folder.appendingPathComponent(ok ? "browser-opened" : "browser-failed")
+                try? Data().write(to: marker, options: .atomic)
+            })
+        }
         var enteredAt: TimeInterval?
         var checkpoints = [2, 10, 25, 50]
         var observedReturn = false

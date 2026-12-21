@@ -162,8 +162,39 @@ extension Transfers {
         if let restored=requestTraces.object(forKey:task) {return restored}
         let trace=TransferTrace(item,task:task,stage:"download.restored",part:segment(task))
         requestTraces.setObject(trace,forKey:task)
+        // Reattaching to a daemon-owned task is not a second HTTP submission.
+        trace.log(.operation,task:task,more:["operation":"background.delegate.reattached"])
         return trace
     }
+    // Missing associations should remain diagnosable after a process change.
+    // A stale delegate must never be used to mutate a different download.
+    func unmatchedCallback(_ task:URLSessionTask,in channel:URLSession,stage:String,error:Error?=nil) {
+        guard DiagnosticLog.isEnabled else{return}
+        let name=channel.configuration.identifier ?? Space.own
+        let generation=task.taskDescription.flatMap{UUID(uuidString:String($0.prefix(36)))}
+        let item=generation.flatMap{generation in rows.first{
+            $0.session==name && ($0.generation==generation || $0.companion?.generation==generation)
+        }}
+        var details=error.map{RequestTrace.error($0)} ?? [:]
+        if let request=task.originalRequest {
+            details.merge(RequestTrace.http(request,task.response)){$1}
+        }
+        details["operation"]="background.delegate.unmatched"
+        details["stage"]=stage
+        details["reason"]=sessions[name] !== channel ? "superseded_session":
+            generation==nil ? "unidentified_task":item==nil ? "missing_generation":"inactive_or_replaced_task"
+        details["session"]=name==Space.shareID ? "share":"app"
+        details["task_id"]=String(task.taskIdentifier)
+        if let generation {
+            let key=RequestTrace.short(generation)
+            details["generation_id"]=key
+            details["request_id"]=key+"-"+String(task.taskIdentifier)
+        }
+        let cancelled=(error as? URLError)?.code == .cancelled
+        DiagnosticLog.record(cancelled ? .operation:.operationError,task:item?.id,
+            code:error.map{($0 as NSError).code},trace:item?.traceID,fields:details)
+    }
+
     func urlSession(_ session:URLSession,task:URLSessionTask,didFinishCollecting metrics:URLSessionTaskMetrics) {
         guard DiagnosticLog.isEnabled else{return}
         let trace=requestTraces.object(forKey:task) ?? row(task,in:session).flatMap{requestTrace(task,for:$0)}

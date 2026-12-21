@@ -192,7 +192,7 @@ struct Root:View {
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
             else if args.contains("-DownloadProbe") || args.contains("-BatchProbe"){tab=1}
-            else if args.contains("-QueuePauseProbe"){tab=1}
+            else if args.contains("-QueuePauseProbe") || args.contains("-TaskLogProbe"){tab=1}
             else if args.contains("-DetailProbe"){tab=2}
             else if args.contains("-URLProbe"){await SimulatorProbe.run()}
         }

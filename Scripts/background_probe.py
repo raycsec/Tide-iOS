@@ -82,6 +82,7 @@ class Series:
         data = Path(simctl("get_app_container", device, bundle, "data"))
         if not data.is_absolute() or not (data / "Documents").is_dir():
             raise RuntimeError("Simulator data container unavailable")
+        self.data = data
         self.token = str(uuid.uuid4()).upper()
         self.root = data / "Documents" / ("BackgroundSeries-" + self.token)
         self.root.mkdir(mode=0o700)
@@ -111,6 +112,56 @@ class Series:
             raise RuntimeError("The simulator app restarted during the series")
         self.pid = accepted
         self.ready = True
+
+
+def observe_replacement(series, folder, case):
+    """Record recovery evidence after a PID change. Never convert it into a pass."""
+    task = str(uuid.UUID((folder / "started").read_text().strip())).upper()
+    nonce = str(uuid.UUID(folder.name)).upper()
+    # These are simulator-generated resources. Never print task titles,
+    # response messages, user paths or any URL.
+    locations = [series.data / "Library" / "Application Support" / "Transfers" / task]
+    if not locations[0].is_dir():
+        try:
+            base = Path(simctl("get_app_container", series.device, series.bundle, "group.app.raysec.tide"))
+            if base.is_absolute():
+                locations.append(base / "Transfers" / task)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            pass
+    last = None
+    deadline = time.monotonic() + 18
+    while time.monotonic() < deadline:
+        for directory in locations:
+            state = directory / "task.json"
+            if not state.is_file() or state.is_symlink() or state.stat().st_size > 512_000:
+                continue
+            obj = json.loads(state.read_bytes())
+            if obj.get("id") != task or not re.fullmatch("http://127[.]0[.]0[.]1:[0-9]+/" + nonce + "[.]jpg",
+                                                        str(obj.get("source", ""))):
+                continue
+            phases = {"等待": "waiting", "下载中": "running", "已暂停": "paused", "处理中": "processing",
+                      "已完成": "finished", "失败": "failed", "已取消": "cancelled"}
+            phase = phases.get(obj.get("phase"), "unknown")
+            sample = {"phase": phase, "case": case}
+            for key in ("attempt", "handoffs", "receivedBytes", "responseIssueCode"):
+                if type(obj.get(key)) is int:
+                    sample[key] = obj[key]
+            for src, dst in (("source.jpg", "image.jpg"), ("motion.mp4", "motion.mp4")):
+                if not (folder / src).exists():
+                    continue
+                file = directory / dst
+                sample[dst] = (file.is_file() and not file.is_symlink()
+                               and file.stat().st_size == (folder / src).stat().st_size
+                               and hashlib.sha256(file.read_bytes()).digest() ==
+                               hashlib.sha256((folder / src).read_bytes()).digest())
+            if sample != last:
+                print("Replacement process recovery:", json.dumps(sample, sort_keys=True), flush=True)
+                last = sample
+            if phase in ("finished", "failed", "cancelled", "paused"):
+                return
+        time.sleep(0.25)
+    if last is None:
+        print("Replacement process: no matching fixture state found", flush=True)
 
 
 def run(series, case):
@@ -143,7 +194,17 @@ def run(series, case):
         callbacks = [name for name in ("received", "processing", "completed", "persisted")
                      if (folder / (name + "-in-background")).exists()]
         print(f"Probe {case} ({stage}) GETs={requests}, callbacks={callbacks}, {timing}", flush=True)
-        markers = [name for name in ("foreground", "active-again", "checking-pair", "verified", "cleaned")
+        marker = folder / "accepted"
+        if marker.is_file():
+            pid = marker.read_text().strip()
+            if re.fullmatch("[1-9][0-9]{0,7}", pid):
+                try:
+                    status = subprocess.run(["ps", "-p", pid, "-o", "state=,rss=,pcpu="],
+                                            text=True, capture_output=True, timeout=2)
+                    print("  process state / RSS KiB / CPU %:", status.stdout.strip()[:80] or "gone", flush=True)
+                except (OSError, subprocess.TimeoutExpired):
+                    print("  no process sample", flush=True)
+        markers = [name for name in ("browser-opened", "browser-failed", "foreground", "active-again", "checking-pair", "verified", "cleaned")
                    if (folder / name).is_file()]
         status = folder / "last-state"
         print("  lifecycle:", markers, "last state:", status.read_text()[:64] if status.is_file() else "pending", flush=True)
@@ -219,6 +280,16 @@ def run(series, case):
             pass
 
         def do_GET(self):
+            if cold and self.path == f"/{nonce}.jpg.foreground":
+                stamp("browser-page")
+                body = b"<!doctype html><title>Background probe</title>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             name = routes.get(self.path)
             if name is None:
                 self.send_error(404)
@@ -311,12 +382,27 @@ def run(series, case):
                 # background-response deadlines are independent of this setup.
                 wait(lambda: all(event.is_set() for event in prefix.values()) and (folder / "started").exists(),
                      120, "foreground requests for " + ", ".join(prefix), until=preparing)
-            if (folder / "background").exists():
+            if not cold and (folder / "background").exists():
                 raise RuntimeError("The app left the foreground before all requests started")
             stamp("ready")
             # simctl may return well after didEnterBackground. Gate the
             # server on the app's lifecycle event, not the host tool's exit.
-            safari = switch.submit(simctl, "launch", device, "com.apple.mobilesafari")
+            def open_browser():
+                if cold:
+                    # The app requests Safari immediately after persisting
+                    # the start marker. No response leaves the server until
+                    # the same task is observed in the background at zero.
+                    until = time.monotonic() + 5
+                    while time.monotonic() < until:
+                        if (folder / "background").exists():
+                            return
+                        if (folder / "browser-failed").exists():
+                            break
+                        time.sleep(0.05)
+                    stamp("browser-fallback")
+                return simctl("launch", device, "com.apple.mobilesafari")
+
+            safari = switch.submit(open_browser)
 
             def transitioned():
                 if safari.done():
@@ -370,6 +456,10 @@ def run(series, case):
             print(f"Simulator reactivation command: {time.monotonic() - origin - stamps['return']:.1f}s", flush=True)
             returned_pid = launch_output.rpartition(":")[2].strip()
             if returned_pid.isdecimal() and returned_pid != (folder / "accepted").read_text().strip():
+                try:
+                    observe_replacement(series, folder, case)
+                except (ValueError, OSError, TypeError) as exc:
+                    print("Cannot sample replacement:", type(exc).__name__, flush=True)
                 raise RuntimeError("The simulator replaced the original Tide process on return")
             stamp("activation-command-complete")
             wait(lambda: (folder / "foreground").exists() and (folder / "verified").exists()

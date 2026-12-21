@@ -35,6 +35,16 @@ class DiagnoseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if ok else 2, result.stderr)
         return [json.loads(s) for s in result.stdout.splitlines()]
 
+    def test_short_and_extended_id(self):
+        first = event(1, "11:00:01", transfer_id="ABCDEF0123456789")
+        second = event(2, "11:00:02", transfer_id="ABCDEF0199999999")
+        for row in (first, second):
+            row["task"] = "ABCDEF01"
+        self.package([first, second])
+        self.assertEqual(self.query("--task", "abcdef01"), [first, second])
+        self.assertEqual(self.query("--task", "abcdef0123456789"), [first])
+        self.assertEqual(self.query("--task", "ABCDEF0199999999"), [second])
+
     def test_context_uses_the_affected_process(self):
         before = event(1, "15:01:00")
         after = event(2, "15:02:13")

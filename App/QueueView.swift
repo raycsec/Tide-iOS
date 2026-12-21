@@ -22,6 +22,8 @@ struct QueueView:View {
     @State private var listWidth:CGFloat=0
     @State private var completed=[Transfer]()
     @State private var current:Transfer?
+    private struct TaskLog:Identifiable {let id:String}
+    @State private var logItem:TaskLog?
     @State private var sharing:ShareFiles?
     @State private var decision:QueueDecision?
     @State private var notice:String?
@@ -64,12 +66,31 @@ struct QueueView:View {
                 .disabled(busy)
                 .overlay {if busy {status}}
                 .onChange(of:recordStamp,initial:true){_,_ in refresh()}
+                #if DEBUG && targetEnvironment(simulator)
+                .task {
+                    let args=ProcessInfo.processInfo.arguments
+                    if args.contains("-TideUITest") && args.contains("-TaskLogProbe") {
+                        let rows=await DiagnosticLog.matching(package:nil,limit:1){$0.event == .httpFailure && $0.code==503}
+                        if let key=rows.first?.fields?["transfer_id"] {logItem=TaskLog(id:key)}
+                    }
+                }
+                #endif
                 .onChange(of:search){_,_ in pruneSelection()}
                 .sheet(item:$current){t in
                     NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})}
                         .mediaPage(in:windowWidth)
                 }
                 .sheet(item:$sharing){selection in SystemShare(selection:selection)}
+                .sheet(item:$logItem){item in
+                    NavigationStack {
+                        DiagnosticDetailView(taskKey:item.id)
+                            .toolbar {
+                                ToolbarItem(placement:.cancellationAction){
+                                    Button("关闭",systemImage:"xmark"){logItem=nil}
+                                }
+                            }
+                    }.mediaPage(in:windowWidth)
+                }
                 .alert(notice ?? "",isPresented:Binding(get:{notice != nil},set:{if !$0 {notice=nil}})){
                     Button("完成",role:.cancel){}
                 }
@@ -80,7 +101,7 @@ struct QueueView:View {
                 } message:{value in
                     if case .remove = value {Text("保留相册和历史记录。")}
                 }
-        }.tabRoot(current==nil && !selecting)
+        }.tabRoot(current==nil && logItem==nil && !selecting)
     }
 
     private var runningRows:[Transfer] {
@@ -302,6 +323,9 @@ struct QueueView:View {
     }
     private func itemMenu(_ item:Transfer)->some View {
         Menu {
+            Button("任务日志",systemImage:"doc.text.magnifyingglass"){
+                logItem=TaskLog(id:RequestTrace.short(item.id))
+            }
             if let u=item.asset.urls.first {Button("复制链接",systemImage:"link"){UIPasteboard.general.string=u.absoluteString}}
             if item.canPause {
                 Button("暂停下载",systemImage:"pause.fill"){center.pause(item)}
@@ -327,7 +351,7 @@ struct QueueView:View {
                 Button("删除本地记录",systemImage:"trash",role:.destructive){decision = .remove([item])}
             }
         } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44).contentShape(.rect)}
-            .disabled(item.phase == .processing)
+
     }
 
     private func refresh(){

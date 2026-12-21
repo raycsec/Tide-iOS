@@ -76,8 +76,11 @@ def selected(logs, args):
         fields = e.get("fields", {})
         if args.trace and e.get("trace") != args.trace:
             continue
-        if args.task and e.get("task") != args.task:
-            continue
+        if args.task:
+            target = args.task.upper()
+            present = fields.get("transfer_id") if len(target) > 8 else e.get("task")
+            if (present or "").upper() != target:
+                continue
         if args.request and fields.get("request_id") != args.request:
             continue
         if args.generation and fields.get("generation_id") != args.generation:
@@ -94,9 +97,9 @@ def describe(event):
     for name in ("trace", "task", "attempt", "code", "bytes", "elapsed_ms", "report"):
         if name in event:
             parts.append(f"{name}={event[name]}")
-    keys = ("request_id", "generation_id", "submission", "retry_source", "transaction", "transactions",
+    keys = ("transfer_id", "request_id", "generation_id", "submission", "retry_source", "transaction", "transactions",
             "operation", "stage", "part", "method", "host", "route", "status", "final.host", "final.route",
-            "landing", "server.error_code", "request_sent", "response_started", "protocol", "retry_gap_ms",
+            "landing", "server.error_code", "request_sent", "response_started", "protocol", "retry_gap_ms", "before_request_ms", "download_ms", "dns_ms", "connect_ms", "tls_ms",
             "range", "server.code", "server.message", "server.msg", "result", "previous_error", "failure",
             "error.domain", "error.code",
             "error.message", "cause1.domain", "cause1.code", "reason", "backoff_ms", "ttfb_ms",

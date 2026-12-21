@@ -85,9 +85,17 @@ extension Transfers {
             // Let cold-start delegate delivery catch up. Never infer an orphan
             // from a single list or a temporary change in task state.
             try? await Task.sleep(for:.milliseconds(afterLaunch ? 1600:120))
-            guard sessions[name] === channel,let first=await inventory(channel,items:snapshot) else{return}
+            guard sessions[name] === channel else{return}
+            guard let first=await inventory(channel,items:snapshot) else{
+                recordUnknownInventory(snapshot,pass:1,afterLaunch:afterLaunch)
+                return
+            }
             try? await Task.sleep(for:.milliseconds(afterLaunch ? 600:240))
-            guard let second=await inventory(channel,items:snapshot),sessions[name] === channel else{return}
+            guard let second=await inventory(channel,items:snapshot) else{
+                recordUnknownInventory(snapshot,pass:2,afterLaunch:afterLaunch)
+                return
+            }
+            guard sessions[name] === channel else{return}
             let held=first.union(second)
             for old in snapshot {
                 guard let item=rows.first(where:{$0.id==old.id && $0.generation==old.generation && $0.session==name}),
@@ -100,7 +108,7 @@ extension Transfers {
                 let missing=TransferRecovery.missing(in:item,held:held)
                 if !missing.isEmpty {repair(item,missing:missing)}
                 else if !TransferRecovery.missing(in:item,held:second).isEmpty {drift=true}
-                if (item.receivedBytes ?? 0)==0 || !missing.isEmpty {
+                if afterLaunch || (item.receivedBytes ?? 0)==0 || !missing.isEmpty {
                     RequestTrace.action("background.inventory",trace:item.traceID,task:item.id,values:[
                         "generation_id":RequestTrace.short(item.generation),
                         "known":String(item.taskIDs?.count ?? 0),"missing":String(missing.count),
@@ -110,6 +118,16 @@ extension Transfers {
                     ])
                 }
             }
+        }
+    }
+
+    private func recordUnknownInventory(_ snapshot:[Transfer],pass:Int,afterLaunch:Bool) {
+        guard DiagnosticLog.isEnabled else{return}
+        for item in snapshot {
+            RequestTrace.action("background.inventory.inconclusive",trace:item.traceID,task:item.id,values:[
+                "reason":"unidentified_system_task","snapshot":String(pass),"after_launch":String(afterLaunch),
+                "generation_id":RequestTrace.short(item.generation),"action":"keep_existing_tasks"
+            ])
         }
     }
 

@@ -626,3 +626,11 @@
 "查看前后操作" = "View surrounding events";
 "包含事件前 60 秒和后 10 秒。系统报告按实际发生时段查找。" = "Includes 60 seconds before and 10 seconds after the incident. System reports use the original incident interval.";
 "操作失败" = "Operation failed";
+"内存超限终止" = "Memory limit termination";
+"任务日志" = "Task Log";
+"本机没有此任务的日志" = "No log for this task on this device";
+"当前筛选" = "Current filter";
+"请求前" = "Before request";
+"等待首字节" = "Time to first byte";
+"接收响应" = "Receiving response";
+"网络耗时明细" = "Network Timing";

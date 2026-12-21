@@ -54,7 +54,7 @@ shot() {
   if [ "$flag" = "-GalleryProbe" ] || [ "$flag" = "-GalleryDarkProbe" ] || [ "$flag" = "-GalleryPagesProbe" ]; then
     marker="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents/gallery-ready"
     rm -f "$marker"
-  elif [ "$flag" = "-LogDetailProbe" ]; then
+  elif [ "$flag" = "-LogDetailProbe" ] || [ "$flag" = "-TaskLogProbe" ]; then
     marker="$data/Documents/log-detail-ready"
     rm -f "$marker" "$data/Documents/openLogEvent"
   fi
@@ -210,6 +210,16 @@ shot "$PHONE" zh-Hans light -LogDetailProbe LogDetail
 touch "$data/Documents/openLogEvent"
 sleep 3
 xcrun simctl io "$PHONE" screenshot out/LogEvent.png
+shot "$PHONE" zh-Hans dark -TaskLogProbe TaskLog
+touch "$data/Documents/openLogEvent"
+for t in $(seq 1 18); do if [ -f "$data/Documents/task-timing-ready" ]; then break; fi; sleep 1; done
+if [ -f "$data/Documents/task-timing-ready" ]; then
+  echo 'PASS: scoped task inspector linked HTTP 503 and the matching URLSession timing record' | tee -a out/Build.txt
+else
+  echo 'No matching URLSession timing record in scoped task inspector' | tee -a out/Build.txt
+fi
+sleep 2
+xcrun simctl io "$PHONE" screenshot out/TaskTiming.png
 if [ "$mode" = "transport" ]; then
   printf '%s' "$background_status" > build/background-status
   exit 0

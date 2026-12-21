@@ -343,6 +343,10 @@ import WebKit
               let failure=entries.first(where:{$0.event == .failed && $0.task==shortID && $0.code == -1001}),
               failure.attempt==2,failure.elapsedMS==3025,failure.fields?["cause1.code"]=="60"
         else {throw Problem("Recorded timing or failure code missing")}
+        let fullKey=RequestTrace.short(live.id)
+        let collision=shortID+(fullKey.hasSuffix("12345678") ? "ABCD1234":"12345678")
+        guard failure.matchesTask(fullKey),failure.matchesTask(shortID),!failure.matchesTask(collision),
+              failure.fields?["transfer_id"]==fullKey else{throw Problem("Task filter matched a colliding short ID")}
         let text=DiagnosticLog.report(entries)
         let uuid=#"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"#
         guard text.contains("-1001"),text.contains("#"+shortID),
@@ -366,7 +370,10 @@ import WebKit
         DiagnosticLog.record(.queued,task:movie.id,trace:trace)
         let selected=RequestTrace.short(trace)
         let both=await DiagnosticLog.matching(package:nil,limit:100){$0.trace==selected}
-        guard both.count==3,both.first?.event == .queued,both.last?.event == .firstByte
+        let indexed=await DiagnosticLog.matching(package:nil,limit:100,lookup:DiagnosticLookup(trace:selected)){$0.trace==selected}
+        let related=await DiagnosticLog.matching(package:nil,limit:100,lookup:DiagnosticLookup(task:fullKey)){$0.matchesTask(fullKey)}
+        guard indexed.map(\.id)==both.map(\.id),related.contains(where:{$0.id==failure.id}),
+              both.count==3,both.first?.event == .queued,both.last?.event == .firstByte
         else {throw Problem("Cross-package trace filter failed")}
         let sampleURL=URL(string:"https://api.example.org/api/OMIT?token=OMIT")!
         guard let api=HTTPURLResponse(url:sampleURL,statusCode:200,httpVersion:"1.1",
@@ -388,6 +395,19 @@ import WebKit
               landing.fields?["server.error_code"]=="300031",landing.fields?["server.message"]=="当前笔记暂时无法浏览",
               !landing.technical.contains("OMIT") else{throw Problem("HTML error landing under HTTP 200")}
         let known=Set(firstList.map(\.id))
+        let reportID=UUID()
+        let raw=Data(#"{"binaryUUID":"12345678-ABCD-1234-ABCD-123456789ABC","offsetIntoBinaryTextSegment":404,"cookie":"OMIT"}"#.utf8)
+        let safe=try DiagnosticPayload.sanitize(raw)
+        DiagnosticLog.record(.memoryException,trace:reportID,fields:[
+            "producer":"SimulatorFixture","reason":"memory_limit"],systemReport:safe)
+        let memory=await DiagnosticLog.matching(package:nil,limit:1){$0.trace==RequestTrace.short(reportID)}
+        guard let exception=memory.first,exception.event == .memoryException,exception.category=="system",
+              exception.event.isProblem,exception.hasReport,exception.priority==6,
+              safe.range(of:Data("OMIT".utf8))==nil,
+              safe.range(of:Data("offsetIntoBinaryTextSegment".utf8)) != nil,
+              let archive=try? DiagnosticArchive.package(name:"Tide.txt",entries:memory),
+              archive.range(of:Data(exception.reportName.utf8)) != nil,
+              archive.range(of:safe) != nil else{throw Problem("Memory diagnosis was not retained")}
         let secondList=await DiagnosticLog.packages()
         guard let second=secondList.first(where:{!known.contains($0.id)}),
               await DiagnosticLog.removePackage(first.id) else {throw Problem("Package rotation or deletion failed")}
@@ -402,7 +422,7 @@ import WebKit
         let after=await DiagnosticLog.packages()
         let preserved=try originals.map{try Data(contentsOf:$0)}
         guard after.isEmpty,before==preserved else {throw Problem("Cache cleanup left logs or changed downloads or history")}
-        return "PASS: diagnostic log records, opt-out, package deletion, redacted TXT in ZIP and cache cleanup preserving history and media\nPASS: cross-package trace lookup, NSError causes, HTTP 200 API rejection and credential redaction\nPASS: HTTP 200 to HTML error landing, platform code and allowlisted hint without redirect tokens"
+        return "PASS: diagnostic log records, opt-out, package deletion, redacted TXT in ZIP and cache cleanup preserving history and media\nPASS: cross-package trace lookup, NSError causes, HTTP 200 API rejection and credential redaction\nPASS: HTTP 200 to HTML error landing, platform code and allowlisted hint without redirect tokens\nPASS: task collision filter and redacted synthetic memory exception archive"
     }
     private static func firstByteFixture()throws->String {
         let url=URL(string:"https://example.org/large.mp4")!

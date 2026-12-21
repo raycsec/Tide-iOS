@@ -2,6 +2,12 @@
 
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
+## 1.7.7
+
+- 从「下载 → … → 任务日志」直接跨包查看任务。短编号相同时，新记录会额外核对 16 位 transfer_id。可只导出当前筛选命中的事件。事件详情在系统返回指标时列出发出请求前、等待首字节和接收响应的耗时。
+- 新进程读取未完成的队列会留下 background.task.restored。系统任务重新交给应用时记录 background.delegate.reattached。两次任务清单都未发现任务才尝试修复，清单含未知任务时记录 background.inventory.inconclusive。进程号变化本身不能证明发生了崩溃。
+- 新增内存超限终止报告，保留系统送达的调用栈和二进制标识。内存警告、内存超限终止和其他崩溃分别记录。系统生成或送达报告前，应用只能提供已有的过程记录。
+
 ## 1.7.6
 
 - 纯文本里的 event_prefix 可直接用于 --context。JSONL 保留完整 event_id。

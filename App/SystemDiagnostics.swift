@@ -38,7 +38,14 @@ enum SystemDiagnostics {
         case .cpuException:event = .cpuException
         case .diskWriteException:event = .diskException
         case .appLaunch:event = .launchDiagnostic
-        @unknown default:return
+        case .memoryException:
+            event = .memoryException
+            info["reason"]="memory_limit"
+        @unknown default:
+            // Keep the encoded stack of a future OS report without
+            // guessing its severity or discarding the entire delivery.
+            event = .systemDiagnostic
+            info["unclassified"]="true"
         }
         let encoder=JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

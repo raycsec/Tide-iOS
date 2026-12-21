@@ -6,7 +6,7 @@ enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
     case continued, expired, backgroundDenied, transportReplay, prepare, prepared, resolve, resolveFailed
     case resolved, resolveRetry, resolveCancelled, resolveWarning, operation, operationError, lookup
     case request, response, httpFailure, apiFailure, transportError, metrics, decodingError, selection, saved
-    case crash, hang, cpuException, diskException, launchDiagnostic, memoryWarning
+    case crash, hang, cpuException, diskException, launchDiagnostic, memoryWarning, memoryException, systemDiagnostic
 
     var label:String {
         switch self {
@@ -56,12 +56,14 @@ enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
         case .diskException:return tr("磁盘写入异常")
         case .launchDiagnostic:return tr("启动诊断")
         case .memoryWarning:return tr("内存警告")
+        case .memoryException:return tr("内存超限终止")
+        case .systemDiagnostic:return tr("系统诊断")
         }
     }
     var isProblem:Bool {
         switch self {
         case .operationError,.retry,.recovery,.backgroundDenied,.transportReplay,.failed,.albumFailed,.expired,.resolveFailed,.resolveRetry,.resolveWarning,
-             .httpFailure,.apiFailure,.transportError,.decodingError,.crash,.hang,.cpuException,.diskException,.memoryWarning:return true
+             .httpFailure,.apiFailure,.transportError,.decodingError,.crash,.hang,.cpuException,.diskException,.memoryException,.memoryWarning:return true
         default:return false
         }
     }
@@ -141,7 +143,7 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
     }
     var category:String {
         switch event {
-        case .crash,.hang,.cpuException,.diskException,.launchDiagnostic,.memoryWarning:return "system"
+        case .crash,.hang,.cpuException,.diskException,.launchDiagnostic,.memoryWarning,.memoryException,.systemDiagnostic:return "system"
         case .resolve,.resolved,.resolveFailed,.resolveRetry,.resolveCancelled,.resolveWarning:return "parse"
         case .request,.response,.httpFailure,.apiFailure,.transportError,.transportReplay,.metrics,.decodingError:return "http"
         case .foreground,.background,.operation,.operationError,.lookup,.selection:return "action"
@@ -150,7 +152,7 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
     }
     var priority:Int {
         switch event {
-        case .crash,.hang,.cpuException,.diskException:return 6
+        case .crash,.hang,.cpuException,.diskException,.memoryException:return 6
         case .resolveFailed,.failed,.operationError,.albumFailed,.transportError,.httpFailure,.apiFailure,.decodingError:return 5
         case .resolveWarning,.resolveRetry,.retry,.recovery,.expired,.backgroundDenied,.transportReplay,.memoryWarning:return 4
         case .resolved,.completed,.saved:return 3
@@ -165,6 +167,10 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
         return list.compactMap{$0}.filter{!$0.isEmpty}.joined(separator:" · ")
     }
     var task:String? {shortID.map {String(format:"%08X",$0)}}
+    func matchesTask(_ key:String)->Bool {
+        if key.count>8,let extended=fields?["transfer_id"] {return key==extended}
+        return task==String(key.prefix(8))
+    }
     fileprivate init(_ event:DiagnosticEvent,task:UUID?,bytes:Int64?,attempt:Int?,code:Int?,elapsedMS:Int?,count:Int?,trace:UUID?,fields:[String:String],systemReport:Data?){
         id=UUID()
         date=Date()
@@ -284,6 +290,23 @@ struct DiagnosticPackage:Identifiable,Sendable {
     }
 }
 
+/// IDs in the internal JSONL have an ASCII spelling in both schemas. Use
+/// those bytes to skip unrelated rows, always retaining the typed predicate
+/// as the authority (including a v1 row's numeric shortID).
+struct DiagnosticLookup:Sendable {
+    let bytes:Data
+    init?(request:String?=nil,trace:String?=nil,task:String?=nil) {
+        if let value=request ?? trace {
+            guard (8...64).contains(value.utf8.count),value.utf8.allSatisfy({
+                (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) || $0==45
+            }) else{return nil}
+            bytes=Data(value.utf8)
+        } else if let task,task.count>=8,let short=UInt32(task.prefix(8),radix:16) {
+            bytes=Data(String(short).utf8)
+        } else{return nil}
+    }
+}
+
 enum DiagnosticLog {
     static let changed=Notification.Name("TideDiagnosticLogChanged")
     static let maximumBytes=20_000_000
@@ -321,6 +344,9 @@ enum DiagnosticLog {
                        file:StaticString=#fileID,line:UInt=#line,function:StaticString=#function) {
         guard isEnabled else{return}
         var metadata=fields()
+        // The short display key is retained for v1 exports. A second, longer
+        // prefix disambiguates tasks with colliding eight-character IDs.
+        if let task {metadata["transfer_id"]=RequestTrace.short(task)}
         if (event == .retry || event == .resolveRetry || event == .recovery) && metadata["retry_source"]==nil {
             metadata["retry_source"]="application"
         }
@@ -387,7 +413,7 @@ enum DiagnosticLog {
         for row in rows {data.append(try encoder.encode(row));data.append(10)}
         return data
     }
-    private static func read(_ file:File,offset:Int=0,limit:Int=Int.max,accept:(DiagnosticEntry)->Bool={_ in true})throws->[DiagnosticEntry] {
+    private static func read(_ file:File,offset:Int=0,limit:Int=Int.max,lookup:DiagnosticLookup?=nil,accept:(DiagnosticEntry)->Bool={_ in true})throws->[DiagnosticEntry] {
         guard limit>0 else{return []}
         let bytes=try Data(contentsOf:file.url,options:.mappedIfSafe)
         var rows=[DiagnosticEntry](),skipped=0
@@ -397,7 +423,9 @@ enum DiagnosticLog {
             let start=bytes[..<end].lastIndex(of:10).map{$0+1} ?? bytes.startIndex
             defer {end=start}
             if skipped<offset {skipped+=1;continue}
-            if let row=try? decoder.decode(DiagnosticEntry.self,from:bytes[start..<end]),accept(row) {rows.append(row)}
+            let encoded=bytes[start..<end]
+            if let lookup,encoded.range(of:lookup.bytes)==nil {continue}
+            if let row=try? decoder.decode(DiagnosticEntry.self,from:encoded),accept(row) {rows.append(row)}
         }
         return rows
     }
@@ -503,12 +531,12 @@ enum DiagnosticLog {
     }
     /// Match on the serial reader before retaining rows, even across app
     /// and share runs. Never bring a full cache of payloads into SwiftUI.
-    static func matching(package:UUID?,limit:Int,accept:@escaping @Sendable (DiagnosticEntry)->Bool)async->[DiagnosticEntry] {
+    static func matching(package:UUID?,limit:Int,lookup:DiagnosticLookup?=nil,accept:@escaping @Sendable (DiagnosticEntry)->Bool)async->[DiagnosticEntry] {
         await access([DiagnosticEntry]()){root in
             guard limit>0 else{return []}
             var rows=[DiagnosticEntry]()
             for file in try trim(root).reversed() where package==nil || package==file.id {
-                rows.append(contentsOf:try read(file,limit:limit,accept:accept))
+                rows.append(contentsOf:try read(file,limit:limit,lookup:lookup,accept:accept))
                 if rows.count>limit {
                     rows.sort{$0.date>$1.date}
                     rows.removeLast(rows.count-limit)

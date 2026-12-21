@@ -346,7 +346,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         reportBytes(item,task:downloadTask,written:totalBytesWritten,expected:totalBytesExpectedToWrite)
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL) {
-        guard var item=row(downloadTask,in:session) else{return}
+        guard var item=row(downloadTask,in:session) else{
+            unmatchedCallback(downloadTask,in:session,stage:"download.received")
+            return
+        }
         sessionResets.remove(item.session)
         let diagnostic=requestTrace(downloadTask,for:item)
         diagnostic?.received(downloadTask,location:location)
@@ -438,6 +441,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         defer {requestTraces.removeObject(forKey:task)}
         if let e,DiagnosticLog.isEnabled {
             let trace=requestTraces.object(forKey:task) ?? row(task,in:session).flatMap{requestTrace(task,for:$0)}
+            if trace==nil {unmatchedCallback(task,in:session,stage:"download.error",error:e)}
             let cancelled=(e as? URLError)?.code == .cancelled
             trace?.log(cancelled ? .operation:.transportError,task:task,more:RequestTrace.error(e).merging([
                 "operation":cancelled ? "request.cancelled":"request.failed"
