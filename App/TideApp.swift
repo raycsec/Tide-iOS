@@ -69,6 +69,7 @@ struct Root:View {
     @State private var card:Post?
     @State private var link:URL?
     @State private var selected:Post?
+    @State private var selectedInput:URL?
     @State private var busy=false
     @State private var lastChange = -1
     @State private var lookup:Task<Void,Never>?
@@ -96,7 +97,7 @@ struct Root:View {
         .onReceive(center.$rows.map{$0.filter{$0.phase == .finished}.map(\.id)}.removeDuplicates()){completedIDs=$0}
         .sheet(item:$selected,onDismiss:{history=HistoryItem.load()}){post in
             NavigationStack {
-                Detail(post:post,center:center){ _ in selected=nil;tab=1 }
+                Detail(post:post,center:center,input:selectedInput){ _ in selected=nil;tab=1 }
             }.mediaPage(in:windowWidth)
         }
         .onOpenURL {url in
@@ -142,6 +143,8 @@ struct Root:View {
                 return
             }
             if args.contains("-GalleryProbe"){selected=sample}
+            else if args.contains("-CheckVersions"){selected=SimulatorProbe.photoExample()}
+            else if args.contains("-GalleryDarkProbe"){selected=SimulatorProbe.blackPhoto()}
             else if args.contains("-PhotoProbe"){selected=SimulatorProbe.photoExample()}
             else if args.contains("-DuplicateProbe"){selected=SimulatorProbe.duplicateExample()}
             else if args.contains("-MixedProbe"){selected=SimulatorProbe.mixedExample()}
@@ -220,7 +223,7 @@ struct Root:View {
                 Spacer(minLength:0)
             }.padding(.bottom,6)
             Button {
-                if let post=card {selected=post} else {open(u.absoluteString)}
+                if let post=card {selectedInput=u;selected=post} else {open(u.absoluteString)}
             } label:{Label("直接预览",systemImage:"eye").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
             .buttonStyle(.glassProminent).controlSize(.large).tint(.action).disabled(busy)
         }.panel()
@@ -279,13 +282,20 @@ struct Root:View {
         lookup=Task {
             DiagnosticLog.record(.resolve)
             defer{if !Task.isCancelled {busy=false}}
+            if url==link,card==nil,let clipTask {
+                await clipTask.value
+                guard !Task.isCancelled else{return}
+                if url==link,let card {selectedInput=url;selected=card;return}
+            }
             do {
                 let post=try await Resolver.resolve(url,retries:retries,preview:true)
-                if !Task.isCancelled {selected=post}
+                if !Task.isCancelled {selectedInput=url;selected=post}
             } catch {
                 if !Task.isCancelled {
                     DiagnosticLog.record(.resolveFailed,code:(error as? URLError)?.code.rawValue)
-                    hint=error.localizedDescription
+                    if let last=await HistoryItem.preview(for:url),!Task.isCancelled {
+                        selectedInput=url;selected=last
+                    }else if !Task.isCancelled {hint=error.localizedDescription}
                 }
             }
         }
@@ -327,9 +337,12 @@ struct Root:View {
             guard !Task.isCancelled,let u=Resolver.link(pb.string ?? pb.url?.absoluteString ?? "") else{return}
             let direct=["mp4","mov","m4v","jpg","jpeg","webp","png","heic"].contains(u.pathExtension.lowercased())
             link=u
-            guard Site.detect(u) != .web || direct || u.host?.lowercased()=="t.cn" else{return}
-            let post=try? await Resolver.resolve(u,retries:0)
-            if !Task.isCancelled {card=post}
+            // Reuse the saved cover before the network response. Refresh the
+            // card in place without replacing a viewer the user already opened.
+            if let last=await HistoryItem.preview(for:u),!Task.isCancelled {card=last}
+            guard !Task.isCancelled,Site.detect(u) != .web || direct || u.host?.lowercased()=="t.cn" else{return}
+            if let post=try? await Resolver.resolve(u,retries:0),!Task.isCancelled,
+               card==nil || !post.images.isEmpty || !post.videos.isEmpty {card=post}
         }
     }
 }

@@ -17,7 +17,11 @@ actor RecordCoverStore {
         memory.setObject(image,forKey:id as NSUUID,cost:Int(image.size.width*image.size.height*4))
     }
     func image(for item:Transfer) async ->UIImage? {
-        if let image=memory.object(forKey:item.id as NSUUID){return image}
+        // Album covers use AlbumPreview's versioned cache after a fresh
+        // access check. A deleted or newly restricted asset must not survive
+        // in the unversioned download thumbnail cache.
+        let album=item.saved && item.phase == .finished
+        if !album,let image=memory.object(forKey:item.id as NSUUID){return image}
         let key=Key(id:item.id,generation:item.generation,completed:item.phase == .finished)
         if let current=work[key] {return await current.value}
         let ticket=epoch
@@ -55,13 +59,14 @@ actor RecordCoverStore {
         let result=await task.value
         guard epoch==ticket else{return nil}
         work[key]=nil
-        if let image=result,item.phase == .finished {remember(image,id:item.id)}
+        if !album,let image=result,item.phase == .finished {remember(image,id:item.id)}
         return result
     }
 }
 struct TransferPreview:View {
     let item:Transfer
     @State private var image:UIImage?
+    @State private var displayed:UUID?
     @State private var finished=false
     private var symbol:String {
         switch item.asset.kind {
@@ -72,11 +77,11 @@ struct TransferPreview:View {
     }
     var body:some View {
         Color.well.overlay {
-            if let image=image {Image(uiImage:image).resizable().scaledToFill()}
+            if displayed==item.id,let image=image {Image(uiImage:image).resizable().scaledToFill()}
             else if !finished {PreviewWait()}
             else {Image(systemName:symbol).font(.title2).foregroundStyle(Color.tide)}
         }.clipped().overlay(alignment:.bottomLeading){
-            if image != nil && item.asset.kind != .image {
+            if displayed==item.id && image != nil && item.asset.kind != .image {
                 Image(systemName:symbol).font(.system(size:11,weight:.semibold))
                     .foregroundStyle(.white).frame(width:21,height:21)
                     .background(.black.opacity(0.55),in:.circle).padding(5)
@@ -86,7 +91,7 @@ struct TransferPreview:View {
             finished=false
             let result=await RecordCoverStore.shared.image(for:item)
             guard !Task.isCancelled else{return}
-            image=result;finished=true
+            displayed=item.id;image=result;finished=true
         }.accessibilityHidden(true)
     }
 }

@@ -8,13 +8,11 @@ struct PreviewSource: Hashable {
         let main: URL
         let still: URL
         let paired: URL?
-        let saved: Bool
         init(_ row: Transfer) {
             id = row.id
             main = row.resultURL
             still = row.primary
             paired = row.asset.kind == .live ? row.file("paired.mov") : nil
-            saved = row.saved
         }
     }
     let item: Resource
@@ -41,11 +39,26 @@ struct PreviewSource: Hashable {
     }
 
     struct Match {
-        let file: File?
+        let direct: File?
+        let identity: AlbumDuplicates.Identity?
         let asset: PHAsset?
+
+        // A successful PhotoKit read never waits for an index of the download
+        // queue. Resolve a fallback only when a caller actually needs one.
+        func download() async -> File? {
+            if let direct { return direct }
+            guard let identity, !Task.isCancelled else { return nil }
+            let downloads = await Transfers.shared.previewFiles()
+            return Task.isCancelled ? nil : downloads.first(identity)
+        }
     }
     func match() async -> Match {
         await PreviewIndex.shared.match(self)
+    }
+    func hasLocalMedia() async -> Bool {
+        let result = await match()
+        if result.asset != nil { return true }
+        return await result.download() != nil
     }
 }
 
@@ -115,7 +128,7 @@ actor PreviewIndex {
             if let separator = name.firstIndex(of: "_") {
                 paths[String(name[..<separator]), default: []].append(url)
             } else if let ref = decode(url) {
-                legacy.append(ref)
+                legacy.append(PhotoIndex.forPreview(ref))
             }
         }
         stamp = time
@@ -143,21 +156,35 @@ actor PreviewIndex {
         return direct + exact + compatible
     }
 
+    // Metadata prefetch is only a hint. Avoid warming all remote mirrors of
+    // known saved photos. A visible card will check actual access separately.
+    func uncachedImages(_ post: Post) async -> [Resource] {
+        guard post.site != .web, !Task.isCancelled else { return [] }
+        let photos = post.images.filter { $0.photoSource == nil && $0.urls.count > 1 }
+        guard !photos.isEmpty else { return [] }
+        refresh()
+        let downloads = await Transfers.shared.previewFiles()
+        var result = [Resource]()
+        for photo in photos {
+            guard !Task.isCancelled else { return [] }
+            if let key = AlbumDuplicates.identity(photo, site: post.site, source: post.source),
+               paths[key.key] != nil || downloads.first(key) != nil { continue }
+            result.append(photo)
+        }
+        return result
+    }
+
     func match(_ request: PreviewSource) async -> PreviewSource.Match {
         let identity = AlbumDuplicates.identity(request.item, site: request.site, source: request.source)
-        var file = request.file
-        if file == nil, let identity, !Task.isCancelled {
-            let downloads = await Transfers.shared.previewFiles()
-            file = downloads.first(identity)
-        }
-        let fallback = PreviewSource.Match(file: file, asset: nil)
+        let file = request.file
+        let fallback = PreviewSource.Match(direct: file, identity: identity, asset: nil)
         guard !Task.isCancelled, Self.hasAccess, identity != nil || file != nil else { return fallback }
         let ids = candidates(identity, transfer: file?.id)
         guard !ids.isEmpty else { return fallback }
         let asset = await fetch(ids)
         guard !Task.isCancelled, Self.hasAccess, let asset,
               asset.mediaType == (request.item.kind == .video ? .video : .image) else { return fallback }
-        return PreviewSource.Match(file: file, asset: asset)
+        return PreviewSource.Match(direct: file, identity: identity, asset: asset)
     }
 
     nonisolated static var hasAccess: Bool {

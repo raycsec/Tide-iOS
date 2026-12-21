@@ -29,8 +29,9 @@ enum IntentResolver {
         let retries=Space.defaults.object(forKey:"retries") as? Int ?? 2
         DiagnosticLog.record(.resolve)
         let post:Post
+        let url=try link(input)
         do {
-            let initial=try await Resolver.resolve(link(input),retries:retries)
+            let initial=try await Resolver.resolve(url,retries:retries)
             post=try await ExpandedWeb.gallery(initial,enabled:Space.defaults.object(forKey:"web.gallery") as? Bool ?? true)
         }
         catch {
@@ -38,7 +39,7 @@ enum IntentResolver {
             throw error
         }
         try Task.checkCancellation()
-        await MainActor.run {HistoryItem.record(post)}
+        await MainActor.run {HistoryItem.record(post,input:url)}
         return post
     }
 }

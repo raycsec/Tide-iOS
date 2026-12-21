@@ -130,7 +130,7 @@ enum MovieFolders {
         worker=Task {
             let match=await source.match()
             guard !Task.isCancelled,identity==ticket else{return}
-            let url=match.file?.main
+            let url=await match.download()?.main
             let local=url.flatMap{FileManager.default.isReadableFile(atPath:$0.path) ? $0:nil}
             if let asset=match.asset {
                 var movie=await AlbumPreview.video(asset)

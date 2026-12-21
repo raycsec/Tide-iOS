@@ -65,7 +65,7 @@ jobs:
 
   ipad:
     runs-on: xcode-27
-    timeout-minutes: 24
+    timeout-minutes: 38
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     steps:
@@ -79,4 +79,16 @@ jobs:
         with:
           name: Tide-iPad
           path: out/Pad*.png
+          retention-days: 14
+      - name: Verify gallery controls on iPhone
+        timeout-minutes: 19
+        run: bash Scripts/screens.sh viewer
+      - uses: actions/upload-artifact@v6
+        if: always() && hashFiles('out/Gallery*.png', 'out/Viewer*.png', 'out/Viewer.txt') != ''
+        with:
+          name: Tide-viewer
+          path: |
+            out/Gallery*.png
+            out/Viewer*.png
+            out/Viewer.txt
           retention-days: 14

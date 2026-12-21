@@ -1,4 +1,5 @@
 import Photos
+import UniformTypeIdentifiers
 import Foundation
 import SwiftUI
 
@@ -77,38 +78,55 @@ struct FileSizeText:View {
 /// Original URLs and file components are still used for a different rendition.
 struct PreviewFileSize: View {
     let source: PreviewSource
+    var onFormat: ((String) -> Void)? = nil
     @State private var label="…"
     var body:some View {
         Text(label).monospacedDigit().lineLimit(1)
             .task(id:source){
-                let value=await source.displaySize()
-                if !Task.isCancelled {label=value}
+                label="…"
+                let value=await source.displayInfo()
+                guard !Task.isCancelled else{return}
+                label=value.size
+                if let format=value.format {onFormat?(format)}
             }
     }
 }
 
 extension PreviewSource {
-    func displaySize() async -> String {
+    struct Info {
+        var size:String
+        var format:String? = nil
+    }
+    func displayInfo() async -> Info {
         let local=await match()
-        guard !Task.isCancelled else{return tr("未知")}
-        if let file=local.file {
-            let urls=[file.main,file.paired].compactMap{$0}
-            if urls.allSatisfy({FileManager.default.isReadableFile(atPath:$0.path)}) {
-                return await MediaSize.total(urls,site:site)
-            }
-        }
+        let unknown=Info(size:tr("未知"))
+        guard !Task.isCancelled else{return unknown}
+        var format:String?
         if let asset=local.asset {
             let parts=PHAssetResource.assetResources(for:asset).filter{[.photo,.pairedVideo,.video].contains($0.type)}
+            if let still=parts.first(where:{$0.type == .photo}),
+               let ext=UTType(still.uniformTypeIdentifier)?.preferredFilenameExtension {
+                format=PhotoVersion.format(ext)
+            }
             if #available(iOS 27.0,*) {
                 let sizes=parts.compactMap{$0.dataSize}
                 if !sizes.isEmpty,sizes.count==parts.count {
                     let n=sizes.reduce(Int64(0)){$0+Int64($1)}
-                    if n>0 {return ByteCountFormatter.string(fromByteCount:n,countStyle:.file)}
+                    if n>0 {return Info(size:ByteCountFormatter.string(fromByteCount:n,countStyle:.file),format:format)}
                 }
             }
-            return tr("未知")
         }
-        do{try await Task.sleep(for:.milliseconds(140))}catch{return tr("未知")}
-        return await MediaSize.total(item.fileComponents,site:site)
+        if let file=await local.download() {
+            let urls=[file.main,file.paired].compactMap{$0}
+            if urls.allSatisfy({FileManager.default.isReadableFile(atPath:$0.path)}) {
+                let result=await MediaSize.total(urls,site:site)
+                let ext=file.main.pathExtension
+                if format==nil,item.kind != .video,!ext.isEmpty {format=PhotoVersion.format(ext)}
+                return Info(size:result,format:format)
+            }
+        }
+        if local.asset != nil {return Info(size:unknown.size,format:format)}
+        do{try await Task.sleep(for:.milliseconds(140))}catch{return unknown}
+        return Info(size:await MediaSize.total(item.fileComponents,site:site))
     }
 }

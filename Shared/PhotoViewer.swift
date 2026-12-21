@@ -1,11 +1,14 @@
 import SwiftUI
 import UIKit
+import PhotosUI
+import Photos
 
 /// Apply the material to the button label so its entire hit box has the
 /// same geometry as the visible control. The rim never intercepts a tap.
 struct PhotoControlStyle: ButtonStyle {
     var selected = false
     var size: CGFloat = 52
+    var inset: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -14,6 +17,7 @@ struct PhotoControlStyle: ButtonStyle {
             .font(.body.weight(.semibold))
             .symbolRenderingMode(.monochrome)
             .foregroundStyle(.white)
+            .padding(.horizontal, inset)
             .frame(minWidth: size, minHeight: size)
             .glassEffect(.regular.tint(selected ? Color.switchTrack.opacity(0.94) : Color.black.opacity(0.24))
                 .interactive(), in: .capsule)
@@ -75,6 +79,17 @@ struct PhotoViewer:View {
     var options:((Resource)->PhotoOptions)?=nil
     var source:URL?=nil
     var files:[Transfer]=[]
+    var localFormats:[UUID:String]=[:]
+    private var detail:String {
+        var copy=current
+        if copy.codec==nil {
+            if let format=localFormats[copy.id] {copy.codec=format}
+            else if readOnly,let file=copy.urls.first,file.isFileURL {
+                copy.codec=PhotoVersion.format(file.pathExtension)
+            }
+        }
+        return copy.quality
+    }
     @State private var liveShare:Resource?
     @State private var showOptions=false
     @Environment(\.dismiss) private var dismiss
@@ -196,7 +211,7 @@ struct PhotoViewer:View {
                             quality
                         }.padding(.horizontal,15).padding(.vertical,5)
                     }.buttonStyle(PhotoControlStyle())
-                        .accessibilityLabel(tr("图片规格")+" · "+current.quality)
+                        .accessibilityLabel(tr("图片规格")+" · "+detail)
                         .accessibilityIdentifier("viewer.quality")
                     if let url=current.urls.first {
                         if url.isFileURL && (current.kind == .live || !current.motion.isEmpty) {
@@ -215,7 +230,7 @@ struct PhotoViewer:View {
     }
 
     private var quality:some View {
-        Text(current.quality).font(.footnote.weight(.semibold).monospacedDigit())
+        Text(detail).font(.footnote.weight(.semibold).monospacedDigit())
             .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.75)
     }
 }
@@ -251,6 +266,15 @@ private struct ZoomPage:View {
     @Binding var chrome:Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var playback: PHLivePhoto?
+    @State private var attempt = 0
+    @State private var failed = false
+    private struct LiveKey: Equatable {
+        let source: PreviewSource
+        let active: Bool
+        let attempt: Int
+    }
+
     private func toggleChrome() {
         withAnimation(reduceMotion ? nil:.easeInOut(duration:0.16)){chrome.toggle()}
     }
@@ -262,21 +286,37 @@ private struct ZoomPage:View {
                         .frame(width:geo.size.width,height:geo.size.height).clipped()
                         .scaleEffect(1.18).blur(radius:28,opaque:true).brightness(-0.13)
                         .allowsHitTesting(false).accessibilityHidden(true)
-                    ZoomImage(image:image,fill:fill,tap:toggleChrome)
-                        .overlay{
-                            if active && source.isLive {
-                                LiveLayer(source:source,fill:fill,full:true)
-                                    .simultaneousGesture(TapGesture().onEnded{toggleChrome()})
+                    ZoomImage(image:image,fill:fill,live:active ? playback:nil,tap:toggleChrome)
+                        #if DEBUG && targetEnvironment(simulator)
+                        .onAppear {
+                            if active && ProcessInfo.processInfo.arguments.contains("-TideUITest"){
+                                try? Data([1]).write(to:URL.documentsDirectory.appendingPathComponent("gallery-ready"))
                             }
                         }
+                        #endif
+                    if active && failed && chrome {
+                        Button("重新加载",systemImage:"arrow.clockwise"){attempt+=1}
+                            .buttonStyle(PhotoControlStyle(inset:18))
+                    }
                 }
             }.frame(width:geo.size.width,height:geo.size.height).clipped().tint(.white)
         }.ignoresSafeArea()
+        .task(id:LiveKey(source:source,active:active,attempt:attempt)){
+            playback=nil
+            failed=false
+            guard active,source.isLive else{return}
+            let live=await source.livePhoto(full:true)
+            guard !Task.isCancelled else{return}
+            playback=live
+            failed=live==nil
+        }
+        .onDisappear{playback=nil}
     }
 }
 private struct ZoomImage:UIViewRepresentable {
     let image:UIImage
     let fill:Bool
+    let live:PHLivePhoto?
     var tap:()->Void
     func makeUIView(context:Context)->Canvas {
         let v=Canvas()
@@ -287,9 +327,44 @@ private struct ZoomImage:UIViewRepresentable {
         if v.picture.image !== image || v.fill != fill {
             v.replace(image,fill:fill)
         }
+        v.action=tap
+        v.setLive(live)
+    }
+    static func dismantleUIView(_ view:Canvas,coordinator:()){
+        view.setLive(nil)
+        view.action=nil
     }
     final class Canvas:UIScrollView,UIScrollViewDelegate {
         let picture=UIImageView()
+        private var liveView:PHLivePhotoView?
+        // Keep the native long press on the photo and the pinch/double tap
+        // on its scroll view. The poster and motion then share one transform.
+        func setLive(_ value:PHLivePhoto?){
+            guard let value else {
+                guard let view=liveView else{return}
+                view.stopPlayback()
+                view.livePhoto=nil
+                view.removeFromSuperview()
+                liveView=nil
+                return
+            }
+            if liveView?.livePhoto === value {return}
+            let view=liveView ?? PHLivePhotoView(frame:picture.bounds)
+            view.autoresizingMask=[.flexibleWidth,.flexibleHeight]
+            view.contentMode = .scaleAspectFit
+            view.backgroundColor = .clear
+            view.isMuted=false
+            view.clipsToBounds=true
+            view.livePhoto=value
+            if liveView==nil {
+                picture.addSubview(view)
+                liveView=view
+                if !UIAccessibility.isReduceMotionEnabled {
+                    view.alpha=0
+                    UIView.animate(withDuration:0.16,delay:0,options:.allowUserInteraction){view.alpha=1}
+                }
+            }
+        }
         var fill=false
         var previous=CGSize.zero
         var action:(()->Void)?
@@ -314,6 +389,8 @@ private struct ZoomImage:UIViewRepresentable {
             showsHorizontalScrollIndicator=false;showsVerticalScrollIndicator=false
             contentInsetAdjustmentBehavior = .never
             alwaysBounceVertical=false;alwaysBounceHorizontal=false
+            picture.isUserInteractionEnabled=true
+            delaysContentTouches=false
             addSubview(picture)
             let one=UITapGestureRecognizer(target:self,action:#selector(single))
             let two=UITapGestureRecognizer(target:self,action:#selector(doubleTap(_:)))
@@ -347,6 +424,7 @@ private struct ZoomImage:UIViewRepresentable {
                 minimumZoomScale=0.0001
                 zoomScale=1
                 picture.frame=CGRect(origin:.zero,size:size)
+                liveView?.frame=picture.bounds
                 contentSize=size
             }
             minimumZoomScale=min(minimumZoomScale,min(x,y))

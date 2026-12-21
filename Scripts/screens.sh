@@ -50,9 +50,22 @@ install() {
 }
 shot() {
   device=$1; language=$2; style=$3; flag=$4; name=$5
+  local marker=""
+  if [ "$flag" = "-GalleryProbe" ] || [ "$flag" = "-GalleryDarkProbe" ]; then
+    marker="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents/gallery-ready"
+    rm -f "$marker"
+  fi
   xcrun simctl ui "$device" appearance "$style"
   xcrun simctl launch --terminate-running-process "$device" "$bundle" -TideUITest "$flag" -AppleLanguages "($language)"
   sleep 4
+  if [ -n "$marker" ]; then
+    for t in $(seq 1 35); do if [ -f "$marker" ]; then break; fi; sleep 1; done
+    if [ ! -f "$marker" ]; then
+      xcrun simctl io "$device" screenshot "out/$name-error.png" || true
+      echo "Full screen photo failed to appear for $name"; exit 1
+    fi
+    sleep 2
+  fi
   if [ "$flag" = "-YouTubeProbe" ]; then
     for t in $(seq 1 16); do if [ -f "$data/Documents/youtube.txt" ]; then break; fi; sleep 1; done
     if [ -f "$data/Documents/youtube.txt" ]; then cat "$data/Documents/youtube.txt" | tee -a out/Build.txt; fi
@@ -90,6 +103,35 @@ shot() {
     done
   fi
 }
+# Reuse the iPad job's simulator build. Keep UI automation separate from
+# the photo-library and transfer fixtures, which own their own app data.
+if [ "$mode" = "viewer" ]; then
+  boot "$PHONE"
+  install "$PHONE"
+  shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
+  shot "$PHONE" zh-Hans dark -GalleryDarkProbe GalleryDark
+  xcrun simctl terminate "$PHONE" "$bundle" || true
+  rc=0
+  xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -parallel-testing-enabled NO -only-testing:TideViewerTests/ViewerControls -resultBundlePath build/ViewerControls.xcresult test > build/viewer.log 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    tail -200 build/viewer.log
+    xcrun simctl io "$PHONE" screenshot out/ViewerFailure.png || true
+    xcrun xcresulttool get test-results summary --path build/ViewerControls.xcresult | tee out/Viewer.txt || true
+    exit "$rc"
+  fi
+  grep 'GALLERY-HIT' build/viewer.log | tee out/Viewer.txt || true
+  xcrun xcresulttool get test-results summary --path build/ViewerControls.xcresult > build/viewer-summary.json
+  python3 - <<'PY' | tee -a out/Viewer.txt
+import json
+from pathlib import Path
+summary=json.loads(Path("build/viewer-summary.json").read_text())
+assert summary["passedTests"] >= 1 and summary["failedTests"] == 0, summary
+print("PASS: native gallery hit targets, edge taps, selection, zoom, PNG 720 px switch and close")
+print("XCUITest:",summary["passedTests"],"passed,",summary["failedTests"],"failed")
+PY
+  xcrun simctl shutdown "$PHONE" || true
+  exit 0
+fi
 if [ "$mode" != "views" ]; then
 # Only this simulator build needs HTTP to the loopback test server. Preserve
 # the generated plist even if xcodebuild fails. The release IPA is untouched.
@@ -119,6 +161,7 @@ if [ "$mode" = "pad" ]; then
   shot "$deviceID" zh-Hans light -PadHistoryProbe PadHistory
   shot "$deviceID" zh-Hans light -ConfigProbe PadSettings
   shot "$deviceID" en light -PreviewProbe PadSingle
+  shot "$deviceID" zh-Hans dark -GalleryProbe PadGallery
   xcrun simctl shutdown "$deviceID" || true
   exit 0
 fi
@@ -185,7 +228,6 @@ shot "$PHONE" zh-Hans dark -AccountProbe Account
 shot "$PHONE" zh-Hans light -YouTubeProbe YouTube
 shot "$PHONE" zh-Hans dark -AccessProbe Permissions
 shot "$PHONE" zh-Hans dark -HomeProbe Night
-shot "$PHONE" zh-Hans dark -GalleryProbe Gallery
 shot "$PHONE" zh-Hans light -PreviewProbe Preview
 shot "$PHONE" zh-Hans dark -FormatsProbe Formats
 shot "$PHONE" zh-Hans light -PhotoProbe PhotoOptions
@@ -197,10 +239,6 @@ touch "$data/Documents/jumpHistory"
 sleep 3
 xcrun simctl io "$PHONE" screenshot out/HistoryTop.png
 shot "$PHONE" zh-Hans light -StorageProbe Storage
-# Exercise real SwiftUI/UIScrollView hit testing, including taps near the
-# visible edges, on the already provisioned simulator.
-xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -parallel-testing-enabled NO -only-testing:TideViewerTests/ViewerControls -quiet test
-echo 'PASS: native gallery hit targets, edge taps, selection, zoom, format sheet and close' | tee -a out/Build.txt
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
 xcrun simctl privacy "$PHONE" reset photos "$bundle"
@@ -219,6 +257,8 @@ grep -q 'PASS: partial 2/3, complete 3/3' out/Build.txt
 grep -q 'PASS: ImageIO native versions' out/Build.txt
 grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
 grep -q 'PASS: album-only still' out/Build.txt
+grep -q 'PASS: scrolling joins preview readers' out/Build.txt
+grep -q 'PASS: instant history by case-sensitive' out/Build.txt
 grep -q 'PASS: native Photos Live Photo and movie playback' out/Build.txt
 grep -q 'PASS: different posts, keys, formats' out/Build.txt
 grep -q 'PASS: re-save paired media' out/Build.txt

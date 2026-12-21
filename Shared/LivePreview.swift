@@ -7,13 +7,25 @@ struct PreviewPair:Sendable {
     let still:URL
     let clip:URL
     func load(pixels:CGFloat)async->PHLivePhoto? {
-        await withCheckedContinuation{continuation in
-            PHLivePhoto.request(withResourceFileURLs:[still,clip],placeholderImage:nil,
-                                targetSize:CGSize(width:pixels,height:pixels),contentMode:.aspectFit){photo,info in
-                if (info[PHLivePhotoInfoIsDegradedKey] as? Bool) == true {return}
-                continuation.resume(returning:photo)
-            }
+        guard !Task.isCancelled else{return nil}
+        let (results,pipe)=AsyncStream<PHLivePhoto>.makeStream(bufferingPolicy:.bufferingNewest(1))
+        let id=PHLivePhoto.request(withResourceFileURLs:[still,clip],placeholderImage:nil,
+                                   targetSize:CGSize(width:pixels,height:pixels),contentMode:.aspectFit){photo,info in
+            guard info[PHLivePhotoInfoIsDegradedKey] as? Bool != true else{return}
+            if let photo {pipe.yield(photo)}
+            pipe.finish()
         }
+        let timer=Task {
+            do {try await Task.sleep(for:.seconds(8))}catch{return}
+            pipe.finish()
+        }
+        defer {
+            timer.cancel()
+            pipe.finish()
+            PHLivePhoto.cancelRequest(withRequestID:id)
+        }
+        for await photo in results {return Task.isCancelled ? nil:photo}
+        return nil
     }
 }
 
@@ -31,22 +43,67 @@ extension Transfer {
 actor PairCache {
     static let shared=PairCache()
     private let root=URL.cachesDirectory.appendingPathComponent("TidePaired",isDirectory:true)
-    private var flights=[String:Task<PreviewPair?,Never>]()
+    private struct Job {
+        let resource:Resource
+        let site:Site
+        var urgent:Bool
+        var readers=[UUID:CheckedContinuation<PreviewPair?,Never>]()
+        var task:Task<Void,Never>?
+    }
+    private var flights=[String:Job]()
     private var inUse=0
-    private var backlog=[CheckedContinuation<Void,Never>]()
+    private var backlog=[String]()
     private var didPrune=false
-    private func acquire()async {
+
+    private func schedule() {
         #if MAIN_APP
         let limit=2
         #else
         let limit=1
         #endif
-        if inUse<limit {inUse+=1;return}
-        await withCheckedContinuation{backlog.append($0)}
+        while inUse<limit,!backlog.isEmpty {
+            let key=backlog.removeFirst()
+            guard let job=flights[key],job.task==nil else{continue}
+            let directory=root.appendingPathComponent(key,isDirectory:true)
+            let resource=job.resource,site=job.site
+            inUse+=1
+            flights[key]?.task=Task(priority:job.urgent ? .userInitiated:.utility){
+                let value=await build(resource,site:site,directory:directory)
+                complete(key,value)
+            }
+        }
     }
-    private func release(){
-        if !backlog.isEmpty {backlog.removeFirst().resume()}
-        else {inUse-=1}
+    private func leave(_ key:String,reader:UUID) {
+        guard let waiting=flights[key]?.readers.removeValue(forKey:reader) else{return}
+        waiting.resume(returning:nil)
+        guard flights[key]?.readers.isEmpty==true else{return}
+        if let task=flights[key]?.task {
+            // Keep the folder reserved until its writer exits. A new request
+            // for the same pair may arrive during the cancellation callback.
+            task.cancel()
+        } else {
+            flights[key]=nil
+            backlog.removeAll{$0==key}
+        }
+    }
+    private func complete(_ key:String,_ value:PreviewPair?) {
+        guard var job=flights.removeValue(forKey:key) else{return}
+        inUse-=1
+        if value==nil,job.task?.isCancelled==true,!job.readers.isEmpty {
+            job.task=nil
+            flights[key]=job
+            if job.urgent {backlog.insert(key,at:0)}else{backlog.append(key)}
+        }else{
+            for reader in job.readers.values {reader.resume(returning:value)}
+        }
+        schedule()
+        if flights.isEmpty {prune()}
+    }
+    private func cached(_ directory:URL)->PreviewPair? {
+        let pair=PreviewPair(still:directory.appendingPathComponent("still.jpg"),clip:directory.appendingPathComponent("paired.mov"))
+        let fm=FileManager.default
+        guard fm.isReadableFile(atPath:pair.still.path),fm.isReadableFile(atPath:pair.clip.path) else{return nil}
+        return pair
     }
     func purge(){prune(all:true)}
     func trim(){prune()}
@@ -81,8 +138,7 @@ actor PairCache {
         throw Problem("实况视频轨缺失，请重新解析。")
     }
     private func build(_ resource:Resource,site:Site,directory:URL) async ->PreviewPair? {
-        await acquire()
-        defer {release()}
+        guard !Task.isCancelled else{return nil}
         let fm=FileManager.default
         let source=directory.appendingPathComponent("image")
         let video=directory.appendingPathComponent("video")
@@ -95,6 +151,7 @@ actor PairCache {
             async let image:Void=Self.get(resource.urls,site:site,to:source)
             async let clip:Void=Self.get(resource.motion,site:site,to:video)
             _=try await (image,clip)
+            try Task.checkCancellation()
             try await Library.pair(source,motion:video,output:pair.still,video:pair.clip)
             return pair
         }catch{
@@ -102,20 +159,35 @@ actor PairCache {
             return nil
         }
     }
-    func pair(_ resource:Resource,site:Site) async -> PreviewPair? {
-        guard let u=resource.urls.first,let v=resource.motion.first else{return nil}
+    func pair(_ resource:Resource,site:Site,full:Bool=false) async -> PreviewPair? {
+        guard !Task.isCancelled,let u=resource.urls.first,let v=resource.motion.first else{return nil}
         if u.isFileURL && v.isFileURL {return PreviewPair(still:u,clip:v)}
         guard !u.isFileURL && !v.isFileURL else{return nil}
         if !didPrune {prune();didPrune=true}
         let key=SHA256.hash(data:Data((u.absoluteString+"\n"+v.absoluteString).utf8)).map{String(format:"%02x",$0)}.joined()
-        if let job=flights[key]{return await job.value}
-        let directory=root.appendingPathComponent(key,isDirectory:true)
-        let job=Task{await self.build(resource,site:site,directory:directory)}
-        flights[key]=job
-        let pair=await job.value
-        flights[key]=nil
-        if flights.isEmpty {prune()}
-        return pair
+        // Reading an existing pair does not consume a network/encoding slot.
+        if flights[key]==nil,let file=cached(root.appendingPathComponent(key,isDirectory:true)){return file}
+        let reader=UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { reply in
+                guard !Task.isCancelled else{reply.resume(returning:nil);return}
+                if flights[key]==nil {
+                    flights[key]=Job(resource:resource,site:site,urgent:full)
+                    backlog.append(key)
+                }
+                flights[key]?.readers[reader]=reply
+                if full {
+                    flights[key]?.urgent=true
+                    if flights[key]?.task==nil {
+                        backlog.removeAll{$0==key}
+                        backlog.insert(key,at:0)
+                    }
+                }
+                schedule()
+            }
+        } onCancel: {
+            Task {await self.leave(key,reader:reader)}
+        }
     }
 }
 
@@ -146,7 +218,7 @@ extension PreviewSource {
         if let asset = local.asset, let live = await AlbumPreview.live(asset, pixels: pixels) {
             return live
         }
-        if let file = local.file, let clip = file.paired,
+        if let file = await local.download(), let clip = file.paired,
            FileManager.default.isReadableFile(atPath: file.main.path),
            FileManager.default.isReadableFile(atPath: clip.path), !Task.isCancelled,
            let live = await PreviewPair(still: file.main, clip: clip).load(pixels: pixels) {
@@ -157,7 +229,7 @@ extension PreviewSource {
             guard full else { return nil }
             if let live = await AlbumPreview.live(asset, pixels: pixels, cloud: true) { return live }
         }
-        guard !Task.isCancelled, let pair = await PairCache.shared.pair(item, site: site),
+        guard !Task.isCancelled, let pair = await PairCache.shared.pair(item, site: site, full: full),
               !Task.isCancelled else { return nil }
         return await pair.load(pixels: pixels)
     }
@@ -165,35 +237,22 @@ extension PreviewSource {
 
 struct LiveLayer:View {
     let source:PreviewSource
-    var fill=true
-    var full=false
     @State private var live:PHLivePhoto?
-    @State private var ready=false
-    @State private var attempt=0
-    @State private var failed=false
-    private struct Key:Equatable {
-        let source:PreviewSource
-        let attempt:Int
-    }
     var body:some View {
         ZStack {
-            if let live=live {
-                NativeLiveView(photo:live,fill:fill).opacity(ready ? 1:0)
-                    .onAppear{withAnimation(.easeInOut(duration:0.16)){ready=true}}
-            } else if full && failed {
-                Button("重新加载",systemImage:"arrow.clockwise"){attempt+=1}.buttonStyle(.glass)
+            if let live {
+                NativeLiveView(photo:live,fill:true).transition(.opacity)
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
-        .task(id:Key(source:source,attempt:attempt)){
-            ready=false;live=nil;failed=false
+        .task(id:source){
+            live=nil
             guard source.isLive else{return}
-            if !full {try? await Task.sleep(for:.milliseconds(120))}
+            do {try await Task.sleep(for:.milliseconds(120))}catch{return}
+            let loaded=await source.livePhoto(full:false)
             guard !Task.isCancelled else{return}
-            let loaded=await source.livePhoto(full:full)
-            guard !Task.isCancelled else{return}
-            live=loaded;failed=loaded==nil
+            withAnimation(.easeInOut(duration:0.16)){live=loaded}
         }
-        .onDisappear{ready=false;live=nil}
+        .onDisappear{live=nil}
     }
 }
 

@@ -2,6 +2,9 @@ import Foundation
 let url=URL(string:"https://www.xiaohongshu.com/explore/test")!
 func page(_ s:String)->Resolver.Page { .init(url:url,body:s) }
 precondition(Resolver.link("这一篇 https://xhslink.com/o/AbcX13 复制后打开")?.lastPathComponent=="AbcX13")
+precondition(Resolver.link("这篇 xhslink.cn/o/AaBb09 复制文字")?.absoluteString=="https://xhslink.cn/o/AaBb09")
+precondition(Site.detect(URL(string:"https://xhslink.cn/o/AaBb09")!) == .red)
+precondition(Site.detect(URL(string:"https://xhslink.cn.invalid/o/AaBb09")!) == .web)
 precondition(Resolver.link("https://127.0.0.1/a") == nil)
 precondition(Site.detect(URL(string:"https://xhslink.com.invalid/test")!) == .web)
 let red=Resolver.red(page(#"""

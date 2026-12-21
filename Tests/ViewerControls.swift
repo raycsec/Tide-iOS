@@ -5,16 +5,26 @@ final class ViewerControls: XCTestCase {
     func testGalleryControls() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-TideUITest", "-GalleryProbe", "-AppleLanguages", "(zh-Hans)"]
+        app.launchArguments = ["-TideUITest", "-CheckVersions", "-AppleLanguages", "(zh-Hans)"]
         app.launch()
+        var finished = false
+        defer {
+            if !finished {
+                print("Gallery accessibility tree after failure", app.debugDescription)
+            }
+        }
+        let tile = app.descendants(matching: .any)["photo.preview.0"]
+        XCTAssertTrue(tile.waitForExistence(timeout: 40), "No photo tile")
+        tile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let close = app.buttons["viewer.close"]
         let select = app.buttons["viewer.select"]
         let zoom = app.buttons["viewer.fit"]
         let quality = app.buttons["viewer.quality"]
         let share = app.buttons["viewer.share"]
         XCTAssertTrue(close.waitForExistence(timeout: 30))
-        for button in [close, select, zoom, quality, share] {
-            XCTAssertTrue(button.waitForExistence(timeout: 5), button.identifier)
+        for (button, name) in [(close,"close"), (select,"select"), (zoom,"zoom"), (quality,"specs"), (share,"share")] {
+            XCTAssertTrue(button.waitForExistence(timeout: 10),name)
+            print("GALLERY-HIT",button.identifier,button.label,button.frame,button.isHittable)
             XCTAssertTrue(button.isHittable, button.identifier)
             XCTAssertGreaterThanOrEqual(button.frame.size.width, 51, button.identifier)
             XCTAssertGreaterThanOrEqual(button.frame.size.height, 51, button.identifier)
@@ -33,10 +43,20 @@ final class ViewerControls: XCTestCase {
         XCTAssertEqual(zoom.label, fitLabel)
         quality.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5)).tap()
         let done = app.buttons["photo.options.done"]
-        XCTAssertTrue(done.waitForExistence(timeout: 8))
+        XCTAssertTrue(done.waitForExistence(timeout: 15))
+        let png = app.buttons["photo.version.PNG.720"]
+        XCTAssertTrue(png.waitForExistence(timeout: 10))
+        if !png.isHittable { app.swipeUp() }
+        png.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 15))
+        XCTAssertTrue(quality.label.contains("PNG"), quality.label)
+        XCTAssertTrue(quality.label.contains("720"), quality.label)
+        quality.tap()
+        XCTAssertTrue(done.waitForExistence(timeout: 15))
         done.tap()
-        XCTAssertTrue(done.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(done.waitForNonExistence(timeout: 15))
         close.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.5)).tap()
-        XCTAssertTrue(close.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(close.waitForNonExistence(timeout: 15))
+        finished = true
     }
 }

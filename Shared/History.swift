@@ -115,10 +115,13 @@ struct HistoryItem:Codable,Identifiable {
     // Older queue-only bookmarks remain history even after being unstarred.
     var favoriteOnly:Bool?=nil
     var date=Date()
-    // Derived once per decoded row. Keep the existing on-disk schema unchanged.
+    // The optional digest maps a short share link to its resolved work without
+    // saving clipboard text or another copy of an account-bearing query.
+    private var inputDigest:String?=nil
+    // Derived once per decoded row.
     fileprivate var workKey:String?
     private enum CodingKeys:String,CodingKey {
-        case url,title,site,summary,thumb,mediaKeys,favoriteOnly,date
+        case url,title,site,summary,thumb,mediaKeys,favoriteOnly,date,inputDigest
     }
     var id:String {Self.identity(site:site,url:url,title:title)}
     static func identity(site:Site,url:URL,title:String)->String {
@@ -157,6 +160,29 @@ struct HistoryItem:Codable,Identifiable {
             guard let data=try? Data(contentsOf:file,options:.mappedIfSafe) else{return nil}
             return try? JSONDecoder().decode(Post.self,from:data)
         }.value
+    }
+    private static func digest(_ url:URL)->String {
+        Data(SHA256.hash(data:Data(url.absoluteString.utf8))).base64EncodedString()
+    }
+    static func preview(for input:URL) async -> Post? {
+        guard !Task.isCancelled,input.scheme=="https",input.path.count>1 || input.query != nil else{return nil}
+        let job=Task.detached(priority:.userInitiated){ ()->Post? in
+            let site=Site.detect(input)
+            let key=Self.digest(input)
+            let id=Self.identity(site:site,url:input,title:"")
+            let match=Self.load().first { record in
+                if record.inputDigest==key || record.url==input {return true}
+                return site != .web && site==record.site && record.id==id
+            }
+            guard !Task.isCancelled,let match,let bytes=try? Data(contentsOf:match.snapshotURL,options:.mappedIfSafe),
+                  let post=try? JSONDecoder().decode(Post.self,from:bytes),!post.images.isEmpty || !post.videos.isEmpty,
+                  HistoryFavorites.key(HistoryItem(post))==HistoryFavorites.key(match) else{return nil}
+            return post
+        }
+        return await withTaskCancellationHandler {
+            let post=await job.value
+            return Task.isCancelled ? nil:post
+        } onCancel:{job.cancel()}
     }
     init(_ post:Post) {
         url=post.source;title=post.title;site=post.site;summary=post.summary;thumb=post.cover
@@ -266,7 +292,7 @@ struct HistoryItem:Codable,Identifiable {
         }
         items[i].saveSnapshot(post)
     }
-    static func record(_ post:Post){
+    static func record(_ post:Post,input:URL?=nil){
         mutationLock.lock();defer{mutationLock.unlock()}
         guard var items=read() else{return}
         var item=HistoryItem(post)
@@ -274,6 +300,10 @@ struct HistoryItem:Codable,Identifiable {
         item.workKey=key
         var prior:HistoryItem?
         if let i=items.firstIndex(where:{$0.workKey==key}) {prior=items.remove(at:i)}
+        if let input,input != post.source,input.scheme=="https",
+           input.path.count>1 || input.query != nil {
+            item.inputDigest=digest(input)
+        }else{item.inputDigest=prior?.inputDigest}
         items.insert(item,at:0)
         guard commit(items) else{return}
         item.saveSnapshot(post,replacing:prior)

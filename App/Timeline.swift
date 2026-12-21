@@ -229,6 +229,11 @@ private struct HistoryRow:View {
     let item:HistoryListing
     let favorite:Bool
     private var entry:HistoryEntry {item.entry}
+    private struct CoverKey: Equatable {
+        let url:URL
+        let date:Date
+        let file:UUID?
+    }
     @State private var first:PreviewSource?
     @State private var checked=false
     var body:some View {
@@ -249,8 +254,12 @@ private struct HistoryRow:View {
                         .accessibilityLabel("已收藏")
                 }
             }
-            .task(id:entry.record.date){
+            .task(id:CoverKey(url:entry.record.url,date:entry.record.date,file:entry.files.first?.id)){
+                // Removing the last download leaves the same history row on
+                // screen. Switch back to its Photos-backed snapshot as well.
                 if entry.files.isEmpty {
+                    checked=false
+                    first=nil
                     let post=await entry.record.snapshot()
                     guard !Task.isCancelled else{return}
                     if let post,let item=post.images.first ?? post.videos.first {
@@ -290,6 +299,7 @@ struct HistoryDetail:View {
     @State private var pending=false
     @State private var error=""
     @State private var request=0
+    @State private var handled=0
     @State private var refreshedFiles:[Transfer]?
     @Environment(\.dismiss) private var dismiss
     private var record:HistoryItem {entry.record}
@@ -301,7 +311,9 @@ struct HistoryDetail:View {
         return record.url.path.count>1 || record.url.query != nil
     }
     private var completedFiles:AnyPublisher<[Transfer],Never> {
-        center.$rows.map { (rows:[Transfer])->[Transfer] in
+        // Timeline already provides the current list of verified files.
+        guard dismissOnSubmit else {return Empty<[Transfer],Never>().eraseToAnyPublisher()}
+        return center.$rows.map { (rows:[Transfer])->[Transfer] in
             rows.filter{$0.phase == .finished}
         }.removeDuplicates(by:{ (lhs:[Transfer],rhs:[Transfer]) -> Bool in
             lhs.map(\.id)==rhs.map(\.id)
@@ -318,9 +330,21 @@ struct HistoryDetail:View {
     var body:some View {
         content
             .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if stored != nil && canLoad {
+                    ToolbarItem(placement:.topBarTrailing){
+                        Button("重新解析",systemImage:"arrow.clockwise"){request+=1}
+                            .disabled(pending)
+                    }
+                }
+            }
             .onReceive(completedFiles,perform:syncFiles)
             .refreshable{await load(force:true)}
-            .task(id:request){await load(force:request>0)}
+            .task(id:request){
+                let requested=request != handled
+                handled=request
+                await load(force:requested)
+            }
     }
     @ViewBuilder private var content:some View {
             if let post=stored {
@@ -344,6 +368,7 @@ struct HistoryDetail:View {
     }
     private func load(force:Bool=false) async {
         guard !pending else{return}
+        if !force,let stored,!stored.images.isEmpty || !stored.videos.isEmpty {return}
         pending=true;error=""
         defer{pending=false}
         if stored==nil {
@@ -393,6 +418,7 @@ struct LocalShelf:View {
     private var photos:[Resource]{viewing.map{file in
         var resource=file.localPreview
         resource.id=file.id
+        if resource.codec==nil {resource.codec=PhotoVersion.format(file.fileExt)}
         return resource
     }}
     var body:some View {
@@ -414,7 +440,7 @@ struct LocalShelf:View {
                                     .onTapGesture{play(item)}
                                     .accessibilityAddTraits(.isButton).accessibilityLabel("预览").accessibilityAction{play(item)}
                                 HStack {
-                                    Text(item.asset.quality).font(.caption).lineLimit(2).foregroundStyle(.secondary)
+                                    Text(quality(item)).font(.caption).lineLimit(2).foregroundStyle(.secondary)
                                     Spacer(minLength:2)
                                     Menu {
                                         Button("预览",systemImage:"eye"){play(item)}
@@ -436,6 +462,11 @@ struct LocalShelf:View {
             PhotoViewer(items:photos,site:entry.record.site,index:$index,picked:$others,readOnly:true,files:viewing)
         }
         .sheet(item:$movie){file in MoviePreview(source:PreviewSource(file))}
+    }
+    private func quality(_ file:Transfer)->String {
+        var item=file.asset
+        if item.kind != .video,item.codec==nil {item.codec=PhotoVersion.format(file.fileExt)}
+        return item.quality
     }
     func play(_ item:Transfer) {
         if item.asset.kind == .video {movie=item;return}

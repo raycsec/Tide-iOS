@@ -62,6 +62,7 @@ struct PhotoOptions:View {
                                 Image(systemName:"checkmark").foregroundStyle(Color.tide).opacity(choice==v.url ? 1:0)
                             }.contentShape(.rect)
                         }.buttonStyle(.plain).disabled(!enabled)
+                            .accessibilityIdentifier("photo.version."+v.format+"."+String(v.w))
                     }
                     if displayed.isEmpty {
                         if loading {PreviewWait()}

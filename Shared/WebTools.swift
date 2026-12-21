@@ -266,6 +266,11 @@ struct WebMovies:View {
                 }
             }
         }
-        .task(id:video.id){if !history {await ForegroundPlan.prepare(video,site:.web)}}
+        .task(id:video.id){
+            guard !history else{return}
+            if !(await PreviewSource(video,site:.web,source:source).hasLocalMedia()) {
+                await ForegroundPlan.prepare(video,site:.web)
+            }
+        }
     }
 }

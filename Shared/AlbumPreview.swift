@@ -13,6 +13,7 @@ enum AlbumPreview {
     private static func request<Value>(
         timeout: Duration,
         interim: (@MainActor (Value) -> Void)? = nil,
+        allowPlaceholder: Bool = false,
         start: (@escaping Handler<Value>) -> PHImageRequestID
     ) async -> Value? {
         guard !Task.isCancelled, PreviewIndex.hasAccess else { return nil }
@@ -21,7 +22,7 @@ enum AlbumPreview {
             let cancelled = info?[PHImageCancelledKey] as? Bool == true
             let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
             if !cancelled, let value { pipe.yield((value, degraded)) }
-            if cancelled || !degraded || info?[PHImageErrorKey] != nil { pipe.finish() }
+            if cancelled || !degraded || info?[PHImageErrorKey] != nil || info?[PHImageResultIsInCloudKey] as? Bool == true && value == nil { pipe.finish() }
         }
         let timer = Task {
             do { try await Task.sleep(for: timeout) } catch { return }
@@ -32,27 +33,56 @@ enum AlbumPreview {
             pipe.finish()
             PHImageManager.default().cancelImageRequest(id)
         }
+        var placeholder: Value?
         for await (value, degraded) in updates {
             guard !Task.isCancelled, PreviewIndex.hasAccess else { return nil }
             if !degraded { return value }
+            if allowPlaceholder { placeholder = value }
             if let interim { await interim(value) }
         }
-        return nil
+        return Task.isCancelled || !PreviewIndex.hasAccess ? nil : placeholder
     }
+
+    // Share the same small bitmap between a cover and its full-screen viewer.
+    // This cache is consulted only after a fresh permission and PHAsset lookup.
+    private static let thumbs: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        #if MAIN_APP
+        cache.totalCostLimit = 12 * 1024 * 1024
+        #else
+        cache.totalCostLimit = 4 * 1024 * 1024
+        #endif
+        cache.countLimit = 64
+        return cache
+    }()
+
+    static func purge() { thumbs.removeAllObjects() }
 
     static func image(_ asset: PHAsset, pixels: Int, cloud: Bool = false,
                       interim: (@MainActor (UIImage) -> Void)? = nil) async -> UIImage? {
+        guard !Task.isCancelled, PreviewIndex.hasAccess else { return nil }
+        let version = asset.modificationDate?.timeIntervalSinceReferenceDate ?? 0
+        let key = (asset.localIdentifier + "#" + String(version)) as NSString
+        if let cached = thumbs.object(forKey: key) {
+            if pixels <= 640, let cg = cached.cgImage, max(cg.width, cg.height) >= pixels { return cached }
+            if let interim { await interim(cached) }
+        }
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = cloud
         options.isSynchronous = false
         let size = CGSize(width: pixels, height: pixels)
-        return await request(timeout: cloud ? .seconds(10) : .milliseconds(pixels > 640 ? 1200 : 500),
-                             interim: interim) { ready in
+        let result: UIImage? = await request(timeout: cloud ? .seconds(10) : .milliseconds(pixels > 640 ? 1200 : 500),
+                             interim: interim, allowPlaceholder: pixels <= 640) { ready in
             PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFit,
                                                   options: options, resultHandler: ready)
         }
+        if !Task.isCancelled, pixels <= 640, let result, let cg = result.cgImage,
+           cg.width <= 1280, cg.height <= 1280 {
+            thumbs.setObject(result, forKey: key, cost: cg.bytesPerRow * cg.height)
+        }
+        return result
     }
 
     static func live(_ asset: PHAsset, pixels: CGFloat, cloud: Bool = false) async -> PHLivePhoto? {
@@ -92,18 +122,25 @@ extension PreviewSource {
             return Frame(image: image, origin: .photos)
         }
         guard !Task.isCancelled else { return nil }
-        if let local = match.file, item.kind != .video {
+        let download = await match.download()
+        if let local = download, item.kind != .video {
             for url in local.still == local.main ? [local.main] : [local.main, local.still] {
                 guard !Task.isCancelled else { return nil }
                 if !FileManager.default.isReadableFile(atPath: url.path) { continue }
-                if pixels > 640, let interim,
-                   let cached = await ImagePipeline.shared.cached(url, pixels: 640) { await interim(cached) }
+                if pixels > 640, let interim {
+                    for size in [640, 280] {
+                        if let cached = await ImagePipeline.shared.cached(url, pixels: size) {
+                            await interim(cached)
+                            break
+                        }
+                    }
+                }
                 if let image = await ImagePipeline.shared.load(url, site: site, pixels: pixels) {
                     return Frame(image: image, origin: .downloads)
                 }
             }
         }
-        if let local = match.file, item.kind == .video,
+        if let local = download, item.kind == .video,
            let image = await PreviewPoster.frame(local.main, pixels: pixels) {
             return Frame(image: image, origin: .downloads)
         }
@@ -198,7 +235,7 @@ struct PreviewPicture<Content: View>: View {
             } else if failed {
                 if full {
                     Button("重新加载", systemImage: "arrow.clockwise") { revision += 1 }
-                        .buttonStyle(.glass).controlSize(.large)
+                        .buttonStyle(PhotoControlStyle(inset:18))
                 } else { SiteBadge(site: source.site) }
             } else { PreviewWait() }
         }

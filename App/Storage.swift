@@ -98,6 +98,7 @@ enum LocalStorage {
     static func clear() async {
         _=await DiagnosticLog.clear()
         await ImagePipeline.shared.purge()
+        AlbumPreview.purge()
         await PreviewIndex.shared.purge()
         await RecordCoverStore.shared.purge()
         await PairCache.shared.purge()

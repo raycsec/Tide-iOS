@@ -5,6 +5,7 @@ import ImageIO
 
 struct Detail:View {
     private let original:Post
+    private let input:URL?
     let center:Transfers
     @State private var updated:Post?
     @State private var imageSource:WebOrigin?
@@ -18,9 +19,9 @@ struct Detail:View {
         guard let imageSource else{return post.images}
         return post.images.filter{$0.origin==imageSource}
     }
-    init(post:Post,center:Transfers,shareClose:(()->Void)?=nil,history:HistoryEntry?=nil,
+    init(post:Post,center:Transfers,input:URL?=nil,shareClose:(()->Void)?=nil,history:HistoryEntry?=nil,
          historyPending:Bool=false,historyError:String="",onSubmit:@escaping([UUID])->Void){
-        self.original=post;self.center=center;self.shareClose=shareClose
+        self.original=post;self.input=input;self.center=center;self.shareClose=shareClose
         self.history=history;self.historyPending=historyPending;self.historyError=historyError
         self.onSubmit=onSubmit
     }
@@ -62,6 +63,7 @@ struct Detail:View {
     @AppStorage("photoPreference",store:Space.defaults) private var preference="AUTO"
     @State private var versions=[UUID:[PhotoVersion]]()
     @State private var overrides=[UUID:URL]()
+    @State private var localFormats=[UUID:String]()
     @State private var specifying:Resource?
     func adjusted(_ image:Resource)->Resource {
         PhotoVersion.resolve(image,versions:versions[image.id] ?? [],preference:preference,manual:overrides[image.id])
@@ -75,6 +77,15 @@ struct Detail:View {
         guard versions[item.id]==nil else{return}
         let available=await PhotoInspector.inspect(item,site:post.site)
         if !Task.isCancelled {versions[item.id]=available}
+    }
+    private func inspectVisible(_ item:Resource)async {
+        guard versions[item.id]==nil,!Task.isCancelled else{return}
+        if !item.urls.allSatisfy(\.isFileURL) {
+            guard history==nil else{return}
+            let preview=PreviewSource(item,site:post.site,source:post.source)
+            if await preview.hasLocalMedia(){return}
+        }
+        if !Task.isCancelled {await measure(item)}
     }
     var current:Resource? {post.videos.indices.contains(videoIndex) ? post.videos[videoIndex]:nil}
     var selected:[Resource] {
@@ -132,7 +143,7 @@ struct Detail:View {
                     HStack {
                         Text("解析结果").font(.headline)
                         Spacer()
-                        if historyPending {ProgressView()}
+                        if historyPending {PreviewWait()}
                         if !entry.record.url.isFileURL {CopyLinkButton(url:entry.record.url)}
                     }
                     if !historyError.isEmpty {Text(historyError).font(.footnote).foregroundStyle(.secondary)}
@@ -191,7 +202,10 @@ struct Detail:View {
             }
         }
         .task(id:post.id){
-            if history==nil {await PhotoInspector.prewarm(post.images,site:post.site)}
+            if history==nil {
+                let missing=await PreviewIndex.shared.uncachedImages(post)
+                if !Task.isCancelled {await PhotoInspector.prewarm(missing,site:post.site)}
+            }
         }
         .onDisappear {
             // Leaving the foreground must not cancel a confirmed download.
@@ -199,7 +213,15 @@ struct Detail:View {
         }
         .onAppear{
             #if DEBUG && targetEnvironment(simulator)
-            if ProcessInfo.processInfo.arguments.contains("-GalleryProbe") {viewer=true}
+            let arguments=ProcessInfo.processInfo.arguments
+            if !ready,arguments.contains("-GalleryProbe") || arguments.contains("-GalleryDarkProbe") {
+                // A second presentation must wait for the preview sheet to settle.
+                Task { @MainActor in
+                    try? await Task.sleep(for:.milliseconds(1100))
+                    if arguments.contains("-GalleryDarkProbe") {picked=Set(post.images.map(\.id))}
+                    showPhoto(0)
+                }
+            }
             if ProcessInfo.processInfo.arguments.contains("-FormatsProbe") {tracks=true}
             #if MAIN_APP
             if ProcessInfo.processInfo.arguments.contains("-DuplicateProbe"),!ready {
@@ -221,9 +243,9 @@ struct Detail:View {
             guard !ready else{return};ready=true
             if history==nil {
                 #if DEBUG && targetEnvironment(simulator)
-                if !ProcessInfo.processInfo.arguments.contains("-TideUITest"){HistoryItem.record(post)}
+                if !ProcessInfo.processInfo.arguments.contains("-TideUITest"){HistoryItem.record(post,input:input)}
                 #else
-                HistoryItem.record(post)
+                HistoryItem.record(post,input:input)
                 #endif
             }
             withText=Space.defaults.bool(forKey:"copy") && !post.caption.isEmpty
@@ -233,8 +255,8 @@ struct Detail:View {
         .fullScreenCover(isPresented:$viewer) {
             let snapshot=gallery.isEmpty ? post.images:gallery
             if !snapshot.isEmpty {
-                PhotoViewer(items:snapshot.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options,source:post.source)
-                    .task(id:position){if history==nil,snapshot.indices.contains(position){await measure(snapshot[position])}}
+                PhotoViewer(items:snapshot.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options,source:post.source,localFormats:localFormats)
+                    .task(id:position){if snapshot.indices.contains(position){await inspectVisible(snapshot[position])}}
             }
         }
         .sheet(item:$specifying){item in options(item)}
@@ -284,6 +306,13 @@ struct Detail:View {
             }
         }
     }
+    private func showPhoto(_ offset:Int) {
+        let items=visiblePhotos
+        guard items.indices.contains(offset) else{return}
+        gallery=items
+        position=offset
+        viewer=true
+    }
     @ViewBuilder private func imageCell(_ pic:Resource,number i:Int)->some View {
         let chosen=adjusted(pic)
         VStack(alignment:.leading,spacing:6){
@@ -296,16 +325,22 @@ struct Detail:View {
                     Text(chosen.resolution)
                 }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom)).allowsHitTesting(false)
             }
-            .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{gallery=visiblePhotos;position=i;viewer=true}
-            .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.buttonStyle(.plain).accessibilityLabel("选择图片 \(i+1)")}
-            .task(id:pic.id){if history==nil {await measure(pic)}}
+            .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{showPhoto(i)}
+            .accessibilityElement(children:.ignore)
+            .accessibilityLabel(tr("预览")+" "+String(i+1)+" · "+chosen.quality)
+            .accessibilityAddTraits(.isButton).accessibilityAction{showPhoto(i)}
+            .accessibilityIdentifier("photo.preview."+String(i))
+            .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.buttonStyle(.plain).accessibilityLabel("选择图片 \(i+1)").accessibilityAddTraits(picked.contains(pic.id) ? .isSelected:[])}
+            .task(id:pic.id){await inspectVisible(pic)}
         HStack(spacing:3){
             Button {specifying=pic} label:{
                 HStack(spacing:5){
                     Image(systemName:"slider.horizontal.3")
                     VStack(alignment:.leading,spacing:3){
-                        Text(chosen.codec ?? tr("图片规格")).fontWeight(.semibold)
-                        PreviewFileSize(source:PreviewSource(chosen,site:post.site,source:post.source)).foregroundStyle(.secondary)
+                        Text(chosen.codec ?? localFormats[pic.id] ?? tr("图片规格")).fontWeight(.semibold)
+                        PreviewFileSize(source:PreviewSource(chosen,site:post.site,source:post.source)){format in
+                            if localFormats[pic.id] != format {localFormats[pic.id]=format}
+                        }.foregroundStyle(.secondary)
                     }
                 }.frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(.rect)
             }.buttonStyle(.plain).foregroundStyle(Color.tide)
@@ -342,9 +377,9 @@ struct Detail:View {
                 .overlay{
                     Button("播放",systemImage:"play.fill"){
                         playing=withAudio(v)
-                    }.labelStyle(.iconOnly).controlSize(.large).buttonStyle(.glass)
+                    }.labelStyle(.iconOnly).buttonStyle(PhotoControlStyle())
                 }
-                .overlay(alignment:.topTrailing){Button{movie.toggle()}label:{mark(movie)}.buttonStyle(.plain)}
+                .overlay(alignment:.topTrailing){Button{movie.toggle()}label:{mark(movie)}.buttonStyle(.plain).accessibilityLabel(movie ? tr("取消选择"):tr("选择视频")).accessibilityAddTraits(movie ? .isSelected:[])}
             Button {tracks=true} label:{
                 HStack(spacing:12) {
                     Image(systemName:"slider.horizontal.3")
@@ -362,7 +397,11 @@ struct Detail:View {
             }.buttonStyle(.plain)
 
         }
-        .task(id:v.urls.first){if history==nil {await ForegroundPlan.prepare(v,site:post.site)}}
+        .task(id:v.id){
+            guard history==nil else{return}
+            let preview=PreviewSource(withAudio(v),site:post.site,source:post.source)
+            if !(await preview.hasLocalMedia()) {await ForegroundPlan.prepare(v,site:post.site)}
+        }
     }
     var caption:some View {
         VStack(alignment:.leading,spacing:12){

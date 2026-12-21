@@ -41,6 +41,14 @@ enum PhotoIndex {
         guard let bytes=try? Data(contentsOf:fallback(id)) else{return nil}
         return try? decoder.decode(AlbumDuplicates.Identity.self,from:bytes)
     }
+    // A gallery may be opened before the first storage check after an upgrade.
+    // Recover the identity for old references without modifying the index.
+    static func forPreview(_ reference:Reference)->Reference {
+        guard reference.identity==nil else{return reference}
+        var item=reference
+        item.identity=legacyIdentity(item.transfer,decoder:JSONDecoder())
+        return item
+    }
     private static func save(_ item:Reference)throws {
         // The digest prefix avoids opening every reference on each download.
         // Keep one file per PhotoKit asset, including deliberately saved copies.

@@ -14,7 +14,11 @@ import AVFoundation
         let first = await parsed.localFrame(pixels: 640)
         let firstTime = start.duration(to: clock.now)
         guard first?.origin == .photos, first?.image.cgImage != nil else { throw Problem("Album-only grid failed") }
-        let full = await parsed.picture(full: true) { _ in }
+        let visibleInfo = await parsed.displayInfo()
+        guard visibleInfo.format == "JPEG" else { throw Problem("Missing saved image format") }
+        var receivedThumb = false
+        let full = await parsed.picture(full: true) { _ in receivedThumb = true }
+        guard receivedThumb else { throw Problem("Grid bitmap was not reused by the viewer") }
         guard full?.origin == .photos, let cg = full?.image.cgImage, cg.width >= 600, cg.height >= 440
         else { throw Problem("Album-only viewer failed") }
         var direct = still
@@ -65,6 +69,7 @@ import AVFoundation
         }
         cancelled.cancel()
         guard await cancelled.value == nil else { throw Problem("Cancelled cell received an image") }
+        AlbumPreview.purge()
         await PreviewIndex.shared.purge()
         await ImagePipeline.shared.purge()
         var count = 0

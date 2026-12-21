@@ -19,13 +19,14 @@ struct ShareRoot:View {
     @ObservedObject var center=Transfers.shared
     @State private var liveShare:Resource?
     @State private var post:Post?
+    @State private var input:URL?
     @State private var status=""
     @State private var localIDs:[UUID]=[]
     @State private var loading=false
     var body:some View {
         NavigationStack {
             if let p=post {
-                Detail(post:p,center:center,shareClose:done){ids in
+                Detail(post:p,center:center,input:input,shareClose:done){ids in
                     if Space.shared != nil {done()}
                     else {localIDs=ids;post=nil}
                 }
@@ -70,6 +71,7 @@ struct ShareRoot:View {
                 let value=try? await provider.loadItem(forTypeIdentifier:type.identifier,options:nil)
                 let s=(value as? URL)?.absoluteString ?? (value as? String) ?? ((value as? Data).flatMap{String(data:$0,encoding:.utf8)} ?? "")
                 if let url=Resolver.link(s){
+                    input=url
                     do {post=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,preview:true)}
                     catch {status=error.localizedDescription}
                     return

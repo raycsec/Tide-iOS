@@ -41,6 +41,20 @@ import WebKit
         try? data.write(to:file)
         return Post(source:URL(string:"https://example.org/preview")!,site:.web,title:"Sunset · 01",images:[Resource(kind:.image,urls:[file],w:1080,h:1440)])
     }
+    static func blackPhoto() -> Post {
+        var post=example()
+        let size=CGSize(width:1440,height:810)
+        let format=UIGraphicsImageRendererFormat()
+        format.scale=1
+        let black=UIGraphicsImageRenderer(size:size,format:format).jpegData(withCompressionQuality:1){context in
+            UIColor.black.setFill()
+            context.fill(CGRect(origin:.zero,size:size))
+        }
+        let url=URL.temporaryDirectory.appendingPathComponent("viewer-black.jpg")
+        try? black.write(to:url)
+        post.images=[Resource(kind:.image,urls:[url],w:1440,h:810,codec:"JPEG")]
+        return post
+    }
     static func photoExample()->Post {
         var post=example()
         let format=UIGraphicsImageRendererFormat()
@@ -202,8 +216,22 @@ import WebKit
             }
             do {lines.append(try historyFixture(post:sample,live:item,movie:movieRecord))}
             catch {lines.append("History filter test failed: "+String(describing:error))}
-            HistoryItem.record(sample)
+            do {lines.append(try await PreviewFetchProbe.run(local:item.primary))}
+            catch {lines.append("FAIL: preview readers "+error.localizedDescription)}
+            let short=URL(string:"https://xhslink.cn/o/TestAa19")!
+            let other=URL(string:"https://xhslink.cn/o/Testaa19")!
+            HistoryItem.record(sample,input:short)
             let simulated=HistoryItem.load()
+            for _ in 0..<40 {
+                if await HistoryItem.preview(for:short) != nil {break}
+                try await Task.sleep(for:.milliseconds(25))
+            }
+            if let hit=await HistoryItem.preview(for:short),hit.id==sample.id,
+               await HistoryItem.preview(for:other)==nil,
+               let index=try? Data(contentsOf:HistoryItem.path),
+               index.range(of:Data("TestAa19".utf8))==nil {
+                lines.append("PASS: instant history by case-sensitive share link, no raw short link in index")
+            }else{lines.append("FAIL: share link lookup") }
             let temp=URL.temporaryDirectory.appendingPathComponent("TideMovies").appendingPathComponent(UUID().uuidString)
             MovieFolders.reserve(temp)
             try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)

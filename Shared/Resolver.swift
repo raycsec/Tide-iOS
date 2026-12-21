@@ -12,7 +12,7 @@ enum Site:String, Codable, CaseIterable {
         let host=u.host?.lowercased() ?? ""
         func isHost(_ d:String)->Bool { host==d || host.hasSuffix("."+d) }
         if isHost("youtube.com") || isHost("youtu.be") || isHost("youtube-nocookie.com") {return .youtube}
-        if isHost("xiaohongshu.com") || isHost("rednote.com") || isHost("xhslink.com") {return .red}
+        if isHost("xiaohongshu.com") || isHost("rednote.com") || isHost("xhslink.com") || isHost("xhslink.cn") {return .red}
         if isHost("bilibili.com") || isHost("b23.tv") || isHost("bili2233.cn") {return .bili}
         if isHost("douyin.com") || isHost("iesdouyin.com") {return .douyin}
         if isHost("weibo.com") || isHost("weibo.cn") {return .weibo}
@@ -153,7 +153,7 @@ enum Resolver {
     static let mobile="Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     static let desktop="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
     static func link(_ text:String)->URL? {
-        let input=String(text.prefix(65536)).replacingOccurrences(of:#"(?i)(?<![a-z0-9_./:@-])((?:(?:www|m)\.)?(?:youtube\.com|youtu\.be|xhslink\.com|xiaohongshu\.com|rednote\.com|bilibili\.com|b23\.tv|douyin\.com|v\.douyin\.com|weibo\.com)/)"#,with:"https://$1",options:.regularExpression)
+        let input=String(text.prefix(65536)).replacingOccurrences(of:#"(?i)(?<![a-z0-9_./:@-])((?:(?:www|m)\.)?(?:youtube\.com|youtu\.be|xhslink\.(?:com|cn)|xiaohongshu\.com|rednote\.com|bilibili\.com|b23\.tv|douyin\.com|v\.douyin\.com|weibo\.com)/)"#,with:"https://$1",options:.regularExpression)
         let links=input.hits(#"(?i)(https?://[a-z0-9._~-]+(?::\d+)?(?:[/?][a-z0-9_./?%&=+#~:@!$*'(),;\[\]\p{L}\p{M}-]*)?)"#)
             .compactMap{$0.trimmingCharacters(in:CharacterSet(charactersIn:".!')")).address}
         return links.first{Site.detect($0) != .web} ?? links.first
