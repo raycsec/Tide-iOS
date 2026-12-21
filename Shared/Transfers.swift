@@ -207,14 +207,15 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
         #endif
     }
-    func put(_ t:Transfer,persist:Bool=true){
+    func put(_ t:Transfer,persist:Bool=true,progressOrigin:String="state_update"){
         if let i=rows.firstIndex(where:{$0.id==t.id}) {
             let previous=rows[i]
             if previous.phase == .finished || t.phase == .finished {previewSnapshot=nil}
             // Covers tiny files delivered directly to didFinishDownloadingTo.
             // lastProgressAt survives a retry even when the byte count resets.
             if previous.active && previous.lastProgressAt==nil && (t.receivedBytes ?? 0)>0 {
-                DiagnosticLog.record(.firstByte,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS,trace:t.traceID)
+                DiagnosticLog.record(.firstByte,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS,trace:t.traceID,
+                                     fields:["progress_origin":progressOrigin])
             }
             if !t.active || previous.generation != t.generation || previous.lastProgressAt != t.lastProgressAt {
                 waitingNotices[t.id]=nil

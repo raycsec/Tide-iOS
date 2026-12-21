@@ -464,6 +464,15 @@ import WebKit
               TransferRecovery.missing(in:row,held:[]) == [-1],
               let plan=SegmentPlan.layout(16*SegmentPlan.first,lanes:3,validator:"fixture")
         else{throw Problem("Invalid background request inventory")}
+        let receipt=TransferRecovery.Sample(state:.completed,received:84_428,expected:84_428,status:200,error:nil)
+        let rejected=TransferRecovery.Sample(state:.completed,received:492,expected:492,status:503,error:nil)
+        let dropped=TransferRecovery.Sample(state:.completed,received:1024,expected:84_428,status:200,error:-1005)
+        guard receipt.pendingFile,receipt.canShowProgress,!rejected.pendingFile,!dropped.pendingFile
+        else{throw Problem("Invalid completed-task delivery state")}
+        var observed=row
+        observed.observe(bytes:receipt.received,expected:receipt.expected,part:nil,partner:false)
+        guard observed.phase == .running,observed.receivedBytes==84_428,observed.progress>0,observed.progress<1
+        else{throw Problem("System progress must not mark a file as saved")}
         row.plan=plan
         guard TransferRecovery.missing(in:row,held:[id+":1",id+":3"]) == [2]
         else{throw Problem("Healthy segments would be restarted")}

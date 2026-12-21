@@ -85,7 +85,7 @@ extension Transfer {
 extension Transfers {
     /// The first valid byte matters even if a server omits Content-Length.
     /// After that update the UI at most five times per second per transfer.
-    func reportBytes(_ source:Transfer,task:URLSessionDownloadTask,written:Int64,expected:Int64) {
+    func reportBytes(_ source:Transfer,task:URLSessionDownloadTask,written:Int64,expected:Int64,fromSystem:Bool=false) {
         guard written>0 else{return}
         let partner=source.ownsCompanion(task)
         let index=segment(task)
@@ -108,7 +108,7 @@ extension Transfers {
         }else if index != nil && source.plan==nil {length = -1}
         var t=source
         t.observe(bytes:written,expected:length,part:index,partner:partner)
-        put(t,persist:source.receivedBytes==nil)
+        put(t,persist:source.receivedBytes==nil,progressOrigin:fromSystem ? "system_snapshot":"progress_callback")
     }
 
     /// A one-shot check for existing system tasks, never a cancellation timer.
@@ -123,15 +123,28 @@ extension Transfers {
             guard let channel=sessions[name],!recoveryChecks.contains(name) else{continue}
             let ids=Set(candidates.filter{$0.session==name}.map(\.id))
             for t in candidates where t.session==name {noteWaiting(t)}
+            let started=RequestTrace.now
             channel.getAllTasks { [weak self] tasks in
                 Task { @MainActor in
                     guard let self,self.sessions[name] === channel else{return}
-                    for case let task as URLSessionDownloadTask in tasks where task.state == .running {
-                        guard let item=self.row(task,in:channel),ids.contains(item.id),
-                              task.response is HTTPURLResponse else{continue}
+                    for case let task as URLSessionDownloadTask in tasks {
+                        guard let item=self.row(task,in:channel),ids.contains(item.id) else{continue}
+                        let sample=TransferRecovery.Sample(task)
+                        if sample.received>0,let owner=TransferRecovery.owners([item])[task.taskIdentifier] {
+                            sample.record(item,owner:owner,taskID:task.taskIdentifier,pass:0,
+                                          started:started,baseline:RequestTrace.now)
+                        }
+                        // Progress is provisional. Only the download delegate can
+                        // accept the temporary file and advance to processing.
+                        guard sample.canShowProgress,let http=task.response as? HTTPURLResponse,
+                              (200..<300).contains(http.statusCode) else{continue}
+                        let mime=http.mimeType?.lowercased() ?? ""
+                        guard !mime.contains("html"),!mime.contains("json"),!mime.contains("mpegurl") else{continue}
                         if item.isStream {
-                            self.streamProgress(item,task:task,bytes:task.countOfBytesReceived,expected:task.countOfBytesExpectedToReceive)
-                        }else{self.reportBytes(item,task:task,written:task.countOfBytesReceived,expected:task.countOfBytesExpectedToReceive)}
+                            self.streamProgress(item,task:task,bytes:sample.received,expected:sample.expected,fromSystem:true)
+                        }else{
+                            self.reportBytes(item,task:task,written:sample.received,expected:sample.expected,fromSystem:true)
+                        }
                     }
                 }
             }

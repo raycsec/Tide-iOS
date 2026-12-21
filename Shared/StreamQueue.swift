@@ -154,7 +154,7 @@ extension Transfers {
         }
     }
 
-    func streamProgress(_ item:Transfer,task:URLSessionDownloadTask,bytes:Int64,expected:Int64){
+    func streamProgress(_ item:Transfer,task:URLSessionDownloadTask,bytes:Int64,expected:Int64,fromSystem:Bool=false){
         guard bytes>0,let i=segment(task),item.taskIDs?[i]==task.taskIdentifier,
               let work=work(for:item),!work.completed.contains(i) else{return}
         let previous=work.partial[i] ?? 0
@@ -165,7 +165,7 @@ extension Transfers {
         updated.recordBytes(work.totalBytes,secondary:false)
         let fraction=expected>0 ? min(1,Double(bytes)/Double(expected)):0
         updated.progress=max(item.progress,work.progress+0.95*fraction/Double(work.plan.count))
-        put(updated,persist:item.receivedBytes==nil)
+        put(updated,persist:item.receivedBytes==nil,progressOrigin:fromSystem ? "system_snapshot":"progress_callback")
     }
     func receiveStream(_ item:Transfer,task:URLSessionDownloadTask,file:URL){
         guard let i=segment(task),item.taskIDs?[i]==task.taskIdentifier,

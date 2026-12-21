@@ -98,7 +98,9 @@ def describe(event):
         if name in event:
             parts.append(f"{name}={event[name]}")
     keys = ("transfer_id", "request_id", "generation_id", "submission", "retry_source", "transaction", "transactions",
-            "operation", "stage", "part", "method", "host", "route", "status", "final.host", "final.route",
+            "operation", "stage", "snapshot", "system_state", "system_received_bytes", "app_bytes",
+            "system_expected_bytes", "system_error_code", "awaiting_file", "inventory_ms", "app_sample_age_ms",
+            "progress_origin", "known", "missing", "handoffs", "fallback", "part", "method", "host", "route", "status", "final.host", "final.route",
             "landing", "server.error_code", "request_sent", "response_started", "protocol", "retry_gap_ms", "before_request_ms", "download_ms", "dns_ms", "connect_ms", "tls_ms",
             "range", "server.code", "server.message", "server.msg", "result", "previous_error", "failure",
             "error.domain", "error.code",

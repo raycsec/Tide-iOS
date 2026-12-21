@@ -2,6 +2,12 @@
 
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
+## 1.7.8
+
+- 后台检查会区分系统已接收媒体、应用已收到进度和文件已落盘。系统已收完、仍待交付的匹配任务保留原请求，文件仍须通过下载回调和内容校验。
+- 诊断日志在原有任务清点时记录 `background.system_task`。对照 `system_received_bytes`、`app_bytes`、`system_state` 和 `awaiting_file` 即可核查零进度。清点不发起额外的网络请求。
+- 首次进度来源见 `progress_origin`。以 `completed` 和保存结果确定最终状态。系统任务的 `completed` 状态本身不代表保存成功。
+
 ## 1.7.7
 
 - 从「下载 → … → 任务日志」直接跨包查看任务。短编号相同时，新记录会额外核对 16 位 transfer_id。可只导出当前筛选命中的事件。事件详情在系统返回指标时列出发出请求前、等待首字节和接收响应的耗时。

@@ -87,15 +87,19 @@ import UIKit
                 }
                 // Only include this simulator series. Never export unrelated
                 // launches, and keep failure evidence even if a round fails.
-                let rows=await DiagnosticLog.entries().filter{fixtureTraces.contains($0.trace ?? "")}
-                let archive=try DiagnosticArchive.package(name:"Background.txt",entries:rows)
-                try archive.write(to:series.appendingPathComponent("BackgroundSample.zip"),options:.atomic)
+                try await exportSample(to:series)
                 try pid.write(to: folder.appendingPathComponent("cleaned"), options: .atomic)
             }
         } catch {
             let reason = (error as? Problem)?.message ?? "series error \((error as NSError).code)"
             try? Data(reason.utf8).write(to: series.appendingPathComponent("failed"), options: .atomic)
         }
+    }
+
+    private static func exportSample(to series:URL) async throws {
+        let rows=await DiagnosticLog.entries().filter{fixtureTraces.contains($0.trace ?? "")}
+        let archive=try DiagnosticArchive.package(name:"Background.txt",entries:rows)
+        try archive.write(to:series.appendingPathComponent("BackgroundSample.zip"),options:.atomic)
     }
 
     private static func fixture(in center: Transfers, live: Bool) throws -> (Data, Data?) {
@@ -313,10 +317,23 @@ import UIKit
                 }
                 if row.phase == .finished,!FileManager.default.fileExists(atPath: persisted.path) {
                     let saved=try JSONDecoder().decode(Transfer.self,from:Data(contentsOf:row.file("task.json")))
-                    if saved.id==id,saved.phase == .finished,
-                       try Data(contentsOf:saved.primary)==jpeg,
-                       let info=try? saved.resultURL.resourceValues(forKeys:[.fileSizeKey]),(info.fileSize ?? 0)>0 {
-                        try Data().write(to:persisted,options:.atomic)
+                    guard saved.id==id, saved.generation==row.generation, saved.phase == .finished,
+                          saved.session==Space.own, saved.progress==1, saved.asset.kind==photo.kind,
+                          try Data(contentsOf:saved.primary)==jpeg,
+                          let info=try? saved.resultURL.resourceValues(forKeys:[.fileSizeKey]), (info.fileSize ?? 0)>0
+                    else {throw Problem("Background persistence mismatch")}
+                    // Take an independent snapshot *before* activating the
+                    // simulator. A PID change must not discard the final round.
+                    try await exportSample(to:folder.deletingLastPathComponent())
+                    var proofs=[digest(jpeg)]
+                    if let motion {
+                        let clip=try Data(contentsOf:saved.secondary)
+                        guard motion==clip else{throw Problem("Background motion mismatch")}
+                        try await verifyPair(saved,jpeg:jpeg)
+                        proofs.append(digest(clip))
+                    }
+                    if app.applicationState == .background,!FileManager.default.fileExists(atPath:returned.path) {
+                        try Data(proofs.joined(separator:"\n").utf8).write(to:persisted,options:.atomic)
                     }
                 }
             }

@@ -450,6 +450,13 @@ def run(series, case):
                 time.monotonic()-sent_time, (folder / "received-in-background").exists(),
                 finished_in_background, (folder / "persisted-in-background").exists()), flush=True)
             diagnostics("before foreground")
+            before = folder / "persisted-in-background"
+            if before.is_file():
+                expected = [hashlib.sha256((folder / name).read_bytes()).hexdigest() for name in routes.values()]
+                if before.read_text().splitlines() != expected:
+                    raise RuntimeError("Background source verification mismatch before activation")
+                label = "paired Live Photo with timed metadata" if live else "JPEG"
+                print(f"Verified before foreground: {case}, {label}, {len(expected)} source hash(es)", flush=True)
             safari.result()
             stamp("return")
             launch_output = simctl("launch", device, bundle)

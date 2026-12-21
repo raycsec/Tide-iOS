@@ -535,6 +535,7 @@ private struct EventRow:View {
     let entry:DiagnosticEntry
     private var symbol:String {
         if entry.event.isProblem {return "exclamationmark.triangle.fill"}
+        if entry.fields?["operation"]=="background.system_task" {return "network"}
         switch entry.category {
         case "http":return "network"
         case "parse":return "doc.text.magnifyingglass"

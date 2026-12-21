@@ -138,7 +138,16 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
     }
     var summary:String {
         guard let fields else{return ""}
-        let keys=["operation","method","status","server.code","server.error_code","server.errno","server.message","error.domain","error.code","error.message","reason","host","route","stage","platform","failure","media","resolution","signal","hang_ms","outcome"]
+        if fields["operation"]=="background.system_task",
+           let state=fields["system_state"],let received=fields["system_received_bytes"],let app=fields["app_bytes"] {
+            let pending=fields["awaiting_file"]=="true" ? " · awaiting_file":""
+            return "URLSession.\(state) · \(received) B · app=\(app) B"+pending
+        }
+        if event == .backgroundDenied,let fallback=fields["fallback"] {
+            let domain=fields["error.domain"] ?? "background"
+            return domain+" · fallback="+fallback
+        }
+        let keys=["operation","progress_origin","method","status","server.code","server.error_code","server.errno","server.message","error.domain","error.code","error.message","reason","host","route","stage","platform","failure","media","resolution","signal","hang_ms","outcome"]
         return keys.compactMap{fields[$0]}.filter{!$0.isEmpty}.joined(separator:" · ")
     }
     var category:String {
