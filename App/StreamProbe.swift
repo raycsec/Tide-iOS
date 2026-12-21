@@ -45,6 +45,60 @@ private final class FixtureSource:URLProtocol {
         block.floatChannelData?[0].update(repeating:0,count:88200)
         try file.write(from:block)
     }
+    static func pairedAudio(photo:URL,movie:URL) async throws -> String {
+        let fm=FileManager.default
+        let folder=URL.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:folder,withIntermediateDirectories:false)
+        defer {try? fm.removeItem(at:folder)}
+        let sound=folder.appendingPathComponent("silent.m4a")
+        let original=folder.appendingPathComponent("source.mov")
+        let jpeg=folder.appendingPathComponent("paired.jpg")
+        let paired=folder.appendingPathComponent("paired.mov")
+        let bad=folder.appendingPathComponent("missing.mov")
+        try silence(sound)
+        try await Library.merge(movie,audio:sound,out:original)
+        let inputJPEG=try Data(contentsOf:photo),inputVideo=try Data(contentsOf:original)
+        try await Library.pair(photo,motion:original,output:jpeg,video:paired)
+        let savedImage=try Data(contentsOf:jpeg),savedMovie=try Data(contentsOf:paired)
+        let source=AVURLAsset(url:original),result=AVURLAsset(url:paired)
+        let marker=Data([255,218])
+        guard let a=inputJPEG.range(of:marker),let b=savedImage.range(of:marker),
+              inputJPEG[a.lowerBound...].elementsEqual(savedImage[b.lowerBound...]),
+              let id=LiveJPEG.identifier(savedImage),
+              let pairedID=try await result.loadMetadata(for:.quickTimeMetadata).first(where:{$0.identifier == .quickTimeMetadataContentIdentifier}),
+              try await pairedID.load(.stringValue)==id,
+              !(try await result.loadTracks(withMediaType:.metadata)).isEmpty else {
+            throw Problem("Timed pair verification failed")
+        }
+        for kind in [AVMediaType.video,.audio] {
+            guard let before=try await source.loadTracks(withMediaType:kind).first,
+                  let after=try await result.loadTracks(withMediaType:kind).first,
+                  let first=try await before.load(.formatDescriptions).first,
+                  let last=try await after.load(.formatDescriptions).first,
+                  CMFormatDescriptionGetMediaSubType(first)==CMFormatDescriptionGetMediaSubType(last),
+                  try await after.load(.timeRange).duration.seconds>1 else {
+                throw Problem("Audio or video track was lost")
+            }
+        }
+        // Cancellation and invalid media must not spoil a completed pair.
+        let aborted=Task {
+            try? await Task.sleep(for:.seconds(1))
+            try await Library.pair(photo,motion:original,output:jpeg,video:paired)
+        }
+        aborted.cancel()
+        do {try await aborted.value;throw Problem("Cancelled pair completed")} catch is CancellationError {}
+        try Data("Incomplete media".utf8).write(to:bad)
+        var rejected=false
+        do {try await Library.pair(photo,motion:bad,output:jpeg,video:paired)}
+        catch {rejected=true}
+        let names=try fm.contentsOfDirectory(atPath:folder.path)
+        guard rejected,!names.contains(where:{$0.contains(".building.")}),
+              try Data(contentsOf:jpeg)==savedImage,try Data(contentsOf:paired)==savedMovie,
+              try Data(contentsOf:photo)==inputJPEG,try Data(contentsOf:original)==inputVideo else {
+            throw Problem("Interrupted pair damaged source or output")
+        }
+        return "PASS: async Live Photo video, AAC and metadata tracks, JPEG scan, cancellation and damaged input recovery"
+    }
     static func run(movie:URL) async throws ->String {
         let audio=URL.temporaryDirectory.appendingPathComponent("silent.m4a")
         try silence(audio)

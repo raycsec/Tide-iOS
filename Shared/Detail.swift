@@ -216,12 +216,12 @@ struct Detail:View {
         .onAppear{
             #if DEBUG && targetEnvironment(simulator)
             let arguments=ProcessInfo.processInfo.arguments
-            if !ready,arguments.contains("-GalleryProbe") || arguments.contains("-GalleryDarkProbe") {
+            if !ready,arguments.contains("-GalleryProbe") || arguments.contains("-GalleryDarkProbe") || arguments.contains("-GalleryPagesProbe") {
                 // A second presentation must wait for the preview sheet to settle.
                 Task { @MainActor in
                     try? await Task.sleep(for:.milliseconds(1100))
                     if arguments.contains("-GalleryDarkProbe") {picked=Set(post.images.map(\.id))}
-                    showPhoto(0)
+                    showPhoto(arguments.contains("-GalleryPagesProbe") ? 1:0)
                 }
             }
             if ProcessInfo.processInfo.arguments.contains("-FormatsProbe") {tracks=true}

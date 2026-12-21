@@ -163,12 +163,18 @@ actor PreviewIndex {
         let photos = post.images.filter { $0.photoSource == nil && $0.urls.count > 1 }
         guard !photos.isEmpty else { return [] }
         refresh()
-        let downloads = await Transfers.shared.previewFiles()
+        var downloads: PreviewDownloads?
         var result = [Resource]()
         for photo in photos {
             guard !Task.isCancelled else { return [] }
-            if let key = AlbumDuplicates.identity(photo, site: post.site, source: post.source),
-               paths[key.key] != nil || downloads.first(key) != nil { continue }
+            if let key = AlbumDuplicates.identity(photo, site: post.site, source: post.source) {
+                if paths[key.key] != nil { continue }
+                // An album-only post needs neither a queue snapshot nor
+                // speculative requests to alternate image hosts.
+                if downloads == nil { downloads = await Transfers.shared.previewFiles() }
+                guard !Task.isCancelled else { return [] }
+                if downloads?.first(key) != nil { continue }
+            }
             result.append(photo)
         }
         return result

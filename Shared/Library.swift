@@ -1,5 +1,6 @@
 import Foundation
 @preconcurrency import AVFoundation
+import CoreMedia
 import Photos
 import ImageIO
 import UniformTypeIdentifiers
@@ -41,13 +42,34 @@ enum Library {
         try await exporter.export(to:out,as:.mov)
     }
     static func pair(_ photo:URL,motion:URL,output:URL,video:URL) async throws {
-        try? FileManager.default.removeItem(at:output)
-        try? FileManager.default.removeItem(at:video)
-        let id=try LiveJPEG.prepare(photo,output:output)
+        try Task.checkCancellation()
+        let fm=FileManager.default
+        // Keep both originals and any existing pair intact while writing.
+        // A killed preview must not leave a half-written MOV in PairCache.
+        let stillWork=output.appendingPathExtension("building.jpg")
+        let movieWork=video.appendingPathExtension("building.mov")
+        for file in [stillWork,movieWork] where fm.fileExists(atPath:file.path) {try fm.removeItem(at:file)}
+        defer {
+            try? fm.removeItem(at:stillWork)
+            try? fm.removeItem(at:movieWork)
+        }
+        let id=try LiveJPEG.prepare(photo,output:stillWork)
+        try Task.checkCancellation()
+        try await pairMotion(motion,with:id,to:movieWork)
+        try Task.checkCancellation()
+        // Each private transfer folder has one writer. Publish the movie
+        // last so that a valid cache hit always means both parts are ready.
+        for file in [video,output] where fm.fileExists(atPath:file.path) {try fm.removeItem(at:file)}
+        try fm.moveItem(at:stillWork,to:output)
+        do {try fm.moveItem(at:movieWork,to:video)}
+        catch {try? fm.removeItem(at:output);throw error}
+    }
+
+    private static func pairMotion(_ motion:URL,with id:String,to video:URL) async throws {
         let asset=AVURLAsset(url:motion)
         let duration=try await asset.load(.duration)
         let tracks=try await asset.load(.tracks)
-        guard tracks.contains(where:{$0.mediaType == .video}),duration.seconds>0 else{throw Problem("实况缺少动态视频。")}
+        guard tracks.contains(where:{$0.mediaType == .video}),duration.seconds.isFinite,duration.seconds>0 else{throw Problem("实况缺少动态视频。")}
         let reader=try AVAssetReader(asset:asset)
         let writer=try AVAssetWriter(outputURL:video,fileType:.mov)
         let marker=AVMutableMetadataItem()
@@ -55,14 +77,17 @@ enum Library {
         marker.value=id as NSString
         marker.dataType=kCMMetadataBaseDataType_UTF8 as String
         writer.metadata=[marker]
-        var pipes:[(AVAssetReaderTrackOutput,AVAssetWriterInput)]=[]
+        typealias Samples = AVAssetReaderOutput.Provider<CMReadySampleBuffer<CMSampleBuffer.DynamicContent>>
+        var pipes:[(Samples,AVAssetWriterInput.SampleBufferReceiver,Bool)]=[]
         for t in tracks where t.mediaType == .video || t.mediaType == .audio {
-            guard let hint=try await t.load(.formatDescriptions).first else {continue}
+            try Task.checkCancellation()
+            guard let hint=try await t.load(.formatDescriptions).first else {throw Problem("动态视频格式不兼容，原件已保留。")}
             let from=AVAssetReaderTrackOutput(track:t,outputSettings:nil)
+            from.alwaysCopiesSampleData=false
             let to=AVAssetWriterInput(mediaType:t.mediaType,outputSettings:nil,sourceFormatHint:hint)
             if t.mediaType == .video {to.transform=try await t.load(.preferredTransform)}
             guard reader.canAdd(from),writer.canAdd(to) else{throw Problem("动态视频格式不兼容，原件已保留。")}
-            reader.add(from);writer.add(to);pipes.append((from,to))
+            pipes.append((reader.outputProvider(for:from),writer.inputReceiver(for:to),t.mediaType == .video))
         }
         guard !pipes.isEmpty else{throw Problem("实况视频没有可读取的轨道。")}
         let name="com.apple.quicktime.still-image-time"
@@ -72,10 +97,15 @@ enum Library {
         let status=CMMetadataFormatDescriptionCreateWithMetadataSpecifications(allocator:kCFAllocatorDefault,metadataType:kCMMetadataFormatType_Boxed,metadataSpecifications:[fields] as CFArray,formatDescriptionOut:&format)
         guard status==noErr,let format=format else{throw Problem("无法建立实况时间标记。")}
         let meta=AVAssetWriterInput(mediaType:.metadata,outputSettings:nil,sourceFormatHint:format)
-        let adaptor=AVAssetWriterInputMetadataAdaptor(assetWriterInput:meta)
         guard writer.canAdd(meta) else{throw Problem("不能写入实况时间标记。")}
-        writer.add(meta)
-        guard reader.startReading(),writer.startWriting() else{throw Problem("无法读取动态视频。")}
+        let metadata=writer.inputMetadataReceiver(for:meta)
+        try Task.checkCancellation()
+        try reader.start()
+        defer {
+            if reader.status == .reading {reader.cancelReading()}
+            if writer.status == .writing {writer.cancelWriting()}
+        }
+        try writer.start()
         writer.startSession(atSourceTime:.zero)
         let still=AVMutableMetadataItem()
         still.keySpace = .quickTimeMetadata
@@ -84,35 +114,42 @@ enum Library {
         still.dataType=kCMMetadataBaseDataType_SInt8 as String
         let time=CMTime(seconds:duration.seconds/2,preferredTimescale:600)
         let range=CMTimeRange(start:time,duration:CMTime(value:1,timescale:30))
-        guard adaptor.append(AVTimedMetadataGroup(items:[still],timeRange:range)) else{
-            writer.cancelWriting();reader.cancelReading();throw Problem("实况标记写入失败。")
-        }
-        meta.markAsFinished()
-        try await withCheckedThrowingContinuation { (done:CheckedContinuation<Void,Error>) in
-            let queue=DispatchQueue(label:"app.raysec.tide.pair")
-            let group=DispatchGroup()
-            for (input,output) in pipes {
-                group.enter()
-                var ended=false
-                output.requestMediaDataWhenReady(on:queue) {
-                    guard !ended else{return}
-                    while output.isReadyForMoreMediaData {
-                        guard let sample=input.copyNextSampleBuffer(),output.append(sample) else{
-                            ended=true;output.markAsFinished();group.leave();return
-                        }
+        let stillGroup=AVTimedMetadataGroup(items:[still],timeRange:range)
+        // A separate producer per track observes AVFoundation backpressure.
+        // Waiting for one input must not prevent the others from advancing.
+        try await withThrowingTaskGroup(of:Void.self) { group in
+            group.addTask {
+                try Task.checkCancellation()
+                try await metadata.append(stillGroup)
+                metadata.finish()
+            }
+            for (provider,receiver,isVideo) in pipes {
+                group.addTask {
+                    var wrote=false
+                    while let packet=try await provider.next() {
+                        try Task.checkCancellation()
+                        try await receiver.append(packet)
+                        wrote=true
                     }
+                    if isVideo && !wrote {throw Problem("实况缺少动态视频。")}
+                    receiver.finish()
                 }
             }
-            group.notify(queue:queue) {
-                if reader.status == .failed || writer.status == .failed {
-                    writer.cancelWriting()
-                    done.resume(throwing:Problem("合成实况失败，原件已保留。"));return
-                }
-                writer.finishWriting {
-                    if writer.status == .completed {done.resume()}
-                    else {done.resume(throwing:writer.error ?? Problem("实况视频写入失败。"))}
-                }
+            do {
+                while try await group.next() != nil {}
+            } catch {
+                // Unblock sibling producers before the group waits for them.
+                group.cancelAll()
+                if reader.status == .reading {reader.cancelReading()}
+                if writer.status == .writing {writer.cancelWriting()}
+                throw error
             }
         }
+        try Task.checkCancellation()
+        guard reader.status == .completed,writer.status == .writing else{
+            throw Problem("合成实况失败，原件已保留。")
+        }
+        await writer.finishWriting()
+        guard writer.status == .completed else{throw Problem("实况视频写入失败。")}
     }
 }

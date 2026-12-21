@@ -144,6 +144,12 @@ struct Root:View {
             }
             if args.contains("-GalleryProbe"){selected=sample}
             else if args.contains("-CheckVersions"){selected=SimulatorProbe.photoExample()}
+            else if args.contains("-CheckPaging") || args.contains("-GalleryPagesProbe"){
+                var pages=sample
+                let black=SimulatorProbe.blackPhoto().images
+                pages.images=args.contains("-GalleryPagesProbe") ? black+sample.images:sample.images+black
+                selected=pages
+            }
             else if args.contains("-GalleryDarkProbe") || args.contains("-CheckAlbumLink"){
                 do {selected=try await SimulatorProbe.blackAlbumPhoto()}
                 catch {hint=error.localizedDescription}

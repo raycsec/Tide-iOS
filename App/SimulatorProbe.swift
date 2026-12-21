@@ -189,6 +189,8 @@ import WebKit
             guard let a=jpg.range(of:marker),let b=paired.range(of:marker),jpg[a.lowerBound...].elementsEqual(paired[b.lowerBound...]),
                   LiveJPEG.identifier(paired) != nil else {throw Problem("JPEG payload mismatch")}
             lines.append("Original JPEG scan verified byte-for-byte")
+            do {lines.append(try await StreamProbe.pairedAudio(photo:item.primary,movie:item.secondary))}
+            catch {lines.append("FAIL: paired audio "+error.localizedDescription)}
             let asset=AVURLAsset(url:item.file("paired.mov"))
             let metadata=try await asset.loadTracks(withMediaType:.metadata)
             guard !metadata.isEmpty else {throw Problem("Missing still-image-time track")}

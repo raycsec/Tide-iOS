@@ -3,6 +3,8 @@
 import concurrent.futures
 import hashlib
 import http.server
+import json
+import re
 import shutil
 import socketserver
 import subprocess
@@ -22,6 +24,40 @@ def simctl(*args):
     if result.returncode:
         raise RuntimeError(f"simctl {args[0]} failed ({result.returncode})")
     return result.stdout.strip()
+
+
+def report_process_exit(device, since):
+    # CI-only. Print stable categories and in-app symbols if the simulator
+    # has replaced Tide, never the report contents, paths or command line.
+    reports = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+    simulator = Path.home() / "Library" / "Developer" / "CoreSimulator" / "Devices" / device
+    found = False
+    for directory in (reports, simulator / "data" / "Library" / "Logs" / "CrashReporter"):
+        for file in directory.glob("Tide-*.ips"):
+            try:
+                if file.stat().st_mtime < since or file.stat().st_size > 6_000_000:
+                    continue
+                payload = json.loads(file.read_text().split("\n", 1)[1])
+                if payload.get("procName") != "Tide":
+                    continue
+                reason = payload.get("termination") or {}
+                exception = payload.get("exception") or {}
+                labels = [str(exception.get("type")), str(reason.get("namespace")), str(reason.get("code"))]
+                print("Simulator process exit:", *(re.sub(r"[^a-zA-Z0-9_]", "", label)[:50] for label in labels), flush=True)
+                images = payload.get("usedImages", [])
+                for thread in payload.get("threads", []):
+                    if not thread.get("triggered", False):
+                        continue
+                    for item in thread.get("frames", [])[:24]:
+                        idx = item.get("imageIndex", -1)
+                        if 0 <= idx < len(images) and images[idx].get("name") == "Tide":
+                            symbol = re.sub(r"[^a-zA-Z0-9_. ]", "", item.get("symbol") or "")
+                            print("Tide frame:", symbol[:100], flush=True)
+                found = True
+            except (ValueError, IndexError, KeyError, OSError, TypeError, AttributeError):
+                continue
+    if not found:
+        print("No matching simulator exit report at this point", flush=True)
 
 
 class LoopbackHTTPServer(http.server.ThreadingHTTPServer):
@@ -90,6 +126,7 @@ def run(series, case):
     errors = []
     diagnostic_only = threading.Event()
     stamps = {}
+    launched_at = time.time()
     origin = time.monotonic()
 
     def stamp(stage):
@@ -103,6 +140,10 @@ def run(series, case):
         callbacks = [name for name in ("received", "processing", "completed", "persisted")
                      if (folder / (name + "-in-background")).exists()]
         print(f"Probe {case} ({stage}) GETs={requests}, callbacks={callbacks}, {timing}", flush=True)
+        markers = [name for name in ("foreground", "active-again", "checking-pair", "verified", "cleaned")
+                   if (folder / name).is_file()]
+        status = folder / "last-state"
+        print("  lifecycle:", markers, "last state:", status.read_text()[:64] if status.is_file() else "pending", flush=True)
         for name in ("start", "bg2", "bg10", "bg25", "bg50", "return"):
             sample = folder / ("inventory-" + name)
             if sample.is_file():
@@ -315,11 +356,18 @@ def run(series, case):
             diagnostics("before foreground")
             safari.result()
             stamp("return")
-            simctl("launch", device, bundle)
+            launch_output = simctl("launch", device, bundle)
             print(f"Simulator reactivation command: {time.monotonic() - origin - stamps['return']:.1f}s", flush=True)
+            returned_pid = launch_output.rpartition(":")[2].strip()
+            if returned_pid.isdecimal() and returned_pid != (folder / "accepted").read_text().strip():
+                raise RuntimeError("The simulator replaced the original Tide process on return")
+            stamp("activation-command-complete")
             wait(lambda: (folder / "foreground").exists() and (folder / "verified").exists()
                  and (folder / "cleaned").exists(), 30, "foreground verification and cleanup")
             series.verify_process(folder)
+            stamp("verified")
+            print(f"Validated and cleaned {case} after reactivation in "
+                  f"{stamps['verified']-stamps['activation-command-complete']:.1f}s", flush=True)
             payloads = [(folder / name).read_bytes() for name in routes.values()]
             hashes = [hashlib.sha256(payload).hexdigest() for payload in payloads]
             if any(n != 1 for n in counts.values()) or (folder / "verified").read_text().splitlines() != hashes:
@@ -338,6 +386,7 @@ def run(series, case):
                 print(f"DEFERRED: {subject} confirmed after foreground activation only")
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             diagnostics("failure")
+            report_process_exit(device, launched_at)
             diagnostic_only.set()
             if folder.is_dir() and not (folder / "cleaned").exists():
                 (folder / "abort").touch()

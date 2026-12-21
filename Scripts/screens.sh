@@ -51,7 +51,7 @@ install() {
 shot() {
   device=$1; language=$2; style=$3; flag=$4; name=$5
   local marker=""
-  if [ "$flag" = "-GalleryProbe" ] || [ "$flag" = "-GalleryDarkProbe" ]; then
+  if [ "$flag" = "-GalleryProbe" ] || [ "$flag" = "-GalleryDarkProbe" ] || [ "$flag" = "-GalleryPagesProbe" ]; then
     marker="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents/gallery-ready"
     rm -f "$marker"
   fi
@@ -116,6 +116,12 @@ if [ "$mode" = "viewer" ]; then
     xcrun simctl io "$PHONE" screenshot out/GalleryContrast.png
     xcrun simctl ui "$PHONE" increase_contrast disabled
   fi
+  if xcrun simctl ui "$PHONE" content_size accessibility-large; then
+    sleep 3
+    xcrun simctl io "$PHONE" screenshot out/GalleryLargeType.png
+    xcrun simctl ui "$PHONE" content_size large
+    sleep 2
+  fi
   xcrun simctl terminate "$PHONE" "$bundle" || true
   rc=0
   xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -parallel-testing-enabled NO -only-testing:TideViewerTests/ViewerControls -resultBundlePath build/ViewerControls.xcresult test > build/viewer.log 2>&1 || rc=$?
@@ -137,8 +143,9 @@ if [ "$mode" = "viewer" ]; then
 import json
 from pathlib import Path
 summary=json.loads(Path("build/viewer-summary.json").read_text())
-assert summary["passedTests"] >= 2 and summary["failedTests"] == 0, summary
+assert summary["passedTests"] >= 3 and summary["failedTests"] == 0, summary
 print("PASS: native gallery hit targets, edge taps, selection, zoom, PNG 720 px switch and close")
+print("PASS: gallery tap to hide and restore controls, two-way paging and independent selections")
 print("XCUITest:",summary["passedTests"],"passed,",summary["failedTests"],"failed")
 PY
   xcrun simctl shutdown "$PHONE" || true
@@ -186,9 +193,10 @@ grep -q '^PASS: native Live Activity views' out/Build.txt
 grep -q 'Live Activity icons resolved as SF Symbols' out/Build.txt
 cp "$data/Documents/ActivityLight.png" "$data/Documents/ActivityDark.png" out/
 shot "$PHONE" zh-Hans light -URLProbe Tide
-for t in $(seq 1 55); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
+for t in $(seq 1 90); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
 grep -q 'PASS: QueueBatch export native PHLivePhoto' out/Build.txt
+grep -q 'PASS: async Live Photo video' out/Build.txt
 # Keep collecting the remaining screenshots even if this regression fails.
 background_status=0
 python3 -u Scripts/background_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?
@@ -261,6 +269,7 @@ xcrun simctl shutdown "$PHONE" || true
 boot "$DUO"
 install "$DUO"
 shot "$DUO" en light -HomeProbe Duo
+shot "$DUO" zh-Hant dark -GalleryPagesProbe DuoPages
 shot "$DUO" zh-Hant dark -GalleryProbe DuoGallery
 # When folded the inner display is off. Exercise the size transition with
 # the gallery already open. The optional helper is only built on the test

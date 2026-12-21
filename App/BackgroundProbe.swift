@@ -209,7 +209,11 @@ import UIKit
             guard FileManager.default.fileExists(atPath: entered.path) else { return }
             try? Data().write(to: returned, options: .atomic)
         }
-        defer { notices.removeObserver(off); notices.removeObserver(on) }
+        let active = notices.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            guard FileManager.default.fileExists(atPath: entered.path) else { return }
+            try? Data().write(to: folder.appendingPathComponent("active-again"), options: .atomic)
+        }
+        defer { notices.removeObserver(off); notices.removeObserver(on); notices.removeObserver(active) }
 
         let motionURL = address.deletingPathExtension().appendingPathExtension("mp4")
         let photo = Resource(kind: live ? .live : .image, urls: [address], motion: live ? [motionURL] : [])
@@ -262,10 +266,16 @@ import UIKit
         var enteredAt: TimeInterval?
         var checkpoints = [2, 10, 25, 50]
         var observedReturn = false
+        var observedState = ""
         let abort = folder.appendingPathComponent("abort")
         for _ in 0..<2400 {
             if FileManager.default.fileExists(atPath: abort.path) { throw CancellationError() }
             guard let row = center.rows.first(where: { $0.id == id }) else { throw Problem("Row disappeared") }
+            let state = String(app.applicationState.rawValue)+" "+row.phase.rawValue
+            if state != observedState {
+                observedState = state
+                try? Data(state.utf8).write(to: folder.appendingPathComponent("last-state"), options: .atomic)
+            }
             if !observedReturn, FileManager.default.fileExists(atPath: returned.path) {
                 observedReturn = true
                 snapshot("return", folder: folder, session: session, row: row)
@@ -302,6 +312,7 @@ import UIKit
                 if let motion {
                     let clip = try Data(contentsOf: disk.secondary)
                     guard clip == motion else { throw Problem("Downloaded motion track mismatch") }
+                    try Data().write(to:folder.appendingPathComponent("checking-pair"),options:.atomic)
                     try await verifyPair(disk, jpeg: file)
                     hashes.append(digest(clip))
                 }

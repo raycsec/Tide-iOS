@@ -120,22 +120,46 @@ struct PhotoViewer:View {
         }
     }
 
-    private var gallery:some View {
-        ZStack {
-            // Keep the page viewport edge-to-edge even when the status
-            // area sits on the side. Only the controls use the safe area.
-            GeometryReader { viewport in
-                TabView(selection:$index) {
-                    ForEach(Array(items.enumerated()),id:\.element.id){offset,item in
+    private var page:Binding<Int?> {
+        Binding(get:{position},set:{ value in
+            if let value,items.indices.contains(value),value != index {index=value}
+        })
+    }
+
+    // The page is always sized to the display. A native page-style TabView
+    // can clip the trailing half of an asymmetric status area until rotation.
+    // Only the toolbar layer below needs the display's safe area.
+    @ViewBuilder private func pages(in size:CGSize)->some View {
+        if items.count == 1 {
+            ZoomPage(source:preview(items[0],at:0),fill:fill,active:true,chrome:$chrome)
+                .frame(width:size.width,height:size.height)
+        }else{
+            ScrollView(.horizontal) {
+                LazyHStack(spacing:0) {
+                    ForEach(items.indices,id:\.self){offset in
                         Group {
                             if abs(offset-position)<=1 {
-                                ZoomPage(source:preview(item,at:offset),fill:fill,active:offset==position,chrome:$chrome)
-                            } else {Color.black}
-                        }.tag(offset)
+                                ZoomPage(source:preview(items[offset],at:offset),fill:fill,active:offset==position,chrome:$chrome)
+                            }else{Color.black}
+                        }
+                        .frame(width:size.width,height:size.height)
+                        .id(offset)
                     }
-                }
-                .tabViewStyle(.page(indexDisplayMode:.never))
-                .frame(width:viewport.size.width,height:viewport.size.height)
+                }.scrollTargetLayout()
+            }
+            .contentMargins(0,for:.scrollContent)
+            .scrollIndicators(.hidden)
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id:page,anchor:.center)
+            .scrollClipDisabled()
+            .frame(width:size.width,height:size.height)
+        }
+    }
+
+    private var gallery:some View {
+        ZStack {
+            GeometryReader { viewport in
+                pages(in:viewport.size)
             }.ignoresSafeArea()
             if chrome {
                 LinearGradient(stops:[
@@ -313,7 +337,7 @@ private struct ZoomPage:View {
                     }
                 }
             }.frame(width:geo.size.width,height:geo.size.height).clipped().tint(.white)
-        }.ignoresSafeArea()
+        }
         .task(id:LiveKey(source:source,active:active,attempt:attempt)){
             playback=nil
             failed=false

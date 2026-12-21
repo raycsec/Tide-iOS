@@ -76,6 +76,50 @@ final class ViewerControls: XCTestCase {
     }
 
     @MainActor
+    func testGalleryPagingAndVisibility() throws {
+        let app = open("-CheckPaging")
+        let close = app.buttons["viewer.close"]
+        let select = app.buttons["viewer.select"]
+        let description = app.buttons["viewer.quality"]
+        let original = select.label
+        select.tap()
+        let picked = select.label
+        XCTAssertNotEqual(original, picked)
+        // The transparent area between the control rows must pass through
+        // to the underlying photo, even after a control was pressed.
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        middle.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 10))
+        middle.tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 10))
+        XCTAssertEqual(select.label, picked)
+
+        func waitForDimension(_ dimension: String) {
+            let changed = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label CONTAINS %@", dimension), object: description
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 12), .completed, description.label)
+        }
+        app.swipeLeft()
+        waitForDimension("810")
+        XCTAssertEqual(select.label, original)
+        app.swipeRight()
+        waitForDimension("1080")
+        XCTAssertEqual(select.label, picked)
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 12))
+
+        let second = app.descendants(matching: .any)["photo.preview.1"]
+        XCTAssertTrue(second.waitForExistence(timeout: 12))
+        second.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 12))
+        waitForDimension("810")
+        XCTAssertEqual(select.label, original)
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 12))
+    }
+
+    @MainActor
     func testSourceCopyLink() throws {
         // Navigate via the actual tile, independently of screenshot timing.
         let app = open("-CheckAlbumLink")
