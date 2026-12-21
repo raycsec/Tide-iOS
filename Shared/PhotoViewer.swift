@@ -19,13 +19,17 @@ struct PhotoControlStyle: ButtonStyle {
             .foregroundStyle(.white)
             .padding(.horizontal, inset)
             .frame(minWidth: size, minHeight: size)
-            .glassEffect(.regular.tint(selected ? Color.switchTrack.opacity(0.94) : Color.black.opacity(0.24))
-                .interactive(), in: .capsule)
+            // Keep the rim in the foreground content. Applying it after the
+            // material can hide the side edges under the system specular pass.
             .overlay {
-                Capsule().strokeBorder(.white.opacity(contrast == .increased ? 0.64 : 0.23),
-                                       lineWidth: contrast == .increased ? 1.5 : 0.75)
+                Capsule().inset(by:0.5)
+                    .stroke(.white.opacity(contrast == .increased ? 0.64 : 0.33),
+                            lineWidth: contrast == .increased ? 1.5 : 0.85)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
+            .glassEffect(.regular.tint(selected ? Color.switchTrack.opacity(0.8) : Color(white:0.38).opacity(0.20))
+                .interactive(), in: .capsule)
             .opacity(configuration.isPressed ? 0.8 : 1)
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
             .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: configuration.isPressed)

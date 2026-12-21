@@ -10,6 +10,14 @@ import UIKit
 @MainActor enum BackgroundProbe {
     private static var running = false
 
+    // A generation lives on one submitted URLSession task. Seeing an identical
+    // header twice distinguishes a transport replay from a second submission.
+    static func mark(_ request:inout URLRequest, generation:UUID) {
+        guard running,let url=request.url,url.host=="127.0.0.1",url.scheme=="http",
+              UUID(uuidString:url.deletingPathExtension().lastPathComponent) != nil else{return}
+        request.setValue(generation.uuidString,forHTTPHeaderField:"X-Tide-Probe-ID")
+    }
+
     /// The app is launched once. Each subsequent request belongs to this
     /// series and carries only a loopback port and a fresh fixture UUID.
     private static func command(_ file: URL) async throws -> (UInt16, String) {

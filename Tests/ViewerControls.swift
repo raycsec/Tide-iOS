@@ -2,6 +2,25 @@ import XCTest
 
 final class ViewerControls: XCTestCase {
     @MainActor
+    func testAlbumCopyLink() throws {
+        continueAfterFailure = false
+        let app=XCUIApplication()
+        app.launchArguments=["-TideUITest","-GalleryDarkProbe","-AppleLanguages","(zh-Hans)"]
+        app.launch()
+        let copy=app.buttons["viewer.copy"]
+        XCTAssertTrue(copy.waitForExistence(timeout:45),"No link button for the album-only resource")
+        print("GALLERY-HIT",copy.identifier,copy.label,copy.frame,copy.isHittable)
+        XCTAssertTrue(copy.isHittable)
+        XCTAssertGreaterThanOrEqual(copy.frame.width,51)
+        XCTAssertGreaterThanOrEqual(copy.frame.height,51)
+        XCTAssertFalse(copy.frame.intersects(app.buttons["viewer.quality"].frame))
+        copy.coordinate(withNormalizedOffset:CGVector(dx:0.88,dy:0.5)).tap()
+        let close=app.buttons["viewer.close"]
+        close.coordinate(withNormalizedOffset:CGVector(dx:0.87,dy:0.5)).tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout:15))
+    }
+
+    @MainActor
     func testGalleryControls() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

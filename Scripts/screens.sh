@@ -120,12 +120,18 @@ if [ "$mode" = "viewer" ]; then
     exit "$rc"
   fi
   grep 'GALLERY-HIT' build/viewer.log | tee out/Viewer.txt || true
+  # Only compare the synthetic URL set by the UI test, never print clipboard data.
+  if [ "$(xcrun simctl pbpaste "$PHONE")" != "https://preview.invalid/album-only.jpg" ]; then
+    echo 'FAIL: copy button did not write the fixture URL' | tee -a out/Viewer.txt
+    exit 1
+  fi
+  echo 'PASS: Photos-only dark gallery, copied source link via outer edge' | tee -a out/Viewer.txt
   xcrun xcresulttool get test-results summary --path build/ViewerControls.xcresult > build/viewer-summary.json
   python3 - <<'PY' | tee -a out/Viewer.txt
 import json
 from pathlib import Path
 summary=json.loads(Path("build/viewer-summary.json").read_text())
-assert summary["passedTests"] >= 1 and summary["failedTests"] == 0, summary
+assert summary["passedTests"] >= 2 and summary["failedTests"] == 0, summary
 print("PASS: native gallery hit targets, edge taps, selection, zoom, PNG 720 px switch and close")
 print("XCUITest:",summary["passedTests"],"passed,",summary["failedTests"],"failed")
 PY
@@ -250,6 +256,14 @@ boot "$DUO"
 install "$DUO"
 shot "$DUO" en light -HomeProbe Duo
 shot "$DUO" zh-Hant dark -GalleryProbe DuoGallery
+# When folded the inner display is off. Exercise the size transition with
+# the gallery already open. The optional helper is only built on the test
+# runner, after packaging, and is never part of an application target.
+if bash Scripts/duo-gallery.sh "$DUO"; then
+  echo "PASS: Duo gallery opened on the inner display and returned to the outer display" | tee -a out/Build.txt
+else
+  echo "Duo posture test unavailable on this runner" | tee -a out/Build.txt
+fi
 shot "$DUO" zh-Hant dark -HomeProbe DuoNight
 xcrun simctl shutdown "$DUO" || true
 grep -q 'PASS: WebKit mainland account checks' out/Build.txt

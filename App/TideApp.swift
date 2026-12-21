@@ -144,7 +144,10 @@ struct Root:View {
             }
             if args.contains("-GalleryProbe"){selected=sample}
             else if args.contains("-CheckVersions"){selected=SimulatorProbe.photoExample()}
-            else if args.contains("-GalleryDarkProbe"){selected=SimulatorProbe.blackPhoto()}
+            else if args.contains("-GalleryDarkProbe"){
+                do {selected=try await SimulatorProbe.blackAlbumPhoto()}
+                catch {hint=error.localizedDescription}
+            }
             else if args.contains("-PhotoProbe"){selected=SimulatorProbe.photoExample()}
             else if args.contains("-DuplicateProbe"){selected=SimulatorProbe.duplicateExample()}
             else if args.contains("-MixedProbe"){selected=SimulatorProbe.mixedExample()}

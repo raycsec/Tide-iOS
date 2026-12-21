@@ -55,6 +55,29 @@ import WebKit
         post.images=[Resource(kind:.image,urls:[url],w:1440,h:810,codec:"JPEG")]
         return post
     }
+    // The unusable network URL exercises the same copy action as a parsed
+    // photo. No copy of the JPEG remains in this task's Downloads folder.
+    static func blackAlbumPhoto() async throws -> Post {
+        var post=blackPhoto()
+        post.source=URL(string:"https://example.org/gallery-probe")!
+        let original=post.images[0].urls[0]
+        let url=URL(string:"https://preview.invalid/album-only.jpg")!
+        post.images[0].urls=[url]
+        let source=PreviewSource(post.images[0],site:post.site,source:post.source)
+        let fm=FileManager.default
+        defer {try? fm.removeItem(at:original)}
+        if await source.match().asset==nil {
+            let record=Transfer(title:post.title,site:post.site,asset:post.images[0],album:true,retries:0,source:post.source)
+            try fm.createDirectory(at:record.folder,withIntermediateDirectories:true)
+            defer {try? fm.removeItem(at:record.folder)}
+            try fm.copyItem(at:original,to:record.primary)
+            try await Library.add(record)
+        }
+        guard let frame=await source.localFrame(pixels:320),frame.origin == .photos else{
+            throw Problem("Missing black album-only photo")
+        }
+        return post
+    }
     static func photoExample()->Post {
         var post=example()
         let format=UIGraphicsImageRendererFormat()

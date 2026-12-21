@@ -168,6 +168,7 @@ def run(series, case):
                 stamp(label)
                 diagnostics(f"{threshold}s waiting for foreground enqueue or GET")
 
+    submissions = {}
     class Response(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -177,16 +178,21 @@ def run(series, case):
             if name is None:
                 self.send_error(404)
                 return
+            marker = self.headers.get("X-Tide-Probe-ID")
             with lock:
                 counts[name] += 1
                 duplicate = counts[name] != 1
+                first_marker = submissions.setdefault(name, marker)
             stamp(name + "-GET")
             if diagnostic_only.is_set():
                 self.send_error(503)
                 return
             if duplicate:
                 stamp(name + "-duplicate-GET")
-                errors.append(f"Unexpected repeat GET for {name}")
+                origin_label = ("unmarked request" if not marker or not first_marker
+                                else "same submission" if marker == first_marker else "different submission")
+                print(f"Duplicate GET for {name} ({origin_label})", flush=True)
+                errors.append(f"Unexpected repeat GET for {name} ({origin_label})")
                 self.send_error(410)
                 return
             try:

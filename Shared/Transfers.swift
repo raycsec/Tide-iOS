@@ -302,6 +302,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             req.setValue("bytes=0-\(SegmentPlan.first-1)",forHTTPHeaderField:"Range")
             req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
         }
+        #if MAIN_APP && DEBUG && targetEnvironment(simulator)
+        BackgroundProbe.mark(&req,generation:item.generation)
+        #endif
         let task=session(item.session).downloadTask(with:req)
         var expected=SizeHeader.declared(url)
         if probe {expected=min(SegmentPlan.first,expected ?? SegmentPlan.first)}
