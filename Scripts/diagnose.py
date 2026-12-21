@@ -1,6 +1,7 @@
 """Read one or more Tide ZIP/JSONL logs locally. Requires Python 3.9+."""
 import argparse
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -29,30 +30,73 @@ def decode(data):
             yield event
 
 
+def timestamp(value):
+    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if result.tzinfo is None:
+        raise ValueError("missing time zone")
+    return result.astimezone(timezone.utc)
+
+
+def context(events, prefix):
+    # Match the build and process which produced the report. The process
+    # that imported it on a later launch may be entirely different.
+    if len(prefix) < 8:
+        raise ValueError("use at least eight characters of event_id")
+    matches = [e for e in events if e["event_id"].upper().startswith(prefix.upper())]
+    if len(matches) != 1:
+        raise ValueError("unknown or ambiguous event_id")
+    base = matches[0]
+    info = base.get("fields", {})
+    if info.get("producer") == "MetricKit":
+        start = timestamp(info.get("report_start", info.get("report_end", base["at"])))
+        end = timestamp(info.get("report_end", info.get("report_start", base["at"])))
+        pid, build = info.get("process_id"), info.get("build")
+    else:
+        start = end = timestamp(base["at"])
+        pid, build = base.get("pid"), base.get("build")
+    start -= timedelta(seconds=60)
+    end += timedelta(seconds=10)
+    return [e for e in events if e is base or (
+        start <= timestamp(e["at"]) <= end and
+        (pid is None or str(e.get("pid")) == str(pid)) and
+        (not build or str(e.get("build")) == str(build))
+    )]
+
+
 def selected(logs, args):
     unique = {}
     for path in logs:
         for e in read_log(path):
-            fields = e.get("fields", {})
-            if args.trace and e.get("trace") != args.trace:
-                continue
-            if args.task and e.get("task") != args.task:
-                continue
-            if args.request and fields.get("request_id") != args.request:
-                continue
-            if args.problems and not e.get("problem"):
-                continue
             unique.setdefault(e["event_id"], e)
-    return sorted(unique.values(), key=lambda e: e["at"])
+    events = list(unique.values())
+    if args.context:
+        events = context(events, args.context)
+    result = []
+    for e in events:
+        fields = e.get("fields", {})
+        if args.trace and e.get("trace") != args.trace:
+            continue
+        if args.task and e.get("task") != args.task:
+            continue
+        if args.request and fields.get("request_id") != args.request:
+            continue
+        if args.generation and fields.get("generation_id") != args.generation:
+            continue
+        if args.problems and not e.get("problem"):
+            continue
+        result.append(e)
+    return sorted(result, key=lambda e: e["at"])
 
 
 def describe(event):
     meta = event.get("fields", {})
-    parts = [event["at"], event["event"]]
+    parts = [event["at"], event["event"], "event_id=" + event["event_id"]]
     for name in ("trace", "task", "attempt", "code", "bytes", "elapsed_ms", "report"):
         if name in event:
             parts.append(f"{name}={event[name]}")
-    keys = ("request_id", "operation", "stage", "part", "method", "host", "route", "status",
+    keys = ("request_id", "generation_id", "submission", "retry_source", "transaction", "transactions",
+            "operation", "stage", "part", "method", "host", "route", "status", "final.host", "final.route",
+            "landing", "server.error_code", "request_sent", "response_started", "protocol", "retry_gap_ms",
             "range", "server.code", "server.message", "server.msg", "failure", "error.domain", "error.code",
             "error.message", "cause1.domain", "cause1.code", "reason", "backoff_ms", "ttfb_ms",
             "first.resolution", "images", "live", "video_versions", "signal", "at_source")
@@ -66,8 +110,9 @@ def describe(event):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("logs", nargs="+", type=Path)
-    for name in ("trace", "task", "request"):
+    for name in ("trace", "task", "request", "generation"):
         cli.add_argument("--" + name, help=f"only this {name} ID")
+    cli.add_argument("--context", metavar="EVENT_ID", help="60 s before and 10 s after the original incident")
     cli.add_argument("--problems", action="store_true", help="only errors, retries and warnings")
     cli.add_argument("--json", action="store_true", help="preserve all technical fields as JSON Lines")
     args = cli.parse_args()

@@ -11,7 +11,17 @@ extension Transfer {
         values["track"]=isSecond ? (asset.kind == .live ? "motion":"audio"):"main"
         values["handoffs"]=String(handoffs ?? 0)
         values["parts"]=String(taskIDs?.count ?? 0)
-        values["stage"]=phase.rawValue
+        switch phase {
+        case .waiting:values["stage"]="waiting"
+        case .running:values["stage"]="running"
+        case .paused:values["stage"]="paused"
+        case .processing:values["stage"]="processing"
+        case .finished:values["stage"]="finished"
+        case .failed:values["stage"]="failed"
+        case .cancelled:values["stage"]="cancelled"
+        }
+        values["generation_id"]=RequestTrace.short(generation)
+        values["progress_permille"]=String(Int(min(1,max(0,progress.isFinite ? progress:0))*1000))
         if let diagnostic,!diagnostic.isEmpty {values["failure"]=TracePrivacy.text(diagnostic)}
         if !message.isEmpty {values["outcome"]=TracePrivacy.text(message)}
         return values
@@ -31,11 +41,15 @@ final class TransferTrace {
         trace=item.traceID
         attempt=(retry ?? item.attempt)+1
         start=RequestTrace.now
+        // Only a UUID parsed from our own task tag may become a correlation ID.
+        let generation=task.taskDescription.flatMap{UUID(uuidString:String($0.prefix(36)))} ?? item.generation
+        let submission=RequestTrace.short(generation)
         var fields=[
             "stage":stage,"platform":item.site.rawValue,"media":item.asset.kind.rawValue,
             "session":item.session==Space.shareID ? "share":"app",
             "task_id":String(task.taskIdentifier),
-            "request_id":String((task.taskDescription ?? item.generation.uuidString).prefix(8))+"-"+String(task.taskIdentifier),
+            "generation_id":submission,"request_id":submission+"-"+String(task.taskIdentifier),
+            "submission":stage=="download.restored" ? "restored":"application",
             "candidate":String(max(0,item.attempt-item.retries)+1)
         ]
         if let part {fields["part"]=String(part)}
@@ -77,9 +91,15 @@ final class TransferTrace {
         fields["redirects"]=String(values.redirectCount)
         fields["transactions"]=String(values.transactionMetrics.count)
         let total=Int(values.taskInterval.duration*1000)
-        for (i,tx) in values.transactionMetrics.suffix(6).enumerated() {
+        let transactions=values.transactionMetrics
+        for i in transactions.indices.suffix(6) {
+            let tx=transactions[i]
             var summary=fields
-            summary["transaction"]=String(i+max(0,values.transactionMetrics.count-6))
+            summary["transaction"]=String(i)
+            summary["request_sent"]=String(tx.requestEndDate != nil)
+            summary["response_started"]=String(tx.responseStartDate != nil)
+            summary["request_header_bytes"]=String(tx.countOfRequestHeaderBytesSent)
+            summary["response_header_bytes"]=String(tx.countOfResponseHeaderBytesReceived)
             summary.merge(RequestTrace.http(tx.request,tx.response)){$1}
             func duration(_ name:String,_ start:Date?,_ end:Date?) {
                 if let start,let end,end>=start {summary[name+"_ms"]=String(Int((end.timeIntervalSince(start)*1000).rounded()))}
@@ -90,6 +110,24 @@ final class TransferTrace {
             duration("ttfb",tx.requestStartDate,tx.responseStartDate)
             duration("download",tx.responseStartDate,tx.responseEndDate)
             duration("before_request",values.taskInterval.start,tx.requestStartDate)
+            duration("request",tx.requestStartDate,tx.requestEndDate)
+            duration("fetch",tx.fetchStartDate,tx.responseEndDate)
+            // Report a resend only when the same task has actually sent two
+            // identical GETs with no reply to the first one. Some transports
+            // expose only the last transaction. Never infer a replay then.
+            if i>0,values.redirectCount==0,tx.request.httpMethod=="GET",tx.requestEndDate != nil {
+                let previous=transactions[i-1]
+                if previous.request.httpMethod=="GET",previous.request.url != nil,previous.request.url==tx.request.url,
+                   previous.request.value(forHTTPHeaderField:"Range")==tx.request.value(forHTTPHeaderField:"Range"),
+                   previous.requestEndDate != nil,previous.response==nil,previous.responseStartDate==nil,
+                   previous.resourceFetchType == .networkLoad,tx.resourceFetchType == .networkLoad {
+                    summary["retry_source"]="urlsession"
+                    summary["prior_transaction"]=String(i-1)
+                    summary["reason"]="no_response"
+                    duration("retry_gap",previous.requestEndDate,tx.requestStartDate)
+                    DiagnosticLog.record(.transportReplay,task:transfer,attempt:attempt,elapsedMS:total,trace:trace,fields:summary)
+                }
+            }
             summary["protocol"]=tx.networkProtocolName ?? "unknown"
             summary["reused"]=String(tx.isReusedConnection)
             summary["cellular"]=String(tx.isCellular)

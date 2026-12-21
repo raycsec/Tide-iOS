@@ -207,7 +207,9 @@ extension Transfers {
         if retries<t.retries && ![401,403,404,410].contains(code ?? 0) {
             work.retries[index]=retries+1
             t.attempt=max(t.attempt,retries+1)
-            DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:retries+1,code:code,trace:t.traceID,fields:t.traceFields)
+            DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:retries+1,code:code,trace:t.traceID,
+                                 fields:t.traceFields.merging(["part":String(index),"scope":"stream.segment",
+                                     "prior_task_id":t.taskIDs?[index].map{String($0)} ?? "unknown"]){$1})
             sendStream(t,work:work,replace:[index])
         }else{
             t.taskIDs=nil

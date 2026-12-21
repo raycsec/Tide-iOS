@@ -2,6 +2,12 @@
 
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
+## 1.7.5
+
+- 在「设置 → 诊断日志」打开异常，点「查看前后操作」。可跨包查看事件前 60 秒、事件期间和之后 10 秒内的操作，再从右上角单独导出。系统报告会按原始时段筛选，有进程号和构建号时也会核对。相邻事件只提供线索，不能单凭时间先后断定故障原因。
+- 在 HTTP 请求中查看提交编号、分片、重试来源和各阶段耗时。系统拒绝额外的后台处理时间会单独记录，已提交的 URLSession 任务仍可继续。
+- 遇到 HTTP 200 但实际跳转到错误页或登录页的情况，保留页面类型、数字错误码和可识别的提示。分享链接、账号凭据、表单和完整页面不会写进日志。
+
 ## 1.7.4
 
 - 诊断日志可按解析、请求和任务追踪。ZIP 包含技术时间线、JSON Lines 和可用的 MetricKit 报告。构建单独保留主应用和扩展的 dSYM。
@@ -15,8 +21,19 @@ iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iO
     python Scripts/diagnose.py first.zip second.zip --trace TRACE_ID
     python Scripts/diagnose.py Tide.zip --task TASK_ID --json
     python Scripts/diagnose.py Tide.zip --request REQUEST_ID
+    python Scripts/diagnose.py Tide.zip --generation GENERATION_ID
+    python Scripts/diagnose.py first.zip second.zip --context EVENT_ID
+    python Scripts/symbolicate.py Tide.zip --symbols Tide-dSYM.zip
 
 把大写占位符替换为事件详情中的具体编号。--problems 会隐藏正常响应和恢复结果。排查重试时，先找到异常，再用同一 trace 或 task 查看完整时间线。HTTP 状态在 fields.status，接口业务码在 fields.server.code，网络错误域及下层原因在 fields.error.domain、fields.cause1.domain 等字段。elapsed_ms 从该阶段开始计时，请勿跨阶段直接求和。请求中途取消、服务端没有响应、系统未提供网络指标时，相关字段可能为空。
+
+排查 0% 停顿时可按下面的顺序核对。
+
+1. 找到 queued、request、registered、firstByte，分别表示进入队列、创建请求、观察到系统任务和收到数据。没有回调时不能推断请求一定未发出。
+2. 用 task 查到同一次下载的所有记录。一个 generation_id 可以包含多个并行分片。request_id 由提交批次标识和系统任务序号组成。part 是从零开始的分片编号，range 是请求区间。对照 HTTP 状态、Content-Range、响应字节与错误域判断是哪个请求失败。
+3. retry_source 为 application、user、urlsession 时分别代表应用重试、手动重试或同一系统任务内再次发送。只有系统指标中出现两次同地址、同范围的 GET，第一次已发出且未收到响应、没有重定向时，才标记 transportReplay。系统可能只提供最后一次事务，记录里没有这个事件无法排除底层重发。
+4. 对照 background、foreground、backgroundDenied、expired、background.inventory 以及 completed。后台调度被拒绝和下载请求失败是两个独立事件。
+5. 系统报告的 at 是接收时间，fields.report_start 和 fields.report_end 是报告覆盖的时间。--context 可输入完整 event_id 或唯一的前八位。symbolicate.py 使用系统安装的 llvm-symbolizer 和同一构建的 dSYM，还原 UUID 匹配且偏移有效的应用代码帧。安装 Swift 工具链可进一步展开函数名。报告取决于系统实际交付，应用不会主动制造崩溃。
 
 ## 1.7.3
 

@@ -102,6 +102,7 @@ extension Transfers {
                 else if !TransferRecovery.missing(in:item,held:second).isEmpty {drift=true}
                 if (item.receivedBytes ?? 0)==0 || !missing.isEmpty {
                     RequestTrace.action("background.inventory",trace:item.traceID,task:item.id,values:[
+                        "generation_id":RequestTrace.short(item.generation),
                         "known":String(item.taskIDs?.count ?? 0),"missing":String(missing.count),
                         "session_first":String(first.count),"session_second":String(second.count),
                         "after_launch":String(afterLaunch),"bytes":String(item.receivedBytes ?? 0),
@@ -134,7 +135,9 @@ extension Transfers {
         }
         networkInterruptions.remove(t.generation)
         DiagnosticLog.record(network ? .retry:.recovery,task:t.id,bytes:t.receivedBytes,
-                             attempt:network ? t.attempt:t.handoffs,code:t.responseIssueCode,count:missing.count,trace:t.traceID,fields:t.traceFields)
+                             attempt:network ? t.attempt:t.handoffs,code:t.responseIssueCode,count:missing.count,trace:t.traceID,
+                             fields:t.traceFields.merging(["reason":network ? "network_interruption":"missing_in_two_snapshots",
+                                "missing_parts":missing.prefix(16).map{String($0)}.joined(separator:",")]){$1})
         if t.plan==nil {restartTrack(t)}
         else if missing.count==total {restoreParts(t)}
         else {

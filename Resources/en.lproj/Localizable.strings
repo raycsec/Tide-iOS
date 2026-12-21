@@ -620,3 +620,9 @@
 "接口返回错误" = "API returned an error";
 "分享关联事件" = "Share related events";
 "导出关联事件 ZIP" = "Export related events as ZIP";
+"后台调度未获准" = "Background scheduling declined";
+"同一请求再次发送" = "Request resent by URLSession";
+"前后操作" = "Context";
+"查看前后操作" = "View surrounding events";
+"包含事件前 60 秒和后 10 秒。系统报告按实际发生时段查找。" = "Includes 60 seconds before and 10 seconds after the incident. System reports use the original incident interval.";
+"操作失败" = "Operation failed";

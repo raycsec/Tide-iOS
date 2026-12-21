@@ -3,8 +3,8 @@ import Foundation
 enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
     case queued, started, registered, firstByte, background, foreground, waiting, retry, recovery
     case paused, resumed, cancelled, failed, processing, completed, albumFailed
-    case continued, expired, prepare, prepared, resolve, resolveFailed
-    case resolved, resolveRetry, resolveCancelled, resolveWarning, operation, lookup
+    case continued, expired, backgroundDenied, transportReplay, prepare, prepared, resolve, resolveFailed
+    case resolved, resolveRetry, resolveCancelled, resolveWarning, operation, operationError, lookup
     case request, response, httpFailure, apiFailure, transportError, metrics, decodingError, selection, saved
     case crash, hang, cpuException, diskException, launchDiagnostic, memoryWarning
 
@@ -28,6 +28,8 @@ enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
         case .albumFailed:return tr("存入相册失败")
         case .continued:return tr("后台处理已启动")
         case .expired:return tr("后台时间已到")
+        case .backgroundDenied:return tr("后台调度未获准")
+        case .transportReplay:return tr("同一请求再次发送")
         case .prepare:return tr("开始准备下载")
         case .prepared:return tr("下载准备完成")
         case .resolve:return tr("开始解析链接")
@@ -37,6 +39,7 @@ enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
         case .resolveCancelled:return tr("取消解析")
         case .resolveWarning:return tr("解析警告")
         case .operation:return tr("操作")
+        case .operationError:return tr("操作失败")
         case .lookup:return tr("预览来源")
         case .request:return tr("发出请求")
         case .response:return tr("收到响应")
@@ -57,7 +60,7 @@ enum DiagnosticEvent:String,Codable,CaseIterable,Sendable {
     }
     var isProblem:Bool {
         switch self {
-        case .retry,.recovery,.failed,.albumFailed,.expired,.resolveFailed,.resolveRetry,.resolveWarning,
+        case .operationError,.retry,.recovery,.backgroundDenied,.transportReplay,.failed,.albumFailed,.expired,.resolveFailed,.resolveRetry,.resolveWarning,
              .httpFailure,.apiFailure,.transportError,.decodingError,.crash,.hang,.cpuException,.diskException,.memoryWarning:return true
         default:return false
         }
@@ -91,7 +94,7 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
     var hasReport:Bool { systemReport != nil }
     var reportName:String {"MetricKit-"+String(id.uuidString.prefix(12))+".json"}
     var detail:String {
-        var lines=[String]()
+        var lines=["event_id="+id.uuidString]
         if let processID {lines.append("pid="+String(processID))}
         if let build {lines.append("build="+build)}
         if let process {lines.append("process="+process)}
@@ -123,16 +126,16 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
         switch event {
         case .crash,.hang,.cpuException,.diskException,.launchDiagnostic,.memoryWarning:return "system"
         case .resolve,.resolved,.resolveFailed,.resolveRetry,.resolveCancelled,.resolveWarning:return "parse"
-        case .request,.response,.httpFailure,.apiFailure,.transportError,.metrics,.decodingError:return "http"
-        case .foreground,.background,.operation,.lookup,.selection:return "action"
+        case .request,.response,.httpFailure,.apiFailure,.transportError,.transportReplay,.metrics,.decodingError:return "http"
+        case .foreground,.background,.operation,.operationError,.lookup,.selection:return "action"
         default:return "transfer"
         }
     }
     var priority:Int {
         switch event {
         case .crash,.hang,.cpuException,.diskException:return 6
-        case .resolveFailed,.failed,.albumFailed,.transportError,.httpFailure,.apiFailure,.decodingError:return 5
-        case .resolveWarning,.resolveRetry,.retry,.recovery,.expired,.memoryWarning:return 4
+        case .resolveFailed,.failed,.operationError,.albumFailed,.transportError,.httpFailure,.apiFailure,.decodingError:return 5
+        case .resolveWarning,.resolveRetry,.retry,.recovery,.expired,.backgroundDenied,.transportReplay,.memoryWarning:return 4
         case .resolved,.completed,.saved:return 3
         case .resolve,.started,.queued,.processing,.operation,.lookup,.selection,.response:return 2
         default:return 1
@@ -206,6 +209,41 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
     }
 }
 
+/// For reports delivered on a later launch, match the affected process
+/// during the incident, never the process which received the report.
+struct DiagnosticContext:Equatable,Sendable {
+    let eventID:UUID
+    let start:Date
+    let end:Date
+    let pid:Int32?
+    let build:String?
+    init(_ entry:DiagnosticEntry) {
+        eventID=entry.id
+        if let meta=entry.fields,meta["producer"]=="MetricKit" {
+            let iso=ISO8601DateFormatter()
+            iso.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+            let from=meta["report_start"].flatMap{iso.date(from:$0)}
+            let to=meta["report_end"].flatMap{iso.date(from:$0)}
+            start=(from ?? to ?? entry.date).addingTimeInterval(-60)
+            end=(to ?? from ?? entry.date).addingTimeInterval(10)
+            pid=meta["process_id"].flatMap{Int32($0)}
+            build=meta["build"]
+        } else {
+            start=entry.date.addingTimeInterval(-60)
+            end=entry.date.addingTimeInterval(10)
+            pid=entry.processID
+            build=entry.build
+        }
+    }
+    func includes(_ row:DiagnosticEntry)->Bool {
+        if row.id==eventID {return true}
+        guard row.date>=start,row.date<=end else{return false}
+        if let pid,row.processID != pid {return false}
+        if let build,!build.isEmpty,row.build != build {return false}
+        return true
+    }
+}
+
 struct DiagnosticPackage:Identifiable,Sendable {
     let id:UUID
     let start:Date
@@ -266,6 +304,9 @@ enum DiagnosticLog {
                        file:StaticString=#fileID,line:UInt=#line,function:StaticString=#function) {
         guard isEnabled else{return}
         var metadata=fields()
+        if (event == .retry || event == .resolveRetry || event == .recovery) && metadata["retry_source"]==nil {
+            metadata["retry_source"]="application"
+        }
         metadata["at_source"]="\(file):\(line)"
         metadata["function"]=String(describing:function)
         let entry=DiagnosticEntry(event,task:task,bytes:bytes,attempt:attempt,code:code,elapsedMS:elapsedMS,count:count,trace:trace ?? RequestTrace.current,fields:metadata,systemReport:systemReport)

@@ -9,12 +9,15 @@ import UIKit
 /// the app enters the background. The probe holds no background assertion.
 @MainActor enum BackgroundProbe {
     private static var running = false
+    private static var fixtureTraces=Set<String>()
 
     // A generation lives on one submitted URLSession task. Seeing an identical
     // header twice distinguishes a transport replay from a second submission.
     static func mark(_ request:inout URLRequest, generation:UUID) {
-        guard running,let url=request.url,url.host=="127.0.0.1",url.scheme=="http",
-              UUID(uuidString:url.deletingPathExtension().lastPathComponent) != nil else{return}
+        guard let url=request.url,url.host=="127.0.0.1",url.scheme=="http" else{return}
+        let foreground=url.lastPathComponent=="reconnect.jpg" && WebLink.isPublic(url)
+        let background=running && UUID(uuidString:url.deletingPathExtension().lastPathComponent) != nil
+        guard foreground || background else{return}
         request.setValue(generation.uuidString,forHTTPHeaderField:"X-Tide-Probe-ID")
     }
 
@@ -52,7 +55,8 @@ import UIKit
         guard let info = try? series.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
               info.isDirectory == true, info.isSymbolicLink != true else { return }
         running = true
-        defer { running = false }
+        fixtureTraces.removeAll()
+        defer { running = false;fixtureTraces.removeAll() }
         let fm = FileManager.default
         let pid = Data(String(ProcessInfo.processInfo.processIdentifier).utf8)
         var used = Set<String>()
@@ -81,6 +85,11 @@ import UIKit
                 guard !Transfers.shared.rows.contains(where: { $0.source == url }) else {
                     throw Problem("Previous simulator transfer still present after cleanup")
                 }
+                // Only include this simulator series. Never export unrelated
+                // launches, and keep failure evidence even if a round fails.
+                let rows=await DiagnosticLog.entries().filter{fixtureTraces.contains($0.trace ?? "")}
+                let archive=try DiagnosticArchive.package(name:"Background.txt",entries:rows)
+                try archive.write(to:series.appendingPathComponent("BackgroundSample.zip"),options:.atomic)
                 try pid.write(to: folder.appendingPathComponent("cleaned"), options: .atomic)
             }
         } catch {
@@ -218,6 +227,7 @@ import UIKit
         let motionURL = address.deletingPathExtension().appendingPathExtension("mp4")
         let photo = Resource(kind: live ? .live : .image, urls: [address], motion: live ? [motionURL] : [])
         let post = Post(source: address, site: .web, title: "Background fixture", images: [photo])
+        fixtureTraces.insert(RequestTrace.short(post.id))
         guard let id = center.enqueue([photo], post: post, album: false, retries: 0).first,
               let initial = center.rows.first(where: { $0.id == id }) else { throw Problem("Enqueue failed") }
         defer {

@@ -144,7 +144,11 @@ private final class FinalizationJob:@unchecked Sendable {
         request.requiresNetworkConnectivity=false
         request.earliestBeginDate=Date(timeIntervalSinceNow:60)
         BGTaskScheduler.shared.submitTaskRequest(request){[weak self] error in
-            if let error {RequestTrace.action("background.finalize.rejected",values:RequestTrace.error(error))}
+            if let error {
+                DiagnosticLog.record(.backgroundDenied,code:(error as NSError).code,
+                    fields:RequestTrace.error(error).merging(["stage":"background.finalize",
+                        "operation":"background.finalize.rejected","fallback":"next_transition"]){$1})
+            }
             let accepted=error==nil
             Task { @MainActor in
                 guard let self else{return}

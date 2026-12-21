@@ -23,6 +23,11 @@ enum LogChecks {
         let response=TracePrivacy.response(body,mime:"application/json")
         precondition(response["server.code"]=="10008" && response["server.message"]?.contains("permission denied")==true)
         precondition(!response.values.joined().contains("OMIT"))
+        let blocked=URL(string:"https://example.org/404?error_code=300031&redirectPath=OMIT&error_msg=当前笔记暂时无法浏览%20OMIT")!
+        let redirect=RequestTrace.http(request,HTTPURLResponse(url:blocked,statusCode:200,httpVersion:"1.1",headerFields:["Content-Type":"text/html"])!)
+        precondition(redirect["server.error_code"]=="300031" && redirect["final.route"]=="/404" && redirect["landing"]=="error")
+        precondition(redirect["server.message"]=="当前笔记暂时无法浏览" && !redirect.values.joined().contains("OMIT"))
+        precondition(TracePrivacy.landing(media,media).isEmpty)
         let cause=NSError(domain:NSPOSIXErrorDomain,code:60,userInfo:[NSLocalizedDescriptionKey:"https://media.example.org/OMIT"])
         let err=NSError(domain:NSURLErrorDomain,code:-1001,userInfo:[NSUnderlyingErrorKey:cause])
         let chain=RequestTrace.error(err)
@@ -30,6 +35,19 @@ enum LogChecks {
         let legacy=Data(#"{"id":"12345678-0123-0123-0123-123456789ABC","date":0,"event":"failed","code":-1001}"#.utf8)
         let old=try JSONDecoder().decode(DiagnosticEntry.self,from:legacy)
         precondition(old.code == -1001 && old.fields==nil && old.event.isProblem)
+        // A later process receives the report. Match by the reported build,
+        // PID and incident interval and preserve the report in the result.
+        func entry(_ event:String,_ date:Double,_ pid:Int,_ build:String,_ meta:[String:String])throws->DiagnosticEntry {
+            let object:[String:Any]=["id":UUID().uuidString,"event":event,"date":date,"processID":pid,"build":build,"fields":meta]
+            return try JSONDecoder().decode(DiagnosticEntry.self,from:JSONSerialization.data(withJSONObject:object))
+        }
+        let report=try entry("crash",86400,812,"new",["producer":"MetricKit","process_id":"400","build":"old",
+            "report_start":"2001-01-01T00:02:00.000Z","report_end":"2001-01-01T00:02:03.000Z"])
+        let window=DiagnosticContext(report)
+        let rows=try [entry("request",60,400,"old",[:]),entry("transportError",133,400,"old",[:]),
+                      entry("operation",59,400,"old",[:]),entry("request",134,400,"old",[:]),
+                      entry("operation",70,812,"old",[:]),entry("operation",70,400,"new",[:]),report]
+        precondition(rows.filter{window.includes($0)}.map{$0.event} == [.request,.transportError,.crash])
         print("PASS: diagnostic metadata, header and path privacy, nested error causes, old log decoding")
     }
 }

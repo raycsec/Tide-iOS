@@ -80,6 +80,7 @@ struct Timeline:View {
     private func favoriteButton(_ item:HistoryListing)->some View {
         let marked=favorites.contains(item.favoriteKey)
         return Button {
+            RequestTrace.action(marked ? "history.unfavorite":"history.favorite",values:TracePrivacy.endpoint(item.entry.record.url))
             guard HistoryItem.setFavorite(item.entry.record,favorite:!marked) else{storageFailure=true;return}
             reload()
             validateSelection()

@@ -53,10 +53,17 @@ import Combine
     }
     func webView(_ webView:WKWebView,didFailProvisionalNavigation navigation:WKNavigation!,withError error:Error){failed(error)}
     func webView(_ webView:WKWebView,didFail navigation:WKNavigation!,withError error:Error){failed(error)}
-    func webViewWebContentProcessDidTerminate(_ webView:WKWebView){failure = .networkError}
+    func webViewWebContentProcessDidTerminate(_ webView:WKWebView){
+        DiagnosticLog.record(.operationError,fields:["operation":"account.webview.terminated","platform":Site.red.rawValue])
+        failure = .networkError
+    }
     private func failed(_ error:Error){
         let e=error as NSError
         if e.domain==NSURLErrorDomain && e.code==NSURLErrorCancelled {return}
+        // Authentication diagnostics deliberately omit navigation data,
+        // userInfo, the website's error description and all response fields.
+        DiagnosticLog.record(.transportError,code:e.code,fields:["stage":"account.navigation",
+            "platform":Site.red.rawValue,"error.domain":TracePrivacy.text(e.domain),"error.code":String(e.code)])
         if failure==nil {failure = .networkError}
     }
     // Restrict DOM signals to account navigation. A feed author's profile or

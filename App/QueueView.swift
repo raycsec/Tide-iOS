@@ -352,7 +352,7 @@ struct QueueView:View {
         selection.removeAll()
     }
 
-    private func run(_ label:String,_ operation:@escaping @MainActor () async throws -> Void){
+    private func run(_ label:String,stage:String,_ operation:@escaping @MainActor () async throws -> Void){
         guard !busy else{return}
         busy=true
         progress=tr(label)
@@ -360,11 +360,15 @@ struct QueueView:View {
             defer {busy=false;progress=""}
             do {try await operation()}
             catch is CancellationError {return}
-            catch {notice=error.localizedDescription}
+            catch {
+                DiagnosticLog.record(.operationError,code:(error as NSError).code,
+                    fields:RequestTrace.error(error).merging(["stage":"queue","operation":stage]){$1})
+                notice=error.localizedDescription
+            }
         }
     }
     private func retry(_ item:Transfer){
-        run("核对相册…"){
+        run("核对相册…",stage:"album.check"){
             let existing=await AlbumDuplicates.matchingTransfers([item])
             guard !center.rows.contains(where:{($0.active || $0.canResume) && $0.contentIdentity==item.contentIdentity}) else{
                 notice=tr("任务已在下载列表中");return
@@ -374,15 +378,16 @@ struct QueueView:View {
     }
     private func checkAlbum(_ batch:QueueBatch){
         guard !batch.items.isEmpty else{return}
-        run("核对相册…"){
+        run("核对相册…",stage:"album.check"){
             guard await Library.prepare() else {throw Problem("请允许添加到相册，文件仍保留在下载中。")}
             let existing=await batch.duplicates()
+            RequestTrace.action("downloads.album_check",values:["count":String(batch.items.count),"duplicates":String(existing.count)])
             if existing.isEmpty {await storeItems(batch,skipping:[])}
             else {decision = .save(batch,existing)}
         }
     }
     private func save(_ batch:QueueBatch,skipping:Set<UUID>){
-        run("存入相册"){await storeItems(batch,skipping:skipping)}
+        run("存入相册",stage:"album.save"){await storeItems(batch,skipping:skipping)}
     }
     private func storeItems(_ batch:QueueBatch,skipping:Set<UUID>) async {
         var failedItems=Set<UUID>()
@@ -399,13 +404,15 @@ struct QueueView:View {
     }
     private func shareBatch(_ batch:QueueBatch){
         guard !batch.items.isEmpty else{return}
-        run("准备分享…"){
+        RequestTrace.action("downloads.share",values:["count":String(batch.items.count)])
+        run("准备分享…",stage:"download.share"){
             let export=try await batch.prepareShare()
             sharing=ShareFiles(files:export.files,export:export)
         }
     }
     private func share(_ t:Transfer){
         guard !t.active && !t.canResume else{return}
+        RequestTrace.action("download.share",trace:t.traceID,task:t.id,values:t.traceFields)
         if t.phase == .finished {
             if t.asset.kind == .live {shareBatch(QueueBatch(items:[t]));return}
             let files=QueueBatch(items:[t]).files

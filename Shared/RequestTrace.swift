@@ -79,7 +79,28 @@ enum TracePrivacy {
         }
         return result
     }
-    static func response(_ sample:Data,mime:String)->[String:String] {
+    /// Only known error landing routes, never the redirect target or form.
+    static func landing(_ requested:URL?,_ final:URL?)->[String:String] {
+        guard let final,let scheme=final.scheme,["http","https"].contains(scheme) else{return [:]}
+        let name=final.lastPathComponent.lowercased()
+        guard ["404","404.html","error","login"].contains(name) else{return [:]}
+        let items=URLComponents(url:final,resolvingAgainstBaseURL:false)?.queryItems ?? []
+        let code=items.first{$0.name.lowercased()=="error_code"}?.value
+        var fields=[String:String]()
+        if let code,code.utf8.count<=10,let number=Int(code),number != 0 {
+            fields["server.error_code"]=String(number)
+        }
+        guard requested != final || !fields.isEmpty else{return [:]}
+        fields["landing"]=name=="login" ? "authentication":"error"
+        if let hint=items.first(where:{$0.name.lowercased()=="error_msg"})?.value {
+            // The query can include a full share URL, tokens and user IDs.
+            // Only a fixed phrase from the same allowlist as HTML may survive.
+            let known=response(Data(hint.utf8.prefix(1024)),mime:"text/plain",allowJSON:false)
+            fields["server.message"]=known["server.message"]
+        }
+        return fields
+    }
+    static func response(_ sample:Data,mime:String,allowJSON:Bool=true)->[String:String] {
         guard !sample.isEmpty else{return [:]}
         let prefix=Data(sample.prefix(8192))
         var result=[String:String]()
@@ -93,14 +114,14 @@ enum TracePrivacy {
                 }
             }
         }
-        if let json=(try? JSONSerialization.jsonObject(with:prefix)) as? [String:Any] {
+        if allowJSON,let json=(try? JSONSerialization.jsonObject(with:prefix)) as? [String:Any] {
             extract(json)
         } else if mime.contains("html") || mime.contains("text/plain") {
             let body=String(decoding:prefix,as:UTF8.self)
             // Do not copy arbitrary HTML or a login form into the export.
             let names=["Access Denied","Bad Gateway","Unauthorized","Forbidden","Too Many Requests","Not Found",
                        "Internal Server Error","Request Timeout","Service Unavailable","Gateway Timeout",
-                       "登录后查看","当前笔记暂时无法浏览","内容不存在","验证码","访问受限","请求过于频繁"]
+                       "登录后查看","当前笔记暂时无法浏览","请在 App 内查看","请在小红书 App 内查看","内容不存在","验证码","访问受限","请求过于频繁"]
             let matches=names.filter{body.localizedCaseInsensitiveContains($0)}
             if !matches.isEmpty {result["server.message"]=matches.joined(separator:" | ")}
         }
@@ -149,6 +170,7 @@ enum RequestTrace {
             fields["status"]=String(response.statusCode)
             fields["mime"]=TracePrivacy.text(response.mimeType ?? "",limit:80)
             fields["content_length"]=String(response.expectedContentLength)
+            fields.merge(TracePrivacy.landing(req?.url,response.url)){$1}
             if response.url != req?.url {
                 for (k,v) in TracePrivacy.endpoint(response.url) {fields["final."+k]=v}
             }

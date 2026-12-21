@@ -51,13 +51,39 @@ enum AccountCheck {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         if site == .douyin {request.setValue(Resolver.desktop,forHTTPHeaderField:"User-Agent")}
+        // Never log headers, URLs, payloads or messages from account checks.
+        let start=RequestTrace.now
+        var status:Int?
+        func failure(_ category:DiagnosticEvent,_ reason:String,_ error:Error?=nil) {
+            guard DiagnosticLog.isEnabled,!Task.isCancelled else{return}
+            var info=["platform":site.rawValue,"stage":"account.verify","method":"GET","reason":reason]
+            if let status {info["status"]=String(status)}
+            if let error {
+                let e=error as NSError
+                info["error.domain"]=TracePrivacy.text(e.domain)
+                info["error.code"]=String(e.code)
+            }
+            DiagnosticLog.record(category,code:(error as NSError?)?.code ?? status,elapsedMS:RequestTrace.elapsed(start),fields:info)
+        }
         do {
             let (data,reply)=try await URLSession.shared.data(for:request)
-            guard let http=reply as? HTTPURLResponse,let u=http.url,Site.detect(u)==site else{return .uncertain}
-            if http.statusCode==401{return .expired}
-            guard http.statusCode==200,let body=try JSONSerialization.jsonObject(with:data) as? Object else{return .uncertain}
-            return read(site,body)
-        } catch {return .uncertain}
+            status=(reply as? HTTPURLResponse)?.statusCode
+            guard let u=reply.url,Site.detect(u)==site else{failure(.apiFailure,"unexpected_origin");return .uncertain}
+            if status==401 {failure(.httpFailure,"expired");return .expired}
+            guard status==200 else{failure(.httpFailure,"status");return .uncertain}
+            guard let body=try JSONSerialization.jsonObject(with:data) as? Object else{
+                failure(.decodingError,"invalid_structure");return .uncertain
+            }
+            let result=read(site,body)
+            if result == .expired || result == .uncertain {
+                failure(.apiFailure,result == .expired ? "expired":"unknown_status")
+            }
+            return result
+        } catch {
+            if status != nil {failure(.decodingError,"json",error)}
+            else if (error as? URLError)?.code != .cancelled {failure(.transportError,"network",error)}
+            return .uncertain
+        }
     }
     static func read(_ site:Site,_ result:Object)->AccountState {
         let data=result.obj("data")

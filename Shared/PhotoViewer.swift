@@ -41,11 +41,13 @@ struct CopyLinkButton:View {
     let url:URL
     var compact=false
     var glass=false
+    var trace:UUID?=nil
     @State private var copied=false
     @State private var reset:Task<Void,Never>?
     private var title:String {copied ? tr("已复制"):tr("复制链接")}
     private var copy:some View {
         Button {
+            RequestTrace.action("link.copy",trace:trace,values:TracePrivacy.endpoint(url))
             UIPasteboard.general.string=url.absoluteString
             copied=true
             reset?.cancel()
@@ -224,7 +226,7 @@ struct PhotoViewer:View {
                     .allowsHitTesting(false)
                 HStack(spacing:0) {
                     Spacer(minLength:0)
-                    Button {dismiss()} label:{Image(systemName:"xmark").font(.title3.weight(.semibold))}
+                    Button {RequestTrace.action("photo.close",trace:activeTrace);dismiss()} label:{Image(systemName:"xmark").font(.title3.weight(.semibold))}
                         .buttonStyle(PhotoControlStyle())
                         .keyboardShortcut(.cancelAction)
                         .accessibilityLabel("关闭")
@@ -257,13 +259,13 @@ struct PhotoViewer:View {
                         .accessibilityIdentifier("viewer.quality")
                     if let url=current.urls.first {
                         if url.isFileURL && (current.kind == .live || !current.motion.isEmpty) {
-                            Button {liveShare=current} label:{Image(systemName:"square.and.arrow.up")}
+                            Button {RequestTrace.action("photo.share_live",trace:activeTrace);liveShare=current} label:{Image(systemName:"square.and.arrow.up")}
                                 .buttonStyle(PhotoControlStyle()).accessibilityLabel("分享实况照片").accessibilityIdentifier("viewer.share")
                         } else if url.isFileURL {
                             ShareLink(item:url){Image(systemName:"square.and.arrow.up")}
                                 .buttonStyle(PhotoControlStyle()).accessibilityLabel("分享").accessibilityIdentifier("viewer.share")
                         } else {
-                            CopyLinkButton(url:url,compact:true,glass:true)
+                            CopyLinkButton(url:url,compact:true,glass:true,trace:activeTrace)
                         }
                     }
                 }.frame(maxWidth:560)

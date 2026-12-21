@@ -155,7 +155,7 @@ struct Detail:View {
                         Text("解析结果").font(.headline)
                         Spacer()
                         if historyPending {PreviewWait()}
-                        if !entry.record.url.isFileURL {CopyLinkButton(url:entry.record.url)}
+                        if !entry.record.url.isFileURL {CopyLinkButton(url:entry.record.url,trace:post.id)}
                     }
                     if !historyError.isEmpty {Text(historyError).font(.footnote).foregroundStyle(.secondary)}
                 }
@@ -305,9 +305,11 @@ struct Detail:View {
                     }
                 }
                 if post.images.count==1,let pic=photos.first,
-                   let u=adjusted(pic).urls.first {CopyLinkButton(url:u)}
+                   let u=adjusted(pic).urls.first {CopyLinkButton(url:u,trace:post.id)}
                 Button(marked==photos.count ? tr("取消全选"):tr("全选")){
                     let ids=photos.map(\.id)
+                    RequestTrace.action(marked==photos.count ? "image.deselect_all":"image.select_all",
+                                        trace:post.id,values:["count":String(ids.count)])
                     if marked==photos.count {picked.subtract(ids)}else{picked.formUnion(ids)}
                 }
             }.frame(minHeight:36)
@@ -359,7 +361,7 @@ struct Detail:View {
             }.buttonStyle(.plain).foregroundStyle(Color.tide)
                 .accessibilityLabel("图片规格")
             if post.images.count>1,let link=chosen.urls.first {
-                CopyLinkButton(url:link,compact:true)
+                CopyLinkButton(url:link,compact:true,trace:post.id)
             }
         }.font(.caption).padding(.horizontal,4)
         }
@@ -380,22 +382,28 @@ struct Detail:View {
     @ViewBuilder private func videoSection(_ v:Resource)->some View {
         if usesWebClips {
             WebMovies(groups:post.clipGroups,source:post.source,history:history != nil,selection:$webClips){video in
+                RequestTrace.action("video.play",trace:post.id,values:RequestTrace.media(video))
                 playing=video
             }
         }else{platformVideo(v)}
     }
+    private func toggleVideo(_ v:Resource) {
+        movie.toggle()
+        RequestTrace.action(movie ? "video.select":"video.deselect",trace:post.id,values:RequestTrace.media(v))
+    }
     private func platformVideo(_ v:Resource)->some View {
         VStack(alignment:.leading,spacing:12) {
-            HStack{Text("视频").font(.headline);Spacer();if let u=v.urls.first {CopyLinkButton(url:u)};Button(movie ? tr("取消选择"):tr("选择视频")){movie.toggle()}}
+            HStack{Text("视频").font(.headline);Spacer();if let u=v.urls.first {CopyLinkButton(url:u,trace:post.id)};Button(movie ? tr("取消选择"):tr("选择视频")){toggleVideo(v)}}
             Color.clear.aspectRatio(1.65,contentMode:.fit)
                 .overlay{MediaThumbnail(source:PreviewSource(withAudio(v),site:post.site,source:post.source))}
                 .clipShape(.rect(cornerRadius:21))
                 .overlay{
                     Button("播放",systemImage:"play.fill"){
+                        RequestTrace.action("video.play",trace:post.id,values:RequestTrace.media(v))
                         playing=withAudio(v)
                     }.labelStyle(.iconOnly).buttonStyle(PhotoControlStyle())
                 }
-                .overlay(alignment:.topTrailing){Button{movie.toggle()}label:{mark(movie)}.buttonStyle(.plain).accessibilityLabel(movie ? tr("取消选择"):tr("选择视频")).accessibilityAddTraits(movie ? .isSelected:[])}
+                .overlay(alignment:.topTrailing){Button{toggleVideo(v)}label:{mark(movie)}.buttonStyle(.plain).accessibilityLabel(movie ? tr("取消选择"):tr("选择视频")).accessibilityAddTraits(movie ? .isSelected:[])}
             Button {tracks=true} label:{
                 HStack(spacing:12) {
                     Image(systemName:"slider.horizontal.3")
@@ -470,7 +478,7 @@ struct Detail:View {
                     commit(request,keepDuplicates:true)
                 }
             }
-            Button("取消",role:.cancel){}
+            Button("取消",role:.cancel){RequestTrace.action("download.cancel_confirmation",trace:post.id)}
         } message:{request in
             if request.needsLocalConsent {Text("本次仅保存到拾流，可稍后存入相册。")}
         }

@@ -46,7 +46,11 @@ private enum LogAction:Equatable {case share,saveZip,saveText,copy}
                     UIPasteboard.general.string=String(decoding:bytes,as:UTF8.self)
                     message=tr("日志已复制")
                 }
-            } catch {message=tr("导出失败，请检查可用空间。")}
+            } catch {
+                DiagnosticLog.record(.operationError,code:(error as NSError).code,
+                    fields:RequestTrace.error(error).merging(["operation":"diagnostics.export"]){$1})
+                message=tr("导出失败，请检查可用空间。")
+            }
         }
     }
 }
@@ -220,10 +224,16 @@ private struct LogQuery:Equatable,Sendable {
     var task:String?
     var trace:String?
     var request:String?
+    var context:DiagnosticContext?
     var limit=150
     var revision=0
-    var connected:Bool {trace != nil || task != nil || request != nil}
+    var connected:Bool {trace != nil || task != nil || request != nil || context != nil}
+    var label:String? {
+        if let context {return String(context.eventID.uuidString.prefix(8))+" · "+tr("前后操作")}
+        return trace ?? task ?? request
+    }
     func accepts(_ row:DiagnosticEntry)->Bool {
+        if let context,!context.includes(row) {return false}
         if let trace,row.trace != trace {return false}
         if let task,row.task != task {return false}
         if let request,row.fields?["request_id"] != request {return false}
@@ -255,9 +265,9 @@ struct DiagnosticDetailView:View {
     @State private var depth=ListDepth()
     @Environment(\.scenePhase) private var phase
 
-    private func focus(trace:String?=nil,task:String?=nil,request:String?=nil) {
+    private func focus(trace:String?=nil,task:String?=nil,request:String?=nil,context:DiagnosticContext?=nil) {
         selected=nil
-        query=LogQuery(task:task,trace:trace,request:request)
+        query=LogQuery(task:task,trace:trace,request:request,context:context)
     }
     var body:some View {
         List {
@@ -267,7 +277,7 @@ struct DiagnosticDetailView:View {
                     Picker("事件",selection:$query.scope) {
                         ForEach(EventScope.allCases,id:\.self){scope in Text(scope.label).tag(scope)}
                     }.pickerStyle(.menu)
-                    if let filter=query.trace ?? query.task ?? query.request {
+                    if let filter=query.label {
                         Button {focus()} label:{
                             HStack{
                                 Text("#"+filter).monospacedDigit()
@@ -277,12 +287,24 @@ struct DiagnosticDetailView:View {
                         }
                     }
                 }footer:{
-                    Text(query.connected ? tr("正在查看所有日志包中的关联事件。"):tr("点按事件查看原始字段。ZIP 含 TXT、JSONL 和可用的系统报告。"))
+                    if query.context != nil {
+                        Text("包含事件前 60 秒和后 10 秒。系统报告按实际发生时段查找。")
+                    } else {
+                        Text(query.connected ? tr("正在查看所有日志包中的关联事件。"):tr("点按事件查看原始字段。ZIP 含 TXT、JSONL 和可用的系统报告。"))
+                    }
                 }
                 Section {
                     ForEach(rows.enumerated(),id:\.element.id){index,entry in
                         Button {selected=entry} label:{EventRow(entry:entry).contentShape(.rect)}
                             .buttonStyle(.plain)
+                            #if DEBUG && targetEnvironment(simulator)
+                            .onAppear {
+                                let args=ProcessInfo.processInfo.arguments
+                                if index==0,args.contains("-TideUITest"),args.contains("-LogDetailProbe") {
+                                    try? Data([1]).write(to:URL.documentsDirectory.appendingPathComponent("log-detail-ready"),options:.atomic)
+                                }
+                            }
+                            #endif
                             .observeDepth(depth,id:entry.id,offset:index)
                             .contextMenu{
                                 if let trace=entry.trace {
@@ -324,7 +346,9 @@ struct DiagnosticDetailView:View {
             }
         }
         .sheet(item:$selected){entry in
-            EventInspector(entry:entry){trace,task,request in focus(trace:trace,task:task,request:request)}
+            EventInspector(entry:entry){trace,task,request,context in
+                focus(trace:trace,task:task,request:request,context:context)
+            }
         }
         .modifier(OutputPresenter(output:output))
         .onChange(of:phase){_,state in if state == .active{query.revision+=1}}
@@ -364,7 +388,7 @@ struct DiagnosticDetailView:View {
 
 private struct EventInspector:View {
     let entry:DiagnosticEntry
-    let select:(String?,String?,String?)->Void
+    let select:(String?,String?,String?,DiagnosticContext?)->Void
     @Environment(\.dismiss) private var dismiss
     @State private var json=""
     private var content:String {
@@ -376,9 +400,12 @@ private struct EventInspector:View {
             List {
                 Section {
                     EventRow(entry:entry)
-                    if let trace=entry.trace {Button("追踪本次解析"){select(trace,nil,nil)}}
-                    if let task=entry.task {Button("只看此任务"){select(nil,task,nil)}}
-                    if let request=entry.fields?["request_id"] {Button("只看此请求"){select(nil,nil,request)}}
+                    if let trace=entry.trace {Button("追踪本次解析"){select(trace,nil,nil,nil)}}
+                    if let task=entry.task {Button("只看此任务"){select(nil,task,nil,nil)}}
+                    if let request=entry.fields?["request_id"] {Button("只看此请求"){select(nil,nil,request,nil)}}
+                    if entry.event.isProblem || entry.hasReport {
+                        Button("查看前后操作"){select(nil,nil,nil,DiagnosticContext(entry))}
+                    }
                 }
                 Section("技术字段") {
                     Text(verbatim:entry.technical)

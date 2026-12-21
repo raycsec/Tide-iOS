@@ -72,8 +72,9 @@ import Combine
             Task { @MainActor in
                 guard self.submission==token else{return}
                 for row in Transfers.shared.rows where self.ids.contains(row.id) {
-                    RequestTrace.action("background.continued.rejected",trace:row.traceID,task:row.id,
-                        values:failure.merging(["fallback":"URLSession"]) {$1})
+                    DiagnosticLog.record(.backgroundDenied,task:row.id,code:failure["error.code"].flatMap(Int.init),
+                        trace:row.traceID,fields:failure.merging(["stage":"background.continued",
+                        "operation":"background.continued.rejected","fallback":"URLSession"]) {$1})
                 }
                 self.submission=nil
                 self.ids.removeAll()

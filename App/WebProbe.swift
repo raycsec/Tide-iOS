@@ -117,8 +117,35 @@ import AVFoundation
                 guard queue.rows.contains(where:{$0.id==id && $0.phase == .finished}) else{throw Problem("Stream timeout")}
             }
             guard scanOK else{throw Problem("WebKit discovery incomplete")}
+            // The server closes the first connection after GET and before
+            // writing a status line. Check both the queue and the actual disk.
+            let lostURL=host.appendingPathComponent("reconnect.jpg")
+            let photo=Resource(kind:.image,urls:[lostURL])
+            let interrupted=Post(source:lostURL,site:.web,title:"Connection loss",images:[photo])
+            guard let dropped=queue.enqueue([photo],post:interrupted,album:false,retries:1).first else{
+                throw Problem("Interrupted download enqueue failed")
+            }
+            ids.append(dropped)
+            let limit=ContinuousClock.now.advanced(by:.seconds(100))
+            while ContinuousClock.now<limit,queue.rows.contains(where:{$0.id==dropped && $0.active}) {
+                try await Task.sleep(for:.milliseconds(150))
+            }
+            guard let restored=queue.rows.first(where:{$0.id==dropped}),restored.phase == .finished,
+                  restored.progress==1,restored.exportFiles.count==1,
+                  queue.rows.filter({$0.traceID==interrupted.id}).count==1,
+                  Transfer.readAll().filter({$0.traceID==interrupted.id && $0.phase == .finished}).count==1,
+                  try Data(contentsOf:restored.resultURL)==Data(contentsOf:root.appendingPathComponent("image.png"))
+            else {throw Problem("Connection loss recovery did not persist exactly one original image")}
+            let reconnect=RequestTrace.short(interrupted.id)
             let normal=RequestTrace.short(post.id)
-            let all=await DiagnosticLog.entries().filter{$0.trace==key || $0.trace==normal}
+            let all=await DiagnosticLog.entries().filter{$0.trace==key || $0.trace==normal || $0.trace==reconnect}
+            let restoredLog=all.filter{$0.trace==reconnect}
+            guard restoredLog.filter({$0.event == .completed}).count==1,
+                  restoredLog.filter({$0.event == .queued}).count==1,
+                  restoredLog.filter({$0.event == .response && $0.code==200}).count==1 else{
+                throw Problem("Incomplete diagnostic timeline after connection loss")
+            }
+            report("PASS: dropped connection before status, one queue row, one matching original, one persisted completion")
             guard all.contains(where:{$0.event == .httpFailure && $0.code==503 && $0.task != nil}),
                   all.contains(where:{$0.event == .retry && $0.task != nil}),
                   all.contains(where:{$0.event == .completed && $0.task != nil})

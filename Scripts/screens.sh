@@ -54,15 +54,18 @@ shot() {
   if [ "$flag" = "-GalleryProbe" ] || [ "$flag" = "-GalleryDarkProbe" ] || [ "$flag" = "-GalleryPagesProbe" ]; then
     marker="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents/gallery-ready"
     rm -f "$marker"
+  elif [ "$flag" = "-LogDetailProbe" ]; then
+    marker="$data/Documents/log-detail-ready"
+    rm -f "$marker" "$data/Documents/openLogEvent"
   fi
   xcrun simctl ui "$device" appearance "$style"
   xcrun simctl launch --terminate-running-process "$device" "$bundle" -TideUITest "$flag" -AppleLanguages "($language)"
   sleep 4
   if [ -n "$marker" ]; then
-    for t in $(seq 1 35); do if [ -f "$marker" ]; then break; fi; sleep 1; done
+    for t in $(seq 1 45); do if [ -f "$marker" ]; then break; fi; sleep 1; done
     if [ ! -f "$marker" ]; then
       xcrun simctl io "$device" screenshot "out/$name-error.png" || true
-      echo "Full screen photo failed to appear for $name"; exit 1
+      echo "No ready signal for $name"; exit 1
     fi
     sleep 2
   fi

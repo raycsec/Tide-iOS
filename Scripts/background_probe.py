@@ -6,7 +6,10 @@ import http.server
 import json
 import re
 import shutil
+import socket
+import select
 import socketserver
+import zipfile
 import subprocess
 import sys
 import threading
@@ -210,6 +213,7 @@ def run(series, case):
                 diagnostics(f"{threshold}s waiting for foreground enqueue or GET")
 
     submissions = {}
+    first_peers = {}
     class Response(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -224,6 +228,7 @@ def run(series, case):
                 counts[name] += 1
                 duplicate = counts[name] != 1
                 first_marker = submissions.setdefault(name, marker)
+                first_peer = first_peers.setdefault(name, self.connection)
             stamp(name + "-GET")
             if diagnostic_only.is_set():
                 self.send_error(503)
@@ -232,7 +237,12 @@ def run(series, case):
                 stamp(name + "-duplicate-GET")
                 origin_label = ("unmarked request" if not marker or not first_marker
                                 else "same submission" if marker == first_marker else "different submission")
-                print(f"Duplicate GET for {name} ({origin_label})", flush=True)
+                try:
+                    readable, _, _ = select.select([first_peer], [], [], 0)
+                    peer = "closed" if readable and not first_peer.recv(1, socket.MSG_PEEK) else "no EOF observed"
+                except (OSError, ValueError):
+                    peer = "unavailable"
+                print(f"Duplicate GET for {name} ({origin_label}), initial peer: {peer}", flush=True)
                 errors.append(f"Unexpected repeat GET for {name} ({origin_label})")
                 self.send_error(410)
                 return
@@ -406,6 +416,18 @@ def run(series, case):
             switch.shutdown(wait=True)
             server.shutdown()
             thread.join(timeout=1)
+            sample = series.root / "BackgroundSample.zip"
+            if sample.is_file():
+                with zipfile.ZipFile(sample) as archive:
+                    if set(archive.namelist()) != {"Background.txt", "events.jsonl"} or archive.testzip() is not None:
+                        raise RuntimeError("Invalid background event archive")
+                    data = archive.read("events.jsonl")
+                    if b"://" in data or nonce.encode() in data or series.token.encode() in data:
+                        raise RuntimeError("Unredacted URL in simulator diagnostic archive")
+                    rows = [json.loads(line) for line in data.splitlines()]
+                    if rows:
+                        shutil.copyfile(sample, "out/BackgroundSample.zip")
+                        print(f"Captured {len(rows)} background events for {len(set(e['trace'] for e in rows))} transfers", flush=True)
             if series.ready and folder.is_dir() and not folder.is_symlink():
                 shutil.rmtree(folder)
 

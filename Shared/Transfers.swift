@@ -249,6 +249,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int,liveIntent:Bool=false)->[UUID] {
         guard !assets.isEmpty else{return []}
+        #if MAIN_APP
+        // Cover direct enqueues too. Nested reservations share one finite
+        // assertion with the tap and the queued tasks, without extending it.
+        let startup=DownloadHandoff()
+        defer {startup.end()}
+        #endif
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
         var new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total,traceID:post.id)}
         // Send the first resume() before requesting UI or doing disk I/O for
@@ -565,7 +571,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     func retry(_ item:Transfer,liveIntent:Bool=false) {
         guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
               t.phase == .failed || t.phase == .cancelled else{return}
-        DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:0,code:t.responseIssueCode,trace:t.traceID,fields:t.traceFields)
+        DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:0,code:t.responseIssueCode,trace:t.traceID,fields:t.traceFields.merging(["retry_source":"user"]){$1})
         t.session=Space.own
         t.handoffs=nil
         #if MAIN_APP

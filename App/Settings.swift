@@ -115,9 +115,10 @@ struct Settings:View {
             ]
             guard let selected=targets.first(where:{args.contains($0.key)}) else{return}
             try? await Task.sleep(for:.milliseconds(350))
-            path=selected.value
             if selected.key=="-LogDetailProbe",let recent=await DiagnosticLog.packages().first(where:{$0.count>=4}) {
                 path=[.logs,.logDetail(recent.id)]
+            } else {
+                path=selected.value
             }
             if selected.key=="-LicenseProbe" {
                 if await SimulatorProbe.awaitSignal("licenseBack") {path=[.about]}

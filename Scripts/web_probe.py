@@ -5,6 +5,7 @@ import zipfile
 import http.server
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -59,6 +60,7 @@ def test(device, bundle):
     keys = [os.urandom(16), os.urandom(16)]
     counts = collections.Counter()
     lock = threading.Lock()
+    reconnect_ids = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -79,6 +81,15 @@ def test(device, bundle):
                 if not head:
                     counts[name] += 1
                 occurrence = counts[name]
+                if not head and name == "reconnect.jpg":
+                    reconnect_ids.append(self.headers.get("X-Tide-Probe-ID", ""))
+            if not head and name == "reconnect.jpg" and occurrence == 1:
+                # No response, including headers. An idempotent GET may be
+                # reissued by URLSession, or the application may need to retry.
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                self.connection.close()
+                return
             movie = (root / "sample.mp4").read_bytes()
             mid = len(movie) // 2
             mpd = f"""<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">
@@ -113,6 +124,8 @@ def test(device, bundle):
             elif name == "dead.png":
                 self.send_error(404)
                 return
+            elif name == "reconnect.jpg":
+                mime, data = "image/jpeg", (root / "image.png").read_bytes()
             elif name.endswith((".png", ".jpg")):
                 mime, data = "image/png", (root / "image.png").read_bytes()
             elif name.endswith(".mp4"):
@@ -199,6 +212,23 @@ def test(device, bundle):
                     other = next(e for e in entries if e["event"] == "httpFailure" and e.get("code") == 503)
                     task = [e for e in entries if e.get("task") == other["task"]]
                     assert all(any(e["event"] == kind for e in task) for kind in ("request", "retry", "completed"))
+                    assert len(reconnect_ids) == 2 and all(reconnect_ids)
+                    tags = [uuid.UUID(marker).hex.upper()[:16] for marker in reconnect_ids]
+                    calls = [e for e in entries if e["event"] == "request" and e["fields"]["stage"] == "download.main"]
+                    assert [e["fields"]["generation_id"] for e in calls] == list(dict.fromkeys(tags))
+                    assert len({e["task"] for e in calls}) == 1
+                    recovered = [e for e in entries if e.get("task") == calls[0]["task"]]
+                    assert sum(e["event"] == "completed" for e in recovered) == 1
+                    assert not any(e["event"] in ("failed", "cancelled") for e in recovered)
+                    retries = [e for e in recovered if e["event"] in ("retry", "recovery")]
+                    assert len(retries) == len(calls) - 1
+                    if len(calls) == 2:
+                        assert retries[0]["fields"]["retry_source"] == "application"
+                        assert any(e["event"] == "transportError" and e["fields"].get("error.domain") for e in recovered)
+                    for replay in (e for e in recovered if e["event"] == "transportReplay"):
+                        assert replay["fields"]["retry_source"] == "urlsession" and len(calls) == 1
+                    print(f"PASS: forced loss before headers, 2 wire GETs, {len(calls)} URLSession submission(s), "
+                          f"{len(retries)} application retries, 1 completion", flush=True)
                 shutil.copyfile(sample, "out/DiagnosticsSample.zip")
                 print("PASS: diagnostic ZIP CRC, JSONL, correlated request pairs, HTTP/transfer retry and redaction", flush=True)
                 time.sleep(13)

@@ -74,6 +74,13 @@ struct PageRequest {
             for (k,v) in sample where !ok || apiError || codeKeys.contains(k) || k=="server.status" || k=="server.success" {fields[k]=v}
         }
         if ok && mime.contains("html") {
+            if let landing=fields["landing"] {
+                apiError=true
+                fields["reason"]="redirect."+landing
+                if fields["server.message"]==nil {
+                    fields["server.message"]=TracePrivacy.response(body,mime:mime,allowJSON:false)["server.message"]
+                }
+            }
             let prefix=String(decoding:body.prefix(131072),as:UTF8.self)
             let markers=["__INITIAL_STATE__","__NEXT_DATA__","RENDER_DATA","og:image","og:video","ytInitialPlayerResponse","__playinfo__","__INITIAL_SSR_STATE__","window._ROUTER_DATA","<video","<img"]
             fields["markers"]=markers.filter{prefix.contains($0)}.joined(separator:",")

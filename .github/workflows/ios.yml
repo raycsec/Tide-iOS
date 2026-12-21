@@ -28,6 +28,7 @@ jobs:
         run: |
           swiftc -swift-version 5 Shared/Language.swift Shared/DiagnosticLog.swift Shared/RequestTrace.swift Shared/PageRequest.swift Tests/LogEnvironment.swift Shared/WebCatalog.swift Shared/WebMarkup.swift Shared/WebScan.swift Shared/WebNetwork.swift Shared/WebMovieInfo.swift Shared/StreamManifest.swift Shared/DASH.swift Shared/Sources.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/LiveImport.swift Shared/Ranges.swift Shared/LiveJPEG.swift App/AccountCheck.swift Tests/JPEGTest.swift Tests/WebTest.swift Tests/main.swift -o /tmp/parse-test
           /tmp/parse-test
+          python3 -B Tests/test_diagnose.py
       - name: Build for iPhone
         run: bash Scripts/build.sh
       - uses: actions/upload-artifact@v6
@@ -55,6 +56,7 @@ jobs:
             out/LogDetail.png
             out/LogEvent.png
             out/DiagnosticsSample.zip
+            out/BackgroundSample.zip
             out/WebGallery.png
             out/ActivityDark.png
             out/ActivityLight.png

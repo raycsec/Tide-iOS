@@ -376,6 +376,15 @@ import WebKit
         let apiEvents=await DiagnosticLog.matching(package:nil,limit:2){$0.trace==selected && $0.event == .apiFailure}
         guard let event=apiEvents.first,event.fields?["status"]=="200",event.fields?["server.code"]=="-8",
               !event.technical.contains("OMIT") else{throw Problem("Application error in HTTP 200 response")}
+        let blockedURL=URL(string:"https://example.org/404?error_code=300031&redirectPath=OMIT&ticket=OMIT")!
+        let blocked=HTTPURLResponse(url:blockedURL,statusCode:200,httpVersion:"1.1",headerFields:["Content-Type":"text/html"])!
+        RequestTrace.$current.withValue(trace) {
+            PageRequest(URLRequest(url:sampleURL),stage:"test.landing").response(blocked,body:Data("<title>当前笔记暂时无法浏览</title>OMIT".utf8))
+        }
+        let pages=await DiagnosticLog.matching(package:nil,limit:2){$0.trace==selected && $0.fields?["stage"]=="test.landing"}
+        guard let landing=pages.first,landing.event == .apiFailure,landing.code==200,
+              landing.fields?["server.error_code"]=="300031",landing.fields?["server.message"]=="当前笔记暂时无法浏览",
+              !landing.technical.contains("OMIT") else{throw Problem("HTML error landing under HTTP 200")}
         let known=Set(firstList.map(\.id))
         let secondList=await DiagnosticLog.packages()
         guard let second=secondList.first(where:{!known.contains($0.id)}),
@@ -391,7 +400,7 @@ import WebKit
         let after=await DiagnosticLog.packages()
         let preserved=try originals.map{try Data(contentsOf:$0)}
         guard after.isEmpty,before==preserved else {throw Problem("Cache cleanup left logs or changed downloads or history")}
-        return "PASS: diagnostic log records, opt-out, package deletion, redacted TXT in ZIP and cache cleanup preserving history and media\nPASS: cross-package trace lookup, NSError causes, HTTP 200 API rejection and credential redaction"
+        return "PASS: diagnostic log records, opt-out, package deletion, redacted TXT in ZIP and cache cleanup preserving history and media\nPASS: cross-package trace lookup, NSError causes, HTTP 200 API rejection and credential redaction\nPASS: HTTP 200 to HTML error landing, platform code and allowlisted hint without redirect tokens"
     }
     private static func firstByteFixture()throws->String {
         let url=URL(string:"https://example.org/large.mp4")!
