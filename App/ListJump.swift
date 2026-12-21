@@ -41,7 +41,7 @@ private struct ListJump<ID:Hashable>:ViewModifier {
                     if count>ListDepth.threshold && depth.show {
                         Button {jump(proxy)} label:{
                             Label("回到顶部",systemImage:"arrow.up").labelStyle(.iconOnly)
-                                .font(.body.weight(.semibold)).frame(width:30,height:30)
+                                .font(.body.weight(.semibold)).frame(width:32,height:32).contentShape(.rect)
                         }
                         .buttonStyle(.glass).buttonBorderShape(.circle)
                         .accessibilityIdentifier("list.jumpToTop")

@@ -123,6 +123,49 @@ enum MovieFolders {
         }
         scratch=nil
     }
+    func play(_ source:PreviewSource) {
+        stop()
+        let ticket=identity
+        loading=true;issue="";message=tr("正在载入视频…")
+        worker=Task {
+            let match=await source.match()
+            guard !Task.isCancelled,identity==ticket else{return}
+            let url=match.file?.main
+            let local=url.flatMap{FileManager.default.isReadableFile(atPath:$0.path) ? $0:nil}
+            if let asset=match.asset {
+                var movie=await AlbumPreview.video(asset)
+                if movie==nil && local==nil && !Task.isCancelled {movie=await AlbumPreview.video(asset,cloud:true)}
+                guard !Task.isCancelled,identity==ticket else{return}
+                if let movie {
+                    install(movie,ticket:ticket){[weak self] in
+                        self?.playBackup(source,local:local)
+                    }
+                    return
+                }
+            }
+            playBackup(source,local:local)
+        }
+    }
+    private func playBackup(_ source:PreviewSource,local:URL?) {
+        guard let local else{play(source.item,site:source.site);return}
+        stop()
+        loading=true;issue=""
+        install(AVPlayerItem(url:local),ticket:identity){[weak self] in
+            self?.play(source.item,site:source.site)
+        }
+    }
+    private func install(_ item:AVPlayerItem,ticket:UUID,failed:@escaping ()->Void) {
+        observation=item.observe(\.status,options:[.initial,.new]){[weak self] item,_ in
+            let status=item.status
+            Task { @MainActor in
+                guard let self,self.identity==ticket else{return}
+                if status == .readyToPlay {
+                    self.loading=false;self.timeout?.cancel();self.player.play()
+                } else if status == .failed {failed()}
+            }
+        }
+        player.replaceCurrentItem(with:item)
+    }
     func play(_ resource:Resource,site:Site,buffer:Bool=false) {
         stop()
         let ticket=identity
@@ -203,16 +246,7 @@ enum MovieFolders {
                     item.preferredPeakBitRate=Double(max(0,resource.rate))
                     if resource.w>0,resource.h>0 {item.preferredMaximumResolution=CGSize(width:resource.w,height:resource.h)}
                 }
-                self.observation=item.observe(\.status,options:[.initial,.new]){[weak self] item,_ in
-                    let status=item.status
-                    Task { @MainActor in
-                        guard let self=self,self.identity==ticket else{return}
-                        if status == .readyToPlay {
-                            self.loading=false;self.timeout?.cancel();self.player.play()
-                        } else if status == .failed {failed()}
-                    }
-                }
-                self.player.replaceCurrentItem(with:item)
+                self.install(item,ticket:ticket,failed:failed)
             }catch{if !Task.isCancelled {failed()}}
         }
     }
@@ -234,8 +268,7 @@ enum MovieFolders {
     }
 }
 struct MoviePreview:View {
-    let resource:Resource
-    let site:Site
+    let source:PreviewSource
     @StateObject private var model=PreviewPlayer()
     @Environment(\.dismiss) private var dismiss
     var body:some View {
@@ -245,18 +278,21 @@ struct MoviePreview:View {
                 if model.issue.isEmpty {
                     VideoPlayer(player:model.player)
                         .opacity(model.loading ? 0:1)
-                    if model.loading {ProgressView(model.message).tint(.white)}
+                    if model.loading {
+                        MediaThumbnail(source:source).opacity(0.50).accessibilityHidden(true)
+                        PreviewWait().tint(.white).accessibilityLabel(model.message)
+                    }
                 }else{
                     ContentUnavailableView {
                         Label("视频无法读取。",systemImage:"exclamationmark.triangle")
                     }description:{Text(model.issue)}actions:{
-                        Button("重试"){model.play(resource,site:site)}.buttonStyle(.borderedProminent)
+                        Button("重试"){model.play(source)}.buttonStyle(.borderedProminent)
                     }
                 }
             }.navigationBarTitleDisplayMode(.inline)
             .toolbar{ToolbarItem(placement:.cancellationAction){Button("关闭",systemImage:"xmark"){dismiss()}}}
         }.preferredColorScheme(.dark)
-        .onAppear{model.play(resource,site:site)}
+        .onAppear{model.play(source)}
         .onDisappear{model.stop()}
     }
 }

@@ -65,7 +65,7 @@ struct PermissionsView:View {
                     Button("允许核对相册"){Task{await LaunchAccess.request();update()}}
                 }
             } header:{Text("系统相册")} footer:{
-                Text("仅核对拾流保存且允许访问的项目。")
+                Text("仅预览和核对拾流保存且允许访问的项目。")
             }
             Section {
                 LabeledContent("剪贴板识别",value:clipboard ? tr("由系统确认"):tr("已关闭"))

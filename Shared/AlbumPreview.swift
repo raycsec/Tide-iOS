@@ -1,0 +1,235 @@
+import SwiftUI
+import Photos
+import AVFoundation
+
+/// Local-only for scrolling. Allow iCloud only after the user opens an item
+/// and there is no readable copy in Downloads.
+enum AlbumPreview {
+    private typealias Handler<Value> = (Value?, [AnyHashable: Any]?) -> Void
+
+    // PhotoKit can call back synchronously, twice, or with only a degraded
+    // result for an offline asset. Never resume a continuation twice or leave
+    // a scrolling cell waiting for the last callback.
+    private static func request<Value>(
+        timeout: Duration,
+        interim: (@MainActor (Value) -> Void)? = nil,
+        start: (@escaping Handler<Value>) -> PHImageRequestID
+    ) async -> Value? {
+        guard !Task.isCancelled, PreviewIndex.hasAccess else { return nil }
+        let (updates, pipe) = AsyncStream<(Value, Bool)>.makeStream(bufferingPolicy: .bufferingNewest(2))
+        let id = start { value, info in
+            let cancelled = info?[PHImageCancelledKey] as? Bool == true
+            let degraded = info?[PHImageResultIsDegradedKey] as? Bool == true
+            if !cancelled, let value { pipe.yield((value, degraded)) }
+            if cancelled || !degraded || info?[PHImageErrorKey] != nil { pipe.finish() }
+        }
+        let timer = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            pipe.finish()
+        }
+        defer {
+            timer.cancel()
+            pipe.finish()
+            PHImageManager.default().cancelImageRequest(id)
+        }
+        for await (value, degraded) in updates {
+            guard !Task.isCancelled, PreviewIndex.hasAccess else { return nil }
+            if !degraded { return value }
+            if let interim { await interim(value) }
+        }
+        return nil
+    }
+
+    static func image(_ asset: PHAsset, pixels: Int, cloud: Bool = false,
+                      interim: (@MainActor (UIImage) -> Void)? = nil) async -> UIImage? {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = cloud
+        options.isSynchronous = false
+        let size = CGSize(width: pixels, height: pixels)
+        return await request(timeout: cloud ? .seconds(10) : .milliseconds(pixels > 640 ? 1200 : 500),
+                             interim: interim) { ready in
+            PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFit,
+                                                  options: options, resultHandler: ready)
+        }
+    }
+
+    static func live(_ asset: PHAsset, pixels: CGFloat, cloud: Bool = false) async -> PHLivePhoto? {
+        guard asset.mediaSubtypes.contains(.photoLive) else { return nil }
+        let options = PHLivePhotoRequestOptions()
+        options.isNetworkAccessAllowed = cloud
+        options.deliveryMode = .highQualityFormat
+        let size = CGSize(width: pixels, height: pixels)
+        return await request(timeout: cloud ? .seconds(12) : .seconds(2)) { ready in
+            PHImageManager.default().requestLivePhoto(for: asset, targetSize: size, contentMode: .aspectFit,
+                                                     options: options, resultHandler: ready)
+        }
+    }
+
+    static func video(_ asset: PHAsset, cloud: Bool = false) async -> AVPlayerItem? {
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = cloud
+        options.deliveryMode = .automatic
+        return await request(timeout: cloud ? .seconds(15) : .seconds(2)) { ready in
+            PHImageManager.default().requestPlayerItem(forVideo: asset, options: options, resultHandler: ready)
+        }
+    }
+}
+
+extension PreviewSource {
+    enum Origin { case photos, downloads, cloud, source }
+    struct Frame {
+        let image: UIImage
+        let origin: Origin
+    }
+
+    func localFrame(pixels: Int, interim: (@MainActor (UIImage) -> Void)? = nil) async -> Frame? {
+        let match = await match()
+        guard !Task.isCancelled else { return nil }
+        if let asset = match.asset,
+           let image = await AlbumPreview.image(asset, pixels: pixels, interim: interim) {
+            return Frame(image: image, origin: .photos)
+        }
+        guard !Task.isCancelled else { return nil }
+        if let local = match.file, item.kind != .video {
+            for url in local.still == local.main ? [local.main] : [local.main, local.still] {
+                guard !Task.isCancelled else { return nil }
+                if !FileManager.default.isReadableFile(atPath: url.path) { continue }
+                if pixels > 640, let interim,
+                   let cached = await ImagePipeline.shared.cached(url, pixels: 640) { await interim(cached) }
+                if let image = await ImagePipeline.shared.load(url, site: site, pixels: pixels) {
+                    return Frame(image: image, origin: .downloads)
+                }
+            }
+        }
+        if let local = match.file, item.kind == .video,
+           let image = await PreviewPoster.frame(local.main, pixels: pixels) {
+            return Frame(image: image, origin: .downloads)
+        }
+        if pixels > 640, let asset = match.asset,
+           let image = await AlbumPreview.image(asset, pixels: pixels, cloud: true, interim: interim) {
+            return Frame(image: image, origin: .cloud)
+        }
+        return nil
+    }
+
+    func picture(full: Bool, interim: @escaping @MainActor (UIImage) -> Void) async -> Frame? {
+        let pixels = full ? 2880 : 640
+        if let local = await localFrame(pixels: pixels, interim: interim) { return local }
+        guard !Task.isCancelled else { return nil }
+        let pipeline = ImagePipeline.shared
+        if !full {
+            let urls = [item.preview].compactMap { $0 } + remoteImages
+            guard let image = await pipeline.fetch(urls, site: site, full: false) else { return nil }
+            return Frame(image: image, origin: .source)
+        }
+        // A cached thumbnail must never hold up a ready full-size image.
+        for url in [item.preview, remoteImages.first].compactMap({ $0 }) {
+            if let cached = await pipeline.cached(url, pixels: 640) {
+                await interim(cached)
+                break
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        let small = Task {
+            if let url = item.preview, url != remoteImages.first,
+               let image = await pipeline.load(url, site: site, pixels: 640), !Task.isCancelled {
+                await interim(image)
+            }
+        }
+        defer { small.cancel() }
+        guard let large = await pipeline.fetch(remoteImages, site: site, full: true) else { return nil }
+        return Frame(image: large, origin: .source)
+    }
+}
+
+enum PreviewPoster {
+    static func frame(_ url: URL, pixels: Int) async -> UIImage? {
+        guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path), !Task.isCancelled else { return nil }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: pixels, height: pixels)
+        for seconds in [1.0, 0.0] {
+            guard !Task.isCancelled else { return nil }
+            if let frame = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)) {
+                return UIImage(cgImage: frame.image)
+            }
+        }
+        return nil
+    }
+}
+
+/// Standalone progress is visible only while there are no pixels to show.
+struct PreviewWait: View {
+    @State private var visible = false
+    var body: some View {
+        Group {
+            if visible { ProgressView().controlSize(.small) }
+            else { Color.clear.frame(width: 1, height: 1) }
+        }
+        .allowsHitTesting(false)
+        .task {
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            visible = true
+        }
+    }
+}
+
+struct PreviewPicture<Content: View>: View {
+    let source: PreviewSource
+    var full = false
+    @ViewBuilder let content: (UIImage) -> Content
+    @State private var bitmap: UIImage?
+    @State private var displayed: UUID?
+    @State private var failed = false
+    @State private var revision = 0
+    @State private var generation = UUID()
+    private struct Request: Equatable {
+        let source: PreviewSource
+        let full: Bool
+        let revision: Int
+    }
+
+    var body: some View {
+        ZStack {
+            if let bitmap, displayed == source.item.id {
+                content(bitmap)
+            } else if failed {
+                if full {
+                    Button("重新加载", systemImage: "arrow.clockwise") { revision += 1 }
+                        .buttonStyle(.glass).controlSize(.large)
+                } else { SiteBadge(site: source.site) }
+            } else { PreviewWait() }
+        }
+        .task(id: Request(source: source, full: full, revision: revision)) {
+            let ticket = UUID()
+            generation = ticket
+            failed = false
+            if displayed != source.item.id { bitmap = nil }
+            let frame = await source.picture(full: full) { preview in
+                guard !Task.isCancelled, ticket == generation, bitmap == nil else { return }
+                displayed = source.item.id
+                bitmap = preview
+            }
+            guard !Task.isCancelled, ticket == generation else { return }
+            generation = UUID()
+            if let frame {
+                displayed = source.item.id
+                bitmap = frame.image
+            } else { failed = bitmap == nil }
+        }
+        .onDisappear { generation = UUID() }
+    }
+}
+
+struct MediaThumbnail: View {
+    let source: PreviewSource
+    var body: some View {
+        Color.well.overlay {
+            PreviewPicture(source: source) { image in
+                Image(uiImage: image).resizable().scaledToFill()
+            }
+        }.clipped().allowsHitTesting(false)
+    }
+}

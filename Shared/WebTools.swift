@@ -173,6 +173,8 @@ struct ClipSelection {
 
 struct WebMovies:View {
     let groups:[ClipGroup]
+    let source:URL
+    let history:Bool
     @Binding var selection:ClipSelection
     let play:(Resource)->Void
     @State private var sheet:ClipGroup?
@@ -218,7 +220,7 @@ struct WebMovies:View {
                 Button{play(video)}label:{
                     ZStack{
                         Color.well
-                        if let cover=video.preview {Thumb(url:cover,site:.web)}
+                        MediaThumbnail(source:PreviewSource(video,site:.web,source:source))
                         Image(systemName:"play.fill").foregroundStyle(.white).frame(width:36,height:36)
                             .background(.black.opacity(0.5),in:Circle())
                     }.frame(width:94,height:72).clipShape(.rect(cornerRadius:13))
@@ -226,7 +228,7 @@ struct WebMovies:View {
                 VStack(alignment:.leading,spacing:5){
                     Text(name.isEmpty ? fmt("视频 %ld",index+1):name).font(.subheadline.weight(.semibold)).lineLimit(2).truncationMode(.middle)
                     if video.stream==nil {
-                        FileSizeText(sources:video.fileComponents,site:.web).font(.caption).foregroundStyle(.secondary)
+                        PreviewFileSize(source:PreviewSource(video,site:.web,source:source)).font(.caption).foregroundStyle(.secondary)
                     }else{Text("分片视频").font(.caption).foregroundStyle(.secondary)}
                 }
                 Spacer(minLength:0)
@@ -252,6 +254,7 @@ struct WebMovies:View {
         .padding(.horizontal,14).padding(.top,14).padding(.bottom,4)
         .background(Color.surface,in:.rect(cornerRadius:20))
         .task(id:group.id){
+            guard !history else{return}
             let rows=group.choices.filter{$0.stream==nil && selection.facts[$0.id]==nil}
             if !rows.isEmpty {
                 let metadata=try? await WebConcurrency.ordered(rows,workers:WebConcurrency.workers){item in
@@ -263,6 +266,6 @@ struct WebMovies:View {
                 }
             }
         }
-        .task(id:video.id){await ForegroundPlan.prepare(video,site:.web)}
+        .task(id:video.id){if !history {await ForegroundPlan.prepare(video,site:.web)}}
     }
 }

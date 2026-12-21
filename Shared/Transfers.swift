@@ -98,6 +98,7 @@ struct Transfer:Identifiable,Codable {
 final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownloadDelegate {
     static let shared=Transfers()
     @Published private(set) var rows:[Transfer]=[]
+    var previewSnapshot:Task<PreviewDownloads,Never>?
     var sessions:[String:URLSession]=[:]
     var callbacks=[String:[()->Void]]()
     var processing=Set<UUID>()
@@ -184,6 +185,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let disk=Transfer.readAll()
         let own=Dictionary(uniqueKeysWithValues:rows.filter{$0.session==Space.own && $0.active}.map{($0.id,$0)})
         let ids=Set(disk.map(\.id))
+        previewSnapshot=nil
         rows=disk.map{own[$0.id] ?? $0}+own.values.filter{!ids.contains($0.id)}
         for name in Set(rows.filter{$0.canResume && $0.plan==nil && ($0.session==Space.own || callbacks[$0.session] != nil)}.map(\.session)) {
             suspendPausedTasks(in:name)
@@ -206,6 +208,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     func put(_ t:Transfer,persist:Bool=true){
         if let i=rows.firstIndex(where:{$0.id==t.id}) {
             let previous=rows[i]
+            if previous.phase == .finished || t.phase == .finished {previewSnapshot=nil}
             // Covers tiny files delivered directly to didFinishDownloadingTo.
             // lastProgressAt survives a retry even when the byte count resets.
             if previous.active && previous.lastProgressAt==nil && (t.receivedBytes ?? 0)>0 {
@@ -226,7 +229,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             if rows[i].generation != t.generation || !t.active {networkInterruptions.remove(rows[i].generation)}
             rows[i]=t
         }
-        else {rows.insert(t,at:0)}
+        else {
+            if t.phase == .finished {previewSnapshot=nil}
+            rows.insert(t,at:0)
+        }
         if persist {t.write()}
         #if MAIN_APP
         liveDownloads.changed(t,rows:rows)
@@ -579,6 +585,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         if item.isStream {dropStream(item,files:false)}
         PhotoIndex.preserveBeforeRemoval(item)
         try? FileManager.default.removeItem(at:item.folder)
+        previewSnapshot=nil
         rows.removeAll{$0.id==item.id}
     }
     var flushed=Set<String>()

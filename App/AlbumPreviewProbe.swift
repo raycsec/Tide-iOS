@@ -1,0 +1,85 @@
+#if DEBUG && targetEnvironment(simulator)
+import UIKit
+import Photos
+import AVFoundation
+
+/// No remote locator in this test can supply an image. The still's local
+/// download has already been removed by SimulatorProbe.
+@MainActor enum AlbumPreviewProbe {
+    static func run(still: Transfer, live: Transfer, movie: Transfer) async throws -> String {
+        let clock = ContinuousClock()
+        let start = clock.now
+        guard !FileManager.default.fileExists(atPath: still.primary.path) else { throw Problem("Still must be album-only") }
+        let parsed = PreviewSource(still.asset, site: still.site, source: still.source)
+        let first = await parsed.localFrame(pixels: 640)
+        let firstTime = start.duration(to: clock.now)
+        guard first?.origin == .photos, first?.image.cgImage != nil else { throw Problem("Album-only grid failed") }
+        let full = await parsed.picture(full: true) { _ in }
+        guard full?.origin == .photos, let cg = full?.image.cgImage, cg.width >= 600, cg.height >= 440
+        else { throw Problem("Album-only viewer failed") }
+        var direct = still
+        direct.saved = true
+        guard await RecordCoverStore.shared.image(for: direct) != nil else { throw Problem("Album-only history cover failed") }
+        let request = PreviewSource(live)
+        guard let asset = await request.match().asset,
+              await AlbumPreview.live(asset, pixels: 700) != nil,
+              await request.livePhoto(full: true) != nil else { throw Problem("Missing native album Live Photo") }
+
+        let localMovie = PreviewSource(movie)
+        guard let poster = await localMovie.localFrame(pixels: 280), poster.origin == .downloads
+        else { throw Problem("Local movie fallback failed") }
+        try await Library.add(movie)
+        guard let video = await localMovie.match().asset, video.mediaType == .video,
+              let player = await AlbumPreview.video(video),
+              !(try await player.asset.loadTracks(withMediaType: .video)).isEmpty
+        else { throw Problem("Missing Photos video track") }
+        let playback = PreviewPlayer()
+        playback.player.isMuted = true
+        playback.play(localMovie)
+        defer { playback.stop() }
+        for _ in 0..<80 {
+            if playback.player.currentTime().seconds > 0.05 || !playback.issue.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard playback.issue.isEmpty, playback.player.currentTime().seconds > 0.05 else { throw Problem("Album playback failed") }
+
+        let wrongPost = PreviewSource(still.asset, site: still.site, source: URL(string: "https://example.org/other")!)
+        var unrelated = still.asset
+        unrelated.key = "different-key"
+        let wrongKey = PreviewSource(unrelated, site: still.site, source: still.source)
+        guard await wrongPost.localFrame(pixels: 640) == nil, await wrongKey.localFrame(pixels: 640) == nil else {
+            throw Problem("Unrelated source matched a Photos asset")
+        }
+        var original = still.asset
+        original.codec = "JPEG"
+        original.w = 640
+        original.h = 480
+        var png = original
+        png.codec = "PNG"
+        guard let a = AlbumDuplicates.identity(original, site: still.site, source: still.source),
+              let b = AlbumDuplicates.identity(png, site: still.site, source: still.source),
+              !a.matches(b) else { throw Problem("Wrong image rendition selected") }
+        let cancelled = Task { () -> PreviewSource.Frame? in
+            do { try await Task.sleep(for: .seconds(1)) } catch {}
+            return await parsed.localFrame(pixels: 640)
+        }
+        cancelled.cancel()
+        guard await cancelled.value == nil else { throw Problem("Cancelled cell received an image") }
+        await PreviewIndex.shared.purge()
+        await ImagePipeline.shared.purge()
+        var count = 0
+        await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<12 {
+                group.addTask { await parsed.localFrame(pixels: 320)?.origin == .photos }
+            }
+            for await success in group { if success { count += 1 } }
+        }
+        guard count == 12 else { throw Problem("Concurrent Photos reads \(count)/12") }
+        return """
+        PASS: album-only still, grid, history cover and viewer \(cg.width)x\(cg.height), first image \(firstTime)
+        PASS: native Photos Live Photo and movie playback, local video poster fallback
+        PASS: different posts, keys, formats and cancelled cells isolated, 12/12 concurrent reads after purge
+        """
+    }
+}
+#endif

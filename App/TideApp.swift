@@ -207,7 +207,11 @@ struct Root:View {
             }
             HStack(spacing:14) {
                 Color.clear.frame(width:compact ? 64:86,height:compact ? 76:96)
-                    .overlay{Thumb(url:card?.cover,site:Site.detect(u))}.clipShape(.rect(cornerRadius:15))
+                    .overlay{
+                        if let post=card,let item=post.images.first ?? post.videos.first {
+                            MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source))
+                        }else{SiteBadge(site:Site.detect(u))}
+                    }.clipShape(.rect(cornerRadius:15))
                 VStack(alignment:.leading,spacing:6){
                     Text(Site.detect(u).label).font(.caption.bold()).foregroundStyle(Color.tide)
                     Text(card?.title ?? u.host ?? tr("链接")).font(.headline).lineLimit(2)
@@ -230,7 +234,7 @@ struct Root:View {
                 Spacer()
                 if !value.isEmpty {
                     Button {value="";hint="";parsedInput=nil}label:{
-                        Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary).frame(width:32,height:32)
+                        Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary).frame(width:44,height:44).contentShape(.rect)
                     }.accessibilityLabel("清空")
                 }
             }.frame(minHeight:32)

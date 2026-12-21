@@ -185,6 +185,8 @@ import WebKit
             movieRecord.phase = .finished;movieRecord.message=tr("已保存在下载中");movieRecord.write()
             try FileManager.default.copyItem(at:item.secondary,to:movieRecord.primary)
             if await RecordCoverStore.shared.image(for:movieRecord) != nil {lines.append("Local video thumbnail ready")}
+            do {lines.append(try await AlbumPreviewProbe.run(still:second,live:item,movie:movieRecord))}
+            catch {lines.append("FAIL: Photos preview "+error.localizedDescription)}
             let sample=historyExample()
             let joined=HistoryEntry.joined(records:[HistoryItem(sample)],transfers:[item,item,movieRecord])
             if joined.count==1 && joined[0].files.count==2 {lines.append("PASS: history and downloads joined, duplicate hidden")}

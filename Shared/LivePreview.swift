@@ -138,15 +138,43 @@ private struct NativeLiveView:UIViewRepresentable {
         uiView.livePhoto=nil
     }
 }
+extension PreviewSource {
+    func livePhoto(full: Bool) async -> PHLivePhoto? {
+        let pixels: CGFloat = full ? 2500 : 700
+        let local = await match()
+        guard !Task.isCancelled else { return nil }
+        if let asset = local.asset, let live = await AlbumPreview.live(asset, pixels: pixels) {
+            return live
+        }
+        if let file = local.file, let clip = file.paired,
+           FileManager.default.isReadableFile(atPath: file.main.path),
+           FileManager.default.isReadableFile(atPath: clip.path), !Task.isCancelled,
+           let live = await PreviewPair(still: file.main, clip: clip).load(pixels: pixels) {
+            return live
+        }
+        // Never re-download both tracks just to animate a scrolling saved cell.
+        if let asset = local.asset {
+            guard full else { return nil }
+            if let live = await AlbumPreview.live(asset, pixels: pixels, cloud: true) { return live }
+        }
+        guard !Task.isCancelled, let pair = await PairCache.shared.pair(item, site: site),
+              !Task.isCancelled else { return nil }
+        return await pair.load(pixels: pixels)
+    }
+}
+
 struct LiveLayer:View {
-    let item:Resource
-    let site:Site
+    let source:PreviewSource
     var fill=true
     var full=false
     @State private var live:PHLivePhoto?
     @State private var ready=false
     @State private var attempt=0
     @State private var failed=false
+    private struct Key:Equatable {
+        let source:PreviewSource
+        let attempt:Int
+    }
     var body:some View {
         ZStack {
             if let live=live {
@@ -156,14 +184,12 @@ struct LiveLayer:View {
                 Button("重新加载",systemImage:"arrow.clockwise"){attempt+=1}.buttonStyle(.glass)
             }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
-        .task(id:item.id.uuidString+"-"+String(attempt)){
+        .task(id:Key(source:source,attempt:attempt)){
             ready=false;live=nil;failed=false
-            guard !item.motion.isEmpty else{return}
+            guard source.isLive else{return}
             if !full {try? await Task.sleep(for:.milliseconds(120))}
             guard !Task.isCancelled else{return}
-            guard let pair=await PairCache.shared.pair(item,site:site) else{failed=true;return}
-            if Task.isCancelled{return}
-            let loaded=await pair.load(pixels:full ? 2500:700)
+            let loaded=await source.livePhoto(full:full)
             guard !Task.isCancelled else{return}
             live=loaded;failed=loaded==nil
         }
@@ -172,11 +198,10 @@ struct LiveLayer:View {
 }
 
 struct PhotoTile:View {
-    let item:Resource
-    let site:Site
+    let source:PreviewSource
     var body:some View {
-        Thumb(url:item.thumb,site:site,fallback:item.urls.first).allowsHitTesting(false)
-            .overlay{if !item.motion.isEmpty {LiveLayer(item:item,site:site)}}
+        MediaThumbnail(source:source)
+            .overlay{if source.isLive {LiveLayer(source:source)}}
             .clipped()
     }
 }

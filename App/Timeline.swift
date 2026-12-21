@@ -229,15 +229,17 @@ private struct HistoryRow:View {
     let item:HistoryListing
     let favorite:Bool
     private var entry:HistoryEntry {item.entry}
-    @State private var first:Resource?
+    @State private var first:PreviewSource?
+    @State private var checked=false
     var body:some View {
         HStack(spacing:13) {
             ZStack {
                 if let t=entry.files.first {
                     TransferPreview(item:t)
-                    if t.asset.kind == .live {LiveLayer(item:t.localPreview,site:t.site)}
-                } else if let item=first {PhotoTile(item:item,site:entry.record.site)}
-                else {Thumb(url:entry.record.thumb,site:entry.record.site)}
+                    if t.asset.kind == .live {LiveLayer(source:PreviewSource(t))}
+                } else if let first {PhotoTile(source:first)}
+                else if checked {Thumb(url:entry.record.thumb,site:entry.record.site)}
+                else {Color.well.overlay{PreviewWait()}}
             }
             .frame(width:76,height:88).clipShape(.rect(cornerRadius:12))
             .overlay(alignment:.topLeading){
@@ -251,7 +253,10 @@ private struct HistoryRow:View {
                 if entry.files.isEmpty {
                     let post=await entry.record.snapshot()
                     guard !Task.isCancelled else{return}
-                    first=post?.images.first
+                    if let post,let item=post.images.first ?? post.videos.first {
+                        first=PreviewSource(item,site:post.site,source:post.source)
+                    }else{first=nil}
+                    checked=true
                 }
             }
             VStack(alignment:.leading,spacing:5) {
@@ -314,8 +319,8 @@ struct HistoryDetail:View {
         content
             .navigationTitle("作品详情").navigationBarTitleDisplayMode(.inline)
             .onReceive(completedFiles,perform:syncFiles)
-            .refreshable{request+=1}
-            .task(id:request){await load()}
+            .refreshable{await load(force:true)}
+            .task(id:request){await load(force:request>0)}
     }
     @ViewBuilder private var content:some View {
             if let post=stored {
@@ -331,20 +336,24 @@ struct HistoryDetail:View {
                     VStack(alignment:.leading,spacing:18){
                         Text(record.title).font(.title2.bold()).textSelection(.enabled)
                         if !current.files.isEmpty {LocalShelf(entry:current)}
-                        if pending {ProgressView("正在解析…")}
+                        if pending && current.files.isEmpty {PreviewWait()}
                         if !error.isEmpty {Text(error).font(.footnote).foregroundStyle(.secondary)}
                         if !pending && canLoad {Button("重新解析",systemImage:"arrow.clockwise"){request+=1}}
                     }.frame(maxWidth:980,alignment:.leading).padding().frame(maxWidth:.infinity)
                 }.background(TideBackground())
     }
-    private func load() async {
+    private func load(force:Bool=false) async {
+        guard !pending else{return}
         pending=true;error=""
-        defer{if !Task.isCancelled {pending=false}}
+        defer{pending=false}
         if stored==nil {
             let existing=await record.snapshot()
             if Task.isCancelled {return}
             stored=existing
         }
+        // Keep a stable viewer and selection when returning from full screen.
+        // Pull to refresh when fresh source links or new renditions are needed.
+        if !force,let stored,!stored.images.isEmpty || !stored.videos.isEmpty {return}
         guard canLoad else{return}
         do {
             #if DEBUG && targetEnvironment(simulator)
@@ -378,9 +387,14 @@ struct LocalShelf:View {
     @State private var liveShare:Resource?
     @State private var viewer=false
     @State private var index=0
-    @State private var movie:Resource?
+    @State private var movie:Transfer?
+    @State private var viewing=[Transfer]()
     @State private var others=Set<UUID>()
-    private var photos:[Resource]{entry.files.filter{$0.asset.kind != .video}.map(\.localPreview)}
+    private var photos:[Resource]{viewing.map{file in
+        var resource=file.localPreview
+        resource.id=file.id
+        return resource
+    }}
     var body:some View {
         VStack(alignment:.leading,spacing:12){
             DownloadBadge(progress:entry.coverage(keys:keys))
@@ -391,7 +405,7 @@ struct LocalShelf:View {
                                     .overlay{
                                         TransferPreview(item:item)
                                         if item.asset.kind == .live {
-                                            LiveLayer(item:item.localPreview,site:item.site)
+                                            LiveLayer(source:PreviewSource(item))
                                         } else if item.asset.kind == .video {
                                             Image(systemName:"play.circle.fill").symbolRenderingMode(.palette)
                                                 .foregroundStyle(.white,.black.opacity(0.45)).font(.largeTitle)
@@ -411,19 +425,23 @@ struct LocalShelf:View {
                                                 ShareLink(item:file){Label(tr("导出 ")+file.lastPathComponent,systemImage:"square.and.arrow.up")}
                                             }
                                         }
-                                    }label:{Image(systemName:"ellipsis.circle").frame(width:34,height:36)}.buttonStyle(.borderless)
+                                    }label:{Image(systemName:"ellipsis.circle").font(.title3).frame(width:44,height:44).contentShape(.rect)}.buttonStyle(.borderless)
                                 }
                             }
                         }
                     }.padding(.vertical,8)
         }
         .liveShare($liveShare)
-        .fullScreenCover(isPresented:$viewer){PhotoViewer(items:photos,site:entry.record.site,index:$index,picked:$others,readOnly:true)}
-        .sheet(item:$movie){resource in MoviePreview(resource:resource,site:entry.record.site)}
+        .fullScreenCover(isPresented:$viewer,onDismiss:{viewing.removeAll()}){
+            PhotoViewer(items:photos,site:entry.record.site,index:$index,picked:$others,readOnly:true,files:viewing)
+        }
+        .sheet(item:$movie){file in MoviePreview(source:PreviewSource(file))}
     }
     func play(_ item:Transfer) {
-        if item.asset.kind == .video {movie=item.localPreview;return}
-        index=photos.firstIndex{$0.id==item.asset.id} ?? 0
+        if item.asset.kind == .video {movie=item;return}
+        viewing=entry.files.filter{$0.asset.kind != .video}
+        guard let offset=viewing.firstIndex(where:{$0.id==item.id}) else{return}
+        index=offset
         viewer=true
     }
 }

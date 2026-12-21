@@ -6,18 +6,22 @@ struct PhotoOptions:View {
     let preference:String
     let choices:[PhotoVersion]
     @Binding var choice:URL?
+    var loaded:(([PhotoVersion])->Void)?=nil
+    @State private var refreshed:[PhotoVersion]?
+    @State private var loading=false
+    private var available:[PhotoVersion]{refreshed ?? choices}
     @Environment(\.dismiss) private var dismiss
     private var live:Bool { !image.motion.isEmpty || image.kind == .live }
     private var displayed:[PhotoVersion] {
         var seen=Set<String>()
-        let sorted=PhotoVersion.ranked(choices,preference:"AUTO",live:live)
+        let sorted=PhotoVersion.ranked(available,preference:"AUTO",live:live)
         return sorted.filter{v in
             let key=v.format+"|"+v.resolution+"|"+String(v.bytes ?? 0)
             return seen.insert(key).inserted
         }
     }
     private var follow:Resource {
-        PhotoVersion.resolve(image,versions:choices,preference:preference,manual:nil)
+        PhotoVersion.resolve(image,versions:available,preference:preference,manual:nil)
     }
     var body:some View {
         NavigationStack {
@@ -60,12 +64,21 @@ struct PhotoOptions:View {
                         }.buttonStyle(.plain).disabled(!enabled)
                     }
                     if displayed.isEmpty {
-                        if choices.isEmpty && image.urls.count>1 {Text("未读取到其他规格，保留源文件。").foregroundStyle(.secondary)}
+                        if loading {PreviewWait()}
+                        else if available.isEmpty && image.urls.count>1 {Text("未读取到其他规格，保留源文件。").foregroundStyle(.secondary)}
                         else {Text("保留源文件").foregroundStyle(.secondary)}
                     }
                 }
             }.navigationTitle("图片规格").navigationBarTitleDisplayMode(.inline)
-            .toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
+            .toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}.accessibilityIdentifier("photo.options.done")}}
+        }
+        .task(id:image.id) {
+            guard choices.isEmpty else{return}
+            loading=true
+            let result=await PhotoInspector.inspect(image,site:site)
+            guard !Task.isCancelled else{return}
+            refreshed=result;loading=false
+            loaded?(result)
         }
         .presentationDetents([.medium,.large])
         .presentationDragIndicator(.visible)

@@ -270,11 +270,11 @@ struct QueueView:View {
                         if item.canPause {center.pause(item)} else {center.resume(item)}
                     } label:{
                         Label(item.canPause ? tr("暂停下载"):tr("继续下载"),systemImage:item.canPause ? "pause.circle":"play.circle")
-                            .labelStyle(.iconOnly).font(.title2).frame(width:44,height:44)
+                            .labelStyle(.iconOnly).font(.title2).frame(width:44,height:44).contentShape(.rect)
                     }.buttonStyle(.borderless)
                 } else if roomy && item.phase == .finished {
                     Button {share(item)} label:{
-                        Label("分享",systemImage:"square.and.arrow.up").labelStyle(.iconOnly).frame(width:44,height:44)
+                        Label("分享",systemImage:"square.and.arrow.up").labelStyle(.iconOnly).frame(width:44,height:44).contentShape(.rect)
                     }.buttonStyle(.borderless)
                 }
                 itemMenu(item)
@@ -326,7 +326,7 @@ struct QueueView:View {
                 }
                 Button("删除本地记录",systemImage:"trash",role:.destructive){decision = .remove([item])}
             }
-        } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44)}
+        } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44).contentShape(.rect)}
             .disabled(item.phase == .processing)
     }
 

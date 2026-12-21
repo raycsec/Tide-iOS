@@ -1,3 +1,4 @@
+import Photos
 import Foundation
 import SwiftUI
 
@@ -68,5 +69,46 @@ struct FileSizeText:View {
             let value=await MediaSize.total(sources,site:site)
             if !Task.isCancelled {caption=value}
         }
+    }
+}
+
+
+/// Use the size of the matching saved resource before considering a site probe.
+/// Original URLs and file components are still used for a different rendition.
+struct PreviewFileSize: View {
+    let source: PreviewSource
+    @State private var label="…"
+    var body:some View {
+        Text(label).monospacedDigit().lineLimit(1)
+            .task(id:source){
+                let value=await source.displaySize()
+                if !Task.isCancelled {label=value}
+            }
+    }
+}
+
+extension PreviewSource {
+    func displaySize() async -> String {
+        let local=await match()
+        guard !Task.isCancelled else{return tr("未知")}
+        if let file=local.file {
+            let urls=[file.main,file.paired].compactMap{$0}
+            if urls.allSatisfy({FileManager.default.isReadableFile(atPath:$0.path)}) {
+                return await MediaSize.total(urls,site:site)
+            }
+        }
+        if let asset=local.asset {
+            let parts=PHAssetResource.assetResources(for:asset).filter{[.photo,.pairedVideo,.video].contains($0.type)}
+            if #available(iOS 27.0,*) {
+                let sizes=parts.compactMap{$0.dataSize}
+                if !sizes.isEmpty,sizes.count==parts.count {
+                    let n=sizes.reduce(Int64(0)){$0+Int64($1)}
+                    if n>0 {return ByteCountFormatter.string(fromByteCount:n,countStyle:.file)}
+                }
+            }
+            return tr("未知")
+        }
+        do{try await Task.sleep(for:.milliseconds(140))}catch{return tr("未知")}
+        return await MediaSize.total(item.fileComponents,site:site)
     }
 }

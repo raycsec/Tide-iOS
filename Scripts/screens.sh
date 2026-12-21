@@ -197,6 +197,10 @@ touch "$data/Documents/jumpHistory"
 sleep 3
 xcrun simctl io "$PHONE" screenshot out/HistoryTop.png
 shot "$PHONE" zh-Hans light -StorageProbe Storage
+# Exercise real SwiftUI/UIScrollView hit testing, including taps near the
+# visible edges, on the already provisioned simulator.
+xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -parallel-testing-enabled NO -only-testing:TideViewerTests/ViewerControls -quiet test
+echo 'PASS: native gallery hit targets, edge taps, selection, zoom, format sheet and close' | tee -a out/Build.txt
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
 xcrun simctl privacy "$PHONE" reset photos "$bundle"
@@ -214,6 +218,9 @@ grep -q 'PASS: WebKit mainland account checks' out/Build.txt
 grep -q 'PASS: partial 2/3, complete 3/3' out/Build.txt
 grep -q 'PASS: ImageIO native versions' out/Build.txt
 grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
+grep -q 'PASS: album-only still' out/Build.txt
+grep -q 'PASS: native Photos Live Photo and movie playback' out/Build.txt
+grep -q 'PASS: different posts, keys, formats' out/Build.txt
 grep -q 'PASS: re-save paired media' out/Build.txt
 grep -q 'PASS: active movie preview' out/Build.txt
 grep -q 'PASS: first foreground requested Photos access' out/Build.txt

@@ -69,7 +69,7 @@ struct Detail:View {
     private func options(_ item:Resource)->PhotoOptions {
         let image=post.images.first{$0.id==item.id} ?? item
         let binding=Binding<URL?>(get:{overrides[image.id]},set:{overrides[image.id]=$0})
-        return PhotoOptions(image:image,site:post.site,preference:preference,choices:versions[image.id] ?? [],choice:binding)
+        return PhotoOptions(image:image,site:post.site,preference:preference,choices:versions[image.id] ?? [],choice:binding,loaded:{values in versions[image.id]=values})
     }
     private func measure(_ item:Resource)async{
         guard versions[item.id]==nil else{return}
@@ -139,7 +139,7 @@ struct Detail:View {
                 }
                 #endif
                 if let summary=post.webScan {
-                    WebTools(post:post,info:summary,busy:$webBusy,scanning:$webScanning,apply:acceptWebUpdate,automatic:history==nil || (!historyPending && historyError.isEmpty))
+                    WebTools(post:post,info:summary,busy:$webBusy,scanning:$webScanning,apply:acceptWebUpdate,automatic:history==nil)
                         .disabled(saving || historyPending)
                 }
                 if let warning=post.warning {
@@ -190,7 +190,9 @@ struct Detail:View {
                 ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark"){if let close=shareClose {close()} else {dismiss()}}}
             }
         }
-        .task(id:post.id){await PhotoInspector.prewarm(post.images,site:post.site)}
+        .task(id:post.id){
+            if history==nil {await PhotoInspector.prewarm(post.images,site:post.site)}
+        }
         .onDisappear {
             // Leaving the foreground must not cancel a confirmed download.
             if scenePhase == .active {preparing?.cancel();preparing=nil;saving=false}
@@ -231,8 +233,8 @@ struct Detail:View {
         .fullScreenCover(isPresented:$viewer) {
             let snapshot=gallery.isEmpty ? post.images:gallery
             if !snapshot.isEmpty {
-                PhotoViewer(items:snapshot.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options)
-                    .task(id:position){if snapshot.indices.contains(position){await measure(snapshot[position])}}
+                PhotoViewer(items:snapshot.map{adjusted($0)},site:post.site,index:$position,picked:$picked,options:options,source:post.source)
+                    .task(id:position){if history==nil,snapshot.indices.contains(position){await measure(snapshot[position])}}
             }
         }
         .sheet(item:$specifying){item in options(item)}
@@ -240,7 +242,7 @@ struct Detail:View {
         #if MAIN_APP
         .sheet(isPresented:$openStudio){YouTubeBrowser(page:.studio)}
         #endif
-        .sheet(item:$playing){resource in MoviePreview(resource:resource,site:post.site).presentationSizing(.page)}
+        .sheet(item:$playing){resource in MoviePreview(source:PreviewSource(resource,site:post.site,source:post.source)).presentationSizing(.page)}
     }
     var imagesSection:some View {
         let photos=visiblePhotos
@@ -286,7 +288,7 @@ struct Detail:View {
         let chosen=adjusted(pic)
         VStack(alignment:.leading,spacing:6){
         Color.clear.aspectRatio(post.images.count==1 ? 1.22:0.85,contentMode:.fit)
-            .overlay{PhotoTile(item:chosen,site:post.site)}
+            .overlay{PhotoTile(source:PreviewSource(chosen,site:post.site,source:post.source))}
             .overlay(alignment:.bottomLeading){
                 HStack(spacing:3){
                     if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):tr("实况"))}
@@ -295,20 +297,19 @@ struct Detail:View {
                 }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom)).allowsHitTesting(false)
             }
             .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{gallery=visiblePhotos;position=i;viewer=true}
-            .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.accessibilityLabel("选择图片 \(i+1)")}
-            .task{await measure(pic)}
+            .overlay(alignment:.topTrailing){Button{toggle(pic)}label:{mark(picked.contains(pic.id))}.buttonStyle(.plain).accessibilityLabel("选择图片 \(i+1)")}
+            .task(id:pic.id){if history==nil {await measure(pic)}}
         HStack(spacing:3){
             Button {specifying=pic} label:{
                 HStack(spacing:5){
-                    if versions[pic.id]==nil {ProgressView().controlSize(.small)}
-                    else {Image(systemName:"slider.horizontal.3")}
+                    Image(systemName:"slider.horizontal.3")
                     VStack(alignment:.leading,spacing:3){
                         Text(chosen.codec ?? tr("图片规格")).fontWeight(.semibold)
-                        FileSizeText(sources:chosen.fileComponents,site:post.site).foregroundStyle(.secondary)
+                        PreviewFileSize(source:PreviewSource(chosen,site:post.site,source:post.source)).foregroundStyle(.secondary)
                     }
                 }.frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(.rect)
             }.buttonStyle(.plain).foregroundStyle(Color.tide)
-                .disabled(versions[pic.id]==nil).accessibilityLabel("图片规格")
+                .accessibilityLabel("图片规格")
             if post.images.count>1,let link=chosen.urls.first {
                 CopyLinkButton(url:link,compact:true)
             }
@@ -316,15 +317,19 @@ struct Detail:View {
         }
     }
     func mark(_ on:Bool)->some View {
-        Image(systemName:on ? "checkmark.circle.fill":"circle").font(.system(size:27,weight:.medium)).symbolRenderingMode(.palette).foregroundStyle(.white,on ? Color.tide:Color.clear).background(.black.opacity(0.25),in:.circle).frame(width:46,height:46)
+        Image(systemName:on ? "checkmark":"circle")
+            .font(.system(size:20,weight:.semibold))
+            .foregroundStyle(.white)
+            .frame(width:36,height:36)
+            .glassEffect(.regular.tint(on ? Color.switchTrack:Color.black.opacity(0.32)).interactive(),in:.circle)
+            .overlay{Circle().strokeBorder(.white.opacity(0.35),lineWidth:0.75).allowsHitTesting(false)}
+            .frame(width:52,height:52).contentShape(.rect)
     }
     func toggle(_ item:Resource) {if picked.contains(item.id){picked.remove(item.id)}else{picked.insert(item.id)}}
     @ViewBuilder private func videoSection(_ v:Resource)->some View {
         if usesWebClips {
-            WebMovies(groups:post.clipGroups,selection:$webClips){video in
-                let key=Transfer(title:post.title,site:post.site,asset:video,album:false,retries:0,source:post.source).contentIdentity
-                let local=center.rows.first{$0.phase == .finished && $0.contentIdentity==key && FileManager.default.fileExists(atPath:$0.resultURL.path)}
-                playing=local?.localPreview ?? video
+            WebMovies(groups:post.clipGroups,source:post.source,history:history != nil,selection:$webClips){video in
+                playing=video
             }
         }else{platformVideo(v)}
     }
@@ -332,17 +337,14 @@ struct Detail:View {
         VStack(alignment:.leading,spacing:12) {
             HStack{Text("视频").font(.headline);Spacer();if let u=v.urls.first {CopyLinkButton(url:u)};Button(movie ? tr("取消选择"):tr("选择视频")){movie.toggle()}}
             Color.clear.aspectRatio(1.65,contentMode:.fit)
-                .overlay{Thumb(url:v.preview,site:post.site)}
+                .overlay{MediaThumbnail(source:PreviewSource(withAudio(v),site:post.site,source:post.source))}
                 .clipShape(.rect(cornerRadius:21))
                 .overlay{
                     Button("播放",systemImage:"play.fill"){
-                        let requested=withAudio(v)
-                        let key=Transfer(title:post.title,site:post.site,asset:requested,album:false,retries:0,source:post.source).contentIdentity
-                        let local=center.rows.first{$0.phase == .finished && $0.contentIdentity==key && FileManager.default.fileExists(atPath:$0.resultURL.path)}
-                        playing=local?.localPreview ?? requested
+                        playing=withAudio(v)
                     }.labelStyle(.iconOnly).controlSize(.large).buttonStyle(.glass)
                 }
-                .overlay(alignment:.topTrailing){Button{movie.toggle()}label:{mark(movie)}}
+                .overlay(alignment:.topTrailing){Button{movie.toggle()}label:{mark(movie)}.buttonStyle(.plain)}
             Button {tracks=true} label:{
                 HStack(spacing:12) {
                     Image(systemName:"slider.horizontal.3")
@@ -351,7 +353,7 @@ struct Detail:View {
                             .font(.subheadline.bold()).foregroundStyle(.primary).minimumScaleFactor(0.9)
                         HStack{
                             if v.sounds.indices.contains(audioIndex){Text(v.sounds[audioIndex].title)}
-                            FileSizeText(sources:withAudio(v).fileComponents,site:post.site)
+                            PreviewFileSize(source:PreviewSource(withAudio(v),site:post.site,source:post.source))
                         }.font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength:0)
@@ -360,7 +362,7 @@ struct Detail:View {
             }.buttonStyle(.plain)
 
         }
-        .task(id:v.urls.first){await ForegroundPlan.prepare(v,site:post.site)}
+        .task(id:v.urls.first){if history==nil {await ForegroundPlan.prepare(v,site:post.site)}}
     }
     var caption:some View {
         VStack(alignment:.leading,spacing:12){
@@ -513,7 +515,7 @@ struct Detail:View {
                                     if !info.isEmpty {Text(info.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)}
                                 }
                                 Spacer()
-                                FileSizeText(sources:withAudio(v).fileComponents,site:post.site).font(.subheadline)
+                                PreviewFileSize(source:PreviewSource(withAudio(v),site:post.site,source:post.source)).font(.subheadline)
                                 Image(systemName:"checkmark").foregroundStyle(Color.tide).opacity(videoIndex==i ? 1:0)
                             }.contentShape(.rect).padding(.vertical,5)
                         }.buttonStyle(.plain)

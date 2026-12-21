@@ -365,7 +365,7 @@
 "未允许" = "Not Allowed";
 "未询问" = "Not Requested";
 "核对相册" = "Check Photos";
-"仅核对拾流保存且允许访问的项目。" = "Only checks items saved by Tide that you allow it to access.";
+"仅预览和核对拾流保存且允许访问的项目。" = "Only previews and checks items saved by Tide that you allow it to access.";
 "由系统确认" = "Managed by iOS";
 "可用" = "Available";
 "后台刷新" = "Background Refresh";
@@ -585,3 +585,6 @@
 "失败 %ld 项" = "%ld failed";
 "暂停 %ld 项" = "%ld paused";
 "取消 %ld 项" = "%ld cancelled";
+"文件格式" = "File format";
+"实况时长" = "Live Photo duration";
+"文件大小" = "File size";

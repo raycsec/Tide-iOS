@@ -1,13 +1,42 @@
 import SwiftUI
 import UIKit
 
+/// Apply the material to the button label so its entire hit box has the
+/// same geometry as the visible control. The rim never intercepts a tap.
+struct PhotoControlStyle: ButtonStyle {
+    var selected = false
+    var size: CGFloat = 52
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .symbolRenderingMode(.monochrome)
+            .foregroundStyle(.white)
+            .frame(minWidth: size, minHeight: size)
+            .glassEffect(.regular.tint(selected ? Color.switchTrack.opacity(0.94) : Color.black.opacity(0.24))
+                .interactive(), in: .capsule)
+            .overlay {
+                Capsule().strokeBorder(.white.opacity(contrast == .increased ? 0.64 : 0.23),
+                                       lineWidth: contrast == .increased ? 1.5 : 0.75)
+                    .allowsHitTesting(false)
+            }
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: configuration.isPressed)
+            .contentShape(.interaction, Rectangle())
+    }
+}
+
 struct CopyLinkButton:View {
     let url:URL
     var compact=false
-    var plain=false
+    var glass=false
     @State private var copied=false
     @State private var reset:Task<Void,Never>?
-    var body:some View {
+    private var title:String {copied ? tr("已复制"):tr("复制链接")}
+    private var copy:some View {
         Button {
             UIPasteboard.general.string=url.absoluteString
             copied=true
@@ -19,16 +48,24 @@ struct CopyLinkButton:View {
         }label:{
             HStack(spacing:5) {
                 Image(systemName:copied ? "checkmark":"link")
-                if !compact {Text(copied ? tr("已复制"):tr("复制链接")).lineLimit(1).minimumScaleFactor(0.75)}
+                    .contentTransition(.symbolEffect(.replace))
+                if !compact {Text(title).lineLimit(1).minimumScaleFactor(0.75)}
             }
-            .font(.subheadline.weight(.semibold))
-            .frame(minWidth:compact ? 44:0,minHeight:44)
-            .foregroundStyle(plain ? Color.white:Color.tide)
+            .font(glass ? .body.weight(.semibold):.subheadline.weight(.semibold))
+            .frame(minWidth:44,minHeight:44)
             .contentShape(.rect)
-        }.buttonStyle(.plain).accessibilityLabel(copied ? tr("已复制"):tr("复制链接"))
+        }.accessibilityLabel(title)
+    }
+    var body:some View {
+        Group {
+            if glass {copy.buttonStyle(PhotoControlStyle(selected:copied))}
+            else {copy.buttonStyle(.plain).foregroundStyle(Color.tide)}
+        }
         .onDisappear{reset?.cancel();copied=false}
+        .onChange(of:url){_,_ in reset?.cancel();copied=false}
     }
 }
+
 struct PhotoViewer:View {
     let items:[Resource]
     let site:Site
@@ -36,116 +73,205 @@ struct PhotoViewer:View {
     @Binding var picked:Set<UUID>
     var readOnly=false
     var options:((Resource)->PhotoOptions)?=nil
+    var source:URL?=nil
+    var files:[Transfer]=[]
     @State private var liveShare:Resource?
     @State private var showOptions=false
     @Environment(\.dismiss) private var dismiss
     @State private var fill=false
     @State private var chrome=true
-    private var current:Resource {items[index]}
+    private var position:Int {items.indices.contains(index) ? index:0}
+    private var current:Resource {items[position]}
     private var chosen:Bool {picked.contains(current.id)}
+    private var selectionTitle:String {chosen ? tr("已选"):tr("选择")}
+
+    private func preview(_ item:Resource,at offset:Int)->PreviewSource {
+        if files.indices.contains(offset) {return PreviewSource(files[offset])}
+        return PreviewSource(item,site:site,source:source)
+    }
+
     var body:some View {
+        if !items.isEmpty {
+            gallery
+        } else {
+            Color.black.ignoresSafeArea().onAppear{dismiss()}
+        }
+    }
+
+    private var gallery:some View {
         ZStack {
             TabView(selection:$index) {
-                ForEach(Array(items.enumerated()),id:\.element.id){i,item in
-                    ZoomPage(resource:item,site:site,fill:fill,chrome:$chrome).tag(i)
+                ForEach(Array(items.enumerated()),id:\.element.id){offset,item in
+                    Group {
+                        if abs(offset-position)<=1 {
+                            ZoomPage(source:preview(item,at:offset),fill:fill,active:offset==position,chrome:$chrome)
+                        } else {Color.black}
+                    }.tag(offset)
                 }
             }.tabViewStyle(.page(indexDisplayMode:.never)).ignoresSafeArea()
             if chrome {
                 LinearGradient(stops:[
-                    .init(color:.black.opacity(0.5),location:0),
+                    .init(color:.black.opacity(0.42),location:0),
                     .init(color:.clear,location:0.22),
                     .init(color:.clear,location:0.76),
-                    .init(color:.black.opacity(0.68),location:1)],startPoint:.top,endPoint:.bottom)
+                    .init(color:.black.opacity(0.52),location:1)],startPoint:.top,endPoint:.bottom)
                     .ignoresSafeArea().allowsHitTesting(false)
-                VStack(spacing:8) {
-                    HStack {
-                        if !readOnly {Button {
-                            if chosen {picked.remove(current.id)}else{picked.insert(current.id)}
-                        } label:{
-                            Label(chosen ? tr("已选"):tr("选择"),systemImage:chosen ? "checkmark.circle.fill":"circle")
-                                .font(.subheadline.weight(.semibold)).padding(.horizontal,12).frame(minHeight:44)
-                        }.foregroundStyle(chosen ? Color.onAction:Color.white)
-                        .background(chosen ? Color.action:Color.black.opacity(0.45),in:.capsule)}
-                        Spacer()
-                        Button {dismiss()}label:{Image(systemName:"xmark").font(.headline).frame(width:44,height:44)}
-                            .background(.black.opacity(0.45),in:.circle).accessibilityLabel("关闭")
-                    }.overlay{Text("\(index+1) / \(items.count)").font(.subheadline.bold()).monospacedDigit().shadow(radius:3)}
-                    Spacer()
-                    if options != nil {
-                        Button {showOptions=true} label:{
-                            Label(current.quality,systemImage:"slider.horizontal.3")
-                                .lineLimit(1).minimumScaleFactor(0.7)
-                                .padding(.horizontal,14).frame(minHeight:44)
-                        }.font(.footnote.monospacedDigit()).background(.black.opacity(0.48),in:.capsule)
-                    } else {
-                        Text(current.quality).font(.footnote.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7).shadow(radius:3)
-                    }
-                    HStack(spacing:12) {
-                        Button {fill.toggle()}label:{
-                            Image(systemName:fill ? "arrow.down.right.and.arrow.up.left":"arrow.up.left.and.arrow.down.right").frame(width:44,height:44)
-                        }.accessibilityLabel(fill ? tr("完整显示"):tr("铺满屏幕"))
-                        if !current.motion.isEmpty {
-                            Label("长按播放",systemImage:"livephoto").font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
-                        }
-                        if let u=current.urls.first {
-                            if u.isFileURL && (current.kind == .live || !current.motion.isEmpty) {
-                                Button {liveShare=current} label:{
-                                    Image(systemName:"square.and.arrow.up").frame(width:44,height:44)
-                                }.accessibilityLabel("分享实况照片")
-                            }else if u.isFileURL {ShareLink(item:u){Image(systemName:"square.and.arrow.up").frame(width:44,height:44)}}
-                            else {CopyLinkButton(url:u,compact:current.motion.first != nil,plain:true)}
-                        }
-                    }.padding(.horizontal,10).padding(.vertical,3).background(.black.opacity(0.48),in:.capsule)
-                }.buttonStyle(.plain).foregroundStyle(.white).padding(.horizontal,16).padding(.vertical,9)
+                VStack(spacing:0) {
+                    header
+                    Spacer(minLength:0)
+                    actions
+                }
+                .padding(.horizontal,16).padding(.vertical,10)
+                .zIndex(2)
+                .transition(.opacity)
             }
         }
         .background(.black,ignoresSafeAreaEdges:.all)
         .statusBarHidden(!chrome).preferredColorScheme(.dark)
         .onChange(of:index){_,_ in fill=false}
         .liveShare($liveShare)
-        .sheet(isPresented:$showOptions){if let options {options(current)}}
+        .sheet(isPresented:$showOptions){
+            if let options {options(current)}
+            else {SavedPhotoInfo(resource:current,site:site)}
+        }
+        .accessibilityAction(.escape){dismiss()}
+    }
+
+    private var header:some View {
+        GlassEffectContainer(spacing:6) {
+            HStack(spacing:6) {
+                HStack(spacing:0) {
+                    if !readOnly {
+                        Button {
+                            if chosen {picked.remove(current.id)} else {picked.insert(current.id)}
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        } label:{
+                            ViewThatFits(in:.horizontal) {
+                                HStack(spacing:7) {
+                                    Image(systemName:chosen ? "checkmark.circle.fill":"circle")
+                                    Text(selectionTitle).font(.subheadline.weight(.semibold))
+                                }.fixedSize().padding(.horizontal,15)
+                                Image(systemName:chosen ? "checkmark.circle.fill":"circle")
+                            }
+                        }
+                        .buttonStyle(PhotoControlStyle(selected:chosen))
+                        .accessibilityLabel(selectionTitle)
+                        .accessibilityAddTraits(chosen ? .isSelected:[])
+                        .accessibilityIdentifier("viewer.select")
+                    }
+                    Spacer(minLength:0)
+                }.frame(minWidth:52,maxWidth:.infinity)
+                Text("\(position+1) / \(items.count)")
+                    .font(.subheadline.bold()).monospacedDigit().foregroundStyle(.white)
+                    .lineLimit(1).minimumScaleFactor(0.65).shadow(radius:3)
+                    .allowsHitTesting(false)
+                HStack(spacing:0) {
+                    Spacer(minLength:0)
+                    Button {dismiss()} label:{Image(systemName:"xmark").font(.title3.weight(.semibold))}
+                        .buttonStyle(PhotoControlStyle())
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityLabel("关闭")
+                        .accessibilityIdentifier("viewer.close")
+                }.frame(minWidth:52,maxWidth:.infinity)
+            }
+        }
+    }
+
+    private var actions:some View {
+        VStack(spacing:10) {
+            if !current.motion.isEmpty {
+                Label("长按播放",systemImage:"livephoto").font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white).shadow(radius:3).allowsHitTesting(false)
+            }
+            GlassEffectContainer(spacing:6) {
+                HStack(spacing:12) {
+                    Button {fill.toggle()}label:{
+                        Image(systemName:fill ? "arrow.down.right.and.arrow.up.left":"arrow.up.left.and.arrow.down.right")
+                    }.buttonStyle(PhotoControlStyle())
+                        .accessibilityLabel(fill ? tr("完整显示"):tr("铺满屏幕"))
+                        .accessibilityIdentifier("viewer.fit")
+                    Button {showOptions=true} label:{
+                        HStack(spacing:8) {
+                            Image(systemName:options==nil ? "info.circle":"slider.horizontal.3")
+                            quality
+                        }.padding(.horizontal,15).padding(.vertical,5)
+                    }.buttonStyle(PhotoControlStyle())
+                        .accessibilityLabel(tr("图片规格")+" · "+current.quality)
+                        .accessibilityIdentifier("viewer.quality")
+                    if let url=current.urls.first {
+                        if url.isFileURL && (current.kind == .live || !current.motion.isEmpty) {
+                            Button {liveShare=current} label:{Image(systemName:"square.and.arrow.up")}
+                                .buttonStyle(PhotoControlStyle()).accessibilityLabel("分享实况照片").accessibilityIdentifier("viewer.share")
+                        } else if url.isFileURL {
+                            ShareLink(item:url){Image(systemName:"square.and.arrow.up")}
+                                .buttonStyle(PhotoControlStyle()).accessibilityLabel("分享").accessibilityIdentifier("viewer.share")
+                        } else {
+                            CopyLinkButton(url:url,compact:true,glass:true).accessibilityIdentifier("viewer.copy")
+                        }
+                    }
+                }.frame(maxWidth:560)
+            }
+        }
+    }
+
+    private var quality:some View {
+        Text(current.quality).font(.footnote.weight(.semibold).monospacedDigit())
+            .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.75)
     }
 }
-private struct ZoomPage:View {
+
+private struct SavedPhotoInfo:View {
     let resource:Resource
     let site:Site
+    @Environment(\.dismiss) private var dismiss
+    var body:some View {
+        NavigationStack {
+            List {
+                LabeledContent("分辨率",value:resource.resolution)
+                if let url=resource.urls.first {
+                    let format=resource.codec ?? PhotoVersion.format(url.pathExtension)
+                    LabeledContent("文件格式",value:format+(resource.motion.isEmpty ? "":" + MOV"))
+                }
+                if !resource.motion.isEmpty,resource.motionMillis>0 {
+                    LabeledContent("实况时长",value:String(format:"%.1f s",Double(resource.motionMillis)/1000))
+                }
+                LabeledContent("文件大小"){
+                    FileSizeText(sources:resource.fileComponents,site:site)
+                }
+            }.navigationTitle("图片规格").navigationBarTitleDisplayMode(.inline)
+            .toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
+        }.presentationDetents([.medium,.large]).presentationDragIndicator(.visible)
+    }
+}
+
+private struct ZoomPage:View {
+    let source:PreviewSource
     let fill:Bool
+    let active:Bool
     @Binding var chrome:Bool
-    @State private var thumb:UIImage?
-    @State private var photo:UIImage?
-    @State private var failed=false
-    @State private var revision=0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func toggleChrome() {
+        withAnimation(reduceMotion ? nil:.easeInOut(duration:0.16)){chrome.toggle()}
+    }
     var body:some View {
         GeometryReader { geo in
-            ZStack {
-                if let low=thumb ?? photo {
-                    Image(uiImage:low).resizable().scaledToFill()
+            PreviewPicture(source:source,full:active){ image in
+                ZStack {
+                    Image(uiImage:image).resizable().scaledToFill()
                         .frame(width:geo.size.width,height:geo.size.height).clipped()
                         .scaleEffect(1.18).blur(radius:28,opaque:true).brightness(-0.13)
-                    ZoomImage(image:photo ?? low,fill:fill){withAnimation(.easeInOut(duration:0.16)){chrome.toggle()}}
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                    ZoomImage(image:image,fill:fill,tap:toggleChrome)
                         .overlay{
-                            if !resource.motion.isEmpty {
-                                LiveLayer(item:resource,site:site,fill:fill,full:true)
-                                    .simultaneousGesture(TapGesture().onEnded{withAnimation{chrome.toggle()}})
+                            if active && source.isLive {
+                                LiveLayer(source:source,fill:fill,full:true)
+                                    .simultaneousGesture(TapGesture().onEnded{toggleChrome()})
                             }
                         }
                 }
-                if failed {
-                    Button("重新加载",systemImage:"arrow.clockwise"){revision+=1}.buttonStyle(.glass)
-                }else if photo==nil {ProgressView().tint(.white).allowsHitTesting(false)}
-            }.frame(width:geo.size.width,height:geo.size.height).clipped()
+            }.frame(width:geo.size.width,height:geo.size.height).clipped().tint(.white)
         }.ignoresSafeArea()
-        .task(id:String(revision)+(resource.urls.first?.absoluteString ?? "")){
-            failed=false
-            async let large=ImagePipeline.shared.fetch(resource.urls,site:site,full:true)
-            if let u=resource.preview,u != resource.urls.first {
-                let t=await ImagePipeline.shared.load(u,site:site,pixels:640)
-                if !Task.isCancelled {thumb=t}
-            }
-            let received=await large
-            guard !Task.isCancelled else{return}
-            photo=received;failed=received==nil
-        }
     }
 }
 private struct ZoomImage:UIViewRepresentable {
@@ -159,7 +285,7 @@ private struct ZoomImage:UIViewRepresentable {
     }
     func updateUIView(_ v:Canvas,context:Context){
         if v.picture.image !== image || v.fill != fill {
-            v.picture.image=image;v.fill=fill;v.previous = .zero;v.setNeedsLayout()
+            v.replace(image,fill:fill)
         }
     }
     final class Canvas:UIScrollView,UIScrollViewDelegate {
@@ -172,6 +298,15 @@ private struct ZoomImage:UIViewRepresentable {
         private var magnification:CGFloat?
         private var focus=CGPoint(x:0.5,y:0.5)
         private var resizing=false
+        private var preserveZoom=false
+        func replace(_ image:UIImage,fill:Bool) {
+            // A higher resolution can arrive while the user is pinching.
+            preserveZoom=picture.image != nil && self.fill==fill
+            picture.image=image
+            self.fill=fill
+            previous = .zero
+            setNeedsLayout()
+        }
         override init(frame:CGRect){
             super.init(frame:frame)
             delegate=self
@@ -204,8 +339,11 @@ private struct ZoomImage:UIViewRepresentable {
             previous=bounds.size
             let x=bounds.width/size.width,y=bounds.height/size.height
             if reset {
-                magnification=nil
-                focus=CGPoint(x:0.5,y:0.5)
+                if !preserveZoom {
+                    magnification=nil
+                    focus=CGPoint(x:0.5,y:0.5)
+                }
+                preserveZoom=false
                 minimumZoomScale=0.0001
                 zoomScale=1
                 picture.frame=CGRect(origin:.zero,size:size)
