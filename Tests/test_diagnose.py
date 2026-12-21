@@ -46,6 +46,7 @@ class DiagnoseTests(unittest.TestCase):
             "report_start": "2026-06-01T15:02:00.000Z", "report_end": "2026-06-01T15:02:03.000Z"})
         self.package([after, crash])
         self.assertEqual(self.query("--context", "a0000007"), [before, after, crash])
+        self.assertEqual(self.query("--context", crash["event_id"][:18]), [before, after, crash])
         self.assertEqual(self.query("--context", crash["event_id"], "--problems"), [crash])
         self.assertEqual(self.query("--context", "A000", ok=False), [])
         self.assertEqual(self.query("--context", "B0000000", ok=False), [])

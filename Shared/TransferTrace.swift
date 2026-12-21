@@ -20,9 +20,18 @@ extension Transfer {
         case .failed:values["stage"]="failed"
         case .cancelled:values["stage"]="cancelled"
         }
-        values["generation_id"]=RequestTrace.short(generation)
+        if phase != .waiting || taskIDs != nil {values["generation_id"]=RequestTrace.short(generation)}
         values["progress_permille"]=String(Int(min(1,max(0,progress.isFinite ? progress:0))*1000))
-        if let diagnostic,!diagnostic.isEmpty {values["failure"]=TracePrivacy.text(diagnostic)}
+        if let diagnostic,!diagnostic.isEmpty {
+            // A recovered CDN/connection error must not be presented as
+            // the result of a successful local save or album import.
+            let recovered=phase == .finished || phase == .processing
+            values[recovered ? "previous_error":"failure"]=TracePrivacy.text(diagnostic)
+        }
+        if phase == .finished {
+            values["result"]=saved ? "photos_saved":album ? "local_saved_album_failed":"local_saved"
+            values["file_extension"]=TracePrivacy.text(fileExt,limit:16)
+        }
         if !message.isEmpty {values["outcome"]=TracePrivacy.text(message)}
         return values
     }

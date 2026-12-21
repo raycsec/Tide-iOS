@@ -183,6 +183,22 @@ extension Transfers {
         }
         if work.plan[i].protection != nil && bytes%16 != 0 {valid=false}
         guard valid else{
+            if (200...299).contains(code) {
+                var fields=["operation":"stream.validate","file_bytes":String(bytes),
+                            "reason":bytes==0 ? "empty_response":"unexpected_payload"]
+                if let range=work.plan[i].range {
+                    fields["expected_offset"]=String(range.offset)
+                    fields["expected_last"]=String(range.last)
+                    fields["expected_bytes"]=String(range.count)
+                    if let reply=http.flatMap(SizeHeader.partial),
+                       reply.start != range.offset || reply.end != range.last || bytes != range.count {
+                        fields["reason"]="range.mismatch"
+                    } else if code != 206 || http.flatMap(SizeHeader.partial)==nil {
+                        fields["reason"]="range.missing"
+                    }
+                }
+                requestTrace(task,for:item)?.log(.decodingError,task:task,more:fields)
+            }
             let issue=(200...299).contains(code) ? tr(StreamIssue.malformed.rawValue):TransferIssue.http(code)
             streamFailed(item,index:i,reason:issue,code:code)
             return
@@ -256,7 +272,8 @@ extension Transfers {
         put(item)
         streamWork[item.id]=nil
         let plan=work.plan
-        DiagnosticLog.record(.processing,task:item.id,bytes:item.receivedBytes,count:plan.count,trace:item.traceID,fields:item.traceFields)
+        DiagnosticLog.record(.processing,task:item.id,bytes:item.receivedBytes,count:plan.count,trace:item.traceID,
+                             fields:item.traceFields.merging(["operation":"stream.assemble"]) {$1})
         Task {
             defer{
                 #if MAIN_APP

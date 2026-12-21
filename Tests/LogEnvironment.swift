@@ -43,6 +43,10 @@ enum LogChecks {
         }
         let report=try entry("crash",86400,812,"new",["producer":"MetricKit","process_id":"400","build":"old",
             "report_start":"2001-01-01T00:02:00.000Z","report_end":"2001-01-01T00:02:03.000Z"])
+        let exported=DiagnosticLog.report([report])
+        let legacyJSON=String(decoding:try DiagnosticLog.jsonLines([report]),as:UTF8.self)
+        precondition(exported.contains("event_prefix="+String(report.id.uuidString.prefix(18))))
+        precondition(!exported.contains(report.id.uuidString) && legacyJSON.contains(report.id.uuidString))
         let window=DiagnosticContext(report)
         let rows=try [entry("request",60,400,"old",[:]),entry("transportError",133,400,"old",[:]),
                       entry("operation",59,400,"old",[:]),entry("request",134,400,"old",[:]),

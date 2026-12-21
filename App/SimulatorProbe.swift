@@ -345,7 +345,9 @@ import WebKit
         else {throw Problem("Recorded timing or failure code missing")}
         let text=DiagnosticLog.report(entries)
         let uuid=#"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"#
-        guard text.contains("-1001"),text.contains("#"+shortID),!text.contains("://"),!text.contains("example.org"),
+        guard text.contains("-1001"),text.contains("#"+shortID),
+              text.contains("event_prefix="+String(failure.id.uuidString.prefix(18))),
+              !text.contains("://"),!text.contains("example.org"),
               !text.contains(live.title),text.range(of:uuid,options:.regularExpression)==nil
         else {throw Problem("TXT error code or privacy check failed")}
         let zip=DiagnosticArchive.zip(name:"Tide.txt",text:text)

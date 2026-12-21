@@ -136,7 +136,7 @@ struct DiagnosticLogView:View {
                     .onChange(of:enabled){_,value in DiagnosticLog.setEnabled(value)}
                 LabeledContent("日志缓存",value:DiskReport.bytes(total)+" / 20 MB")
             } footer:{
-                Text("本机保留 7 天，最多 20 MB。含请求主机、错误摘要和系统诊断，分享前请检查。")
+                Text("本机保留 7 天，最多 20 MB。分享前请检查请求、操作和系统报告。")
             }
             if !loaded {
                 ProgressView()
@@ -479,8 +479,9 @@ private struct EventRow:View {
                     Text(entry.date,format:.dateTime.hour().minute().second())
                         .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
-                if !entry.summary.isEmpty {
-                    Text(verbatim:entry.summary).font(.system(.caption,design:.monospaced))
+                let summary=entry.summary
+                if !summary.isEmpty {
+                    Text(verbatim:summary).font(.system(.caption,design:.monospaced))
                         .lineLimit(3).fixedSize(horizontal:false,vertical:true)
                 }
                 let fields=details

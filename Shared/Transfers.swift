@@ -355,8 +355,12 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let code=http?.statusCode ?? 0
         let mime=http?.mimeType ?? ""
         let partner=item.ownsCompanion(downloadTask)
-        func invalid(_ reason:String){
-            diagnostic?.log(.decodingError,task:downloadTask,more:["failure":TracePrivacy.text(tr(reason))])
+        func invalid(_ reason:String,_ cause:String){
+            // Non-success HTTP status has its own httpFailure event already.
+            if (200..<300).contains(code) || http==nil {
+                diagnostic?.log(.decodingError,task:downloadTask,more:["operation":"media.validate",
+                    "reason":cause,"failure":TracePrivacy.text(tr(reason))])
+            }
             item.responseIssueCode=http?.statusCode
             if partner {companionFailed(item,reason:reason)}
             else {error(item,reason)}
@@ -374,10 +378,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         if code==206 {
             let value=http?.value(forHTTPHeaderField:"Content-Range")
             let length=(try? location.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0
-            guard SegmentPlan.isCompleteRange(value,length:Int64(length)) else{invalid("文件返回不完整。");return}
+            guard SegmentPlan.isCompleteRange(value,length:Int64(length)) else{invalid("文件返回不完整。","range.incomplete");return}
         }
         guard (200...299).contains(code),!mime.contains("html"),!mime.contains("json"),!mime.contains("mpegurl") else {
-            invalid(TransferIssue.http(code));return
+            invalid(TransferIssue.http(code),http==nil ? "http.missing":"mime.unexpected");return
         }
         if !partner && !item.isSecond && item.asset.kind != .video {
             if item.site == .web,mime.lowercased()=="image/svg+xml",let prefix=try? StreamFiles.prefix(location),
@@ -385,7 +389,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 item.fileExt="svg";item.asset.codec="SVG"
             }else{
             guard let img=CGImageSourceCreateWithURL(location as CFURL,nil),CGImageSourceGetCount(img)>0,
-                  let type=CGImageSourceGetType(img) as String? else {invalid("图片解码失败。");return}
+                  let type=CGImageSourceGetType(img) as String? else {invalid("图片解码失败。","image.decode");return}
             let ext=UTType(type)?.preferredFilenameExtension ?? ""
             item.fileExt=(ext=="jpeg" ? "jpg":ext.isEmpty ? "img":ext)
             item.asset.codec=PhotoVersion.format(ext)
@@ -397,15 +401,15 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         } else if item.site == .web && item.asset.kind == .video && !item.dual {
             guard let data=try? StreamFiles.prefix(location),
                   let ext=StreamFiles.originalType(data,from:http?.url,mime:mime) else{
-                invalid("平台未返回可保存的媒体文件。");return
+                invalid("平台未返回可保存的媒体文件。","container.unsupported");return
             }
             item.fileExt=ext
         } else {
-            guard let h=try? FileHandle(forReadingFrom:location) else{invalid("视频无法读取。");return}
+            guard let h=try? FileHandle(forReadingFrom:location) else{invalid("视频无法读取。","video.unreadable");return}
             let data=(try? h.read(upToCount:128)) ?? Data()
             try? h.close()
             guard data.count>=12 && (["ftyp","moof","styp","moov","mdat"].contains(String(decoding:data[4..<8],as:UTF8.self)) || data.starts(with:Data("fLaC".utf8))) else {
-                invalid("平台未返回可保存的媒体文件。");return
+                invalid("平台未返回可保存的媒体文件。","container.unsupported");return
             }
         }
         let dest=(partner || item.isSecond) ? item.secondary:item.primary
@@ -417,7 +421,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             try FileManager.default.moveItem(at:location,to:dest)
         } catch {
             diagnostic?.log(.decodingError,task:downloadTask,more:RequestTrace.error(error).merging(["operation":"file.move"]){$1})
-            if partner {invalid("写入失败，请检查剩余空间。")}
+            if partner {invalid("写入失败，请检查剩余空间。","file.move")}
             else {fail(item,"写入失败，请检查剩余空间。")}
             return
         }
@@ -491,7 +495,9 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         t.phase = .processing;t.progress=0.96
         t.message=t.asset.kind == .live ? tr("合成实况"):t.dual ? tr("合并音视频"):tr("保存中")
         put(t)
-        DiagnosticLog.record(.processing,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS,trace:t.traceID,fields:t.traceFields)
+        let operation=t.asset.kind == .live ? "live.pair":t.dual ? "media.mux":"file.finalize"
+        DiagnosticLog.record(.processing,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS,trace:t.traceID,
+                             fields:t.traceFields.merging(["operation":operation]){$1})
         Task {
             defer {
                 #if MAIN_APP
@@ -526,7 +532,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 put(t)
             }catch{
                 DiagnosticLog.record(.decodingError,task:t.id,code:(error as NSError).code,trace:t.traceID,
-                                     fields:RequestTrace.error(error).merging(["stage":"media.assemble"]){$1})
+                                     fields:RequestTrace.error(error).merging(["stage":"media.assemble","operation":operation]){$1})
                 let detail=(error as? Problem)?.errorDescription ?? (tr("媒体处理失败")+" · "+String((error as NSError).code))
                 fail(t,detail+(t.exportFiles.isEmpty ? "" : tr(" 原件已保留。")))
             }

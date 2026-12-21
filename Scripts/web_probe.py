@@ -212,6 +212,14 @@ def test(device, bundle):
                     other = next(e for e in entries if e["event"] == "httpFailure" and e.get("code") == 503)
                     task = [e for e in entries if e.get("task") == other["task"]]
                     assert all(any(e["event"] == kind for e in task) for kind in ("request", "retry", "completed"))
+                    finished = next(e for e in task if e["event"] == "completed")
+                    assert "failure" not in finished["fields"] and finished["fields"]["result"] == "local_saved"
+                    assert "503" in finished["fields"]["previous_error"]
+                    assert [e["fields"]["operation"] for e in task if e["event"] == "processing"] == [
+                        "stream.assemble", "file.finalize"]
+                    readable = z.read("Tide.txt").decode()
+                    assert all("event_prefix=" + e["event_id"][:18] in readable and e["event_id"] not in readable for e in entries)
+                    print("PASS: retry history separated from successful finalization, all TXT event prefixes cross-checked", flush=True)
                     assert len(reconnect_ids) == 2 and all(reconnect_ids)
                     tags = [uuid.UUID(marker).hex.upper()[:16] for marker in reconnect_ids]
                     calls = [e for e in entries if e["event"] == "request" and e["fields"]["stage"] == "download.main"]

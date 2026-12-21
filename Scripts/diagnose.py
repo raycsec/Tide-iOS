@@ -97,7 +97,8 @@ def describe(event):
     keys = ("request_id", "generation_id", "submission", "retry_source", "transaction", "transactions",
             "operation", "stage", "part", "method", "host", "route", "status", "final.host", "final.route",
             "landing", "server.error_code", "request_sent", "response_started", "protocol", "retry_gap_ms",
-            "range", "server.code", "server.message", "server.msg", "failure", "error.domain", "error.code",
+            "range", "server.code", "server.message", "server.msg", "result", "previous_error", "failure",
+            "error.domain", "error.code",
             "error.message", "cause1.domain", "cause1.code", "reason", "backoff_ms", "ttfb_ms",
             "first.resolution", "images", "live", "video_versions", "signal", "at_source")
     for key in keys:

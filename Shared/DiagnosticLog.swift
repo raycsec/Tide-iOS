@@ -93,33 +93,50 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
     private static let appBuild=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String
     var hasReport:Bool { systemReport != nil }
     var reportName:String {"MetricKit-"+String(id.uuidString.prefix(12))+".json"}
+    private static let firstFields=[
+        "operation","stage","method","host","route","status","server.code","server.error_code",
+        "server.errno","server.message","server.msg","error.domain","error.code","error.message",
+        "cause1.domain","cause1.code","reason","failure","part","range","retry_source","result",
+        "signal","exception_type","exception_code","hang_ms","report_start","report_end","request_id"
+    ]
+    private static let featured=Set(firstFields)
     var detail:String {
-        var lines=["event_id="+id.uuidString]
+        // Put protocol diagnostics above process metadata. Full event IDs
+        // remain in JSONL, and --context also accepts the TXT prefix.
+        var lines=[String]()
+        if let fields {
+            for key in Self.firstFields {
+                if let value=fields[key] {lines.append(key+"="+value)}
+            }
+        }
+        if let trace {lines.append("trace="+trace)}
+        lines.append("event_prefix="+String(id.uuidString.prefix(18)))
         if let processID {lines.append("pid="+String(processID))}
         if let build {lines.append("build="+build)}
         if let process {lines.append("process="+process)}
         if let osVersion {lines.append("os="+osVersion)}
-        if let trace {lines.append("trace="+trace)}
         if let fields {
-            for key in fields.keys.sorted() {lines.append(key+"="+(fields[key] ?? ""))}
+            for key in fields.keys.filter({!Self.featured.contains($0)}).sorted() {
+                if let value=fields[key] {lines.append(key+"="+value)}
+            }
         }
         if hasReport {lines.append("report="+reportName)}
         return lines.joined(separator:"\n")
     }
     var technical:String {
-        var fields=["event="+event.rawValue]
+        var fields=["event="+event.rawValue,"at="+Self.stamp.string(from:date)]
         if let task {fields.append("task="+task)}
         if let attempt {fields.append("attempt=\(attempt)")}
         if let code {fields.append("code=\(code)")}
         if let count {fields.append("count=\(count)")}
         if let bytes {fields.append("bytes=\(bytes)")}
         if let elapsedMS {fields.append("elapsed_ms=\(elapsedMS)")}
-        if !detail.isEmpty {fields.append(detail)}
+        fields.append(detail)
         return fields.joined(separator:"\n")
     }
     var summary:String {
         guard let fields else{return ""}
-        let keys=["operation","method","status","host","route","stage","platform","error.domain","error.code","error.message","failure","server.message","reason","media","resolution","signal","hang_ms","outcome"]
+        let keys=["operation","method","status","server.code","server.error_code","server.errno","server.message","error.domain","error.code","error.message","reason","host","route","stage","platform","failure","media","resolution","signal","hang_ms","outcome"]
         return keys.compactMap{fields[$0]}.filter{!$0.isEmpty}.joined(separator:" · ")
     }
     var category:String {
@@ -142,7 +159,7 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
         }
     }
     var headline:String {
-        let keys=["server.code","server.errno","status","operation","error.domain","media","reason"]
+        let keys=["server.code","server.error_code","server.errno","status","error.domain","reason","operation","media"]
         let item=keys.lazy.compactMap{fields?[$0]}.first
         let list:[String?]=[fields?["platform"],event.label,item]
         return list.compactMap{$0}.filter{!$0.isEmpty}.joined(separator:" · ")

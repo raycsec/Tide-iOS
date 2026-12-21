@@ -603,7 +603,7 @@
 "操作" = "Action";
 "收到响应" = "Response received";
 "数据校验失败" = "Validation failed";
-"本机保留 7 天，最多 20 MB。含请求主机、错误摘要和系统诊断，分享前请检查。" = "Kept on this device for 7 days, up to 20 MB. Check hosts, errors and system reports before sharing.";
+"本机保留 7 天，最多 20 MB。分享前请检查请求、操作和系统报告。" = "Kept locally for 7 days, up to 20 MB. Review requests, actions and system reports before sharing.";
 "正在查看所有日志包中的关联事件。" = "Showing related events from all log packages.";
 "点按事件查看原始字段。ZIP 含 TXT、JSONL 和可用的系统报告。" = "Tap an event for its fields. ZIP includes TXT, JSONL and available system reports.";
 "磁盘写入异常" = "Disk write exception";
