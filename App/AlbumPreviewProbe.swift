@@ -76,6 +76,14 @@ import AVFoundation
         AlbumPreview.purge()
         await PreviewIndex.shared.purge()
         await ImagePipeline.shared.purge()
+        ActivityArtwork.purge()
+        guard let cover = await ActivityArtwork.original(still,parsed:still.asset),
+              cover.count <= TransferAttributes.ContentState.thumbnailLimit,
+              let restored = UIImage(data:cover)?.cgImage, restored.width == restored.height,
+              restored.width <= 96, restored.width >= 32 else {throw Problem("Activity cover from Photos")}
+        // Keep the existing twelve-way cold Photos read a genuine cold test.
+        AlbumPreview.purge()
+        await PreviewIndex.shared.purge()
         var count = 0
         await withTaskGroup(of: Bool.self) { group in
             for _ in 0..<12 {
@@ -85,6 +93,7 @@ import AVFoundation
         }
         guard count == 12 else { throw Problem("Concurrent Photos reads \(count)/12") }
         return """
+        PASS: Live Activity cover restored from Photos without a local file, \(restored.width) px
         PASS: album-only still, grid, history cover and viewer \(cg.width)x\(cg.height), first image \(firstTime)
         PASS: native Photos Live Photo and movie playback, local video poster fallback
         PASS: album video started without indexing the download queue

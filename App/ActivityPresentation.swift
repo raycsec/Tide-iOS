@@ -31,6 +31,10 @@ import UIKit
             overview = restored.overview
             if ActivityArtwork.enabled {picture = restored.picture}
         }
+        // On the normal card → download path warm bytes can go straight into
+        // the first Activity.request, without flashing an icon before update.
+        if picture == nil, let lead {picture = ActivityArtwork.cached(lead.asset.id)}
+        if picture != nil {lastPicture = Date()}
         pin()
     }
 
@@ -38,14 +42,7 @@ import UIKit
         guard pinned == nil, ActivityArtwork.enabled, let row = lead else {return}
         let cover = parsed
         pinned = Task.detached(priority: .utility) {
-            // Reattached and retried tasks may only have the saved snapshot.
-            var item = cover
-            if item == nil, row.source != nil, let post = await HistoryItem(row).snapshot() {
-                item = post.images.first ?? post.videos.first
-            }
-            guard !Task.isCancelled else {return nil}
-            guard let item else {return await ActivityArtwork.read(row.asset,site:row.site,local:row)}
-            return await ActivityArtwork.read(item, site:row.site)
+            await ActivityArtwork.original(row,parsed:cover)
         }
     }
 
@@ -85,9 +82,12 @@ import UIKit
         focused = row.id
         attemptedLocal = hasFile
         let delay = 1.2 - Date().timeIntervalSince(lastPicture)
+        let cover = lead?.traceID == row.traceID && lead?.source == row.source ? parsed : nil
         loading = Task { [weak self] in
             if delay > 0 {try? await Task.sleep(for:.seconds(min(1.2,delay)))}
             guard !Task.isCancelled, self?.revision == token else {return}
+            let started = RequestTrace.now
+            var origin = "preview"
             var data = await ActivityArtwork.read(row.asset,site:row.site,local:row)
             if data == nil, !Task.isCancelled {
                 // A gallery thumbnail can finish slightly after the transfer
@@ -96,8 +96,28 @@ import UIKit
                 guard !Task.isCancelled, self?.revision == token else {return}
                 data = await ActivityArtwork.read(row.asset,site:row.site,local:row)
             }
-            guard let self, !Task.isCancelled, self.revision == token,
-                  data != self.picture, ActivityArtwork.enabled else {return}
+            if data == nil, !Task.isCancelled {
+                origin = "local-library"
+                data = await ActivityArtwork.archived(row.asset,site:row.site,source:row.source)
+            }
+            if data == nil, !Task.isCancelled {
+                origin = "poster"
+                data = await ActivityArtwork.poster(row.asset,site:row.site)
+            }
+            // A video may have no separate poster. A cover is only valid for
+            // the same work, never for another post in a batch.
+            if data == nil, !Task.isCancelled, let cover, cover.id != row.asset.id {
+                origin = "post-cover"
+                data = await ActivityArtwork.read(cover,site:row.site)
+            }
+            guard let self, !Task.isCancelled, self.revision == token, ActivityArtwork.enabled else {return}
+            // One entry per lookup, never per progress tick. No URLs or pixels.
+            DiagnosticLog.record(.lookup,task:row.id,elapsedMS:RequestTrace.elapsed(started),trace:row.traceID,fields:[
+                "stage":"activity.thumbnail","result":data == nil ? "unavailable" : origin,
+                "activity_batch":row.liveBatch.map {RequestTrace.short($0)} ?? "legacy",
+                "thumbnail_bytes":String(data?.count ?? 0),"kind":row.asset.kind.rawValue
+            ])
+            guard data != self.picture else {return}
             self.picture = data
             self.lastPicture = Date()
             update(data)
@@ -115,7 +135,13 @@ import UIKit
             if let cover = await saved?.value {return cover}
             guard let local, !Task.isCancelled else {return prior}
             if let resource, let hit = await ActivityArtwork.read(resource,site:local.site) {return hit}
-            return await ActivityArtwork.read(local.asset,site:local.site,local:local) ?? prior
+            if let hit = await ActivityArtwork.read(local.asset,site:local.site,local:local) {return hit}
+            // If the selected item failed before even its first byte, an
+            // independent pre-existing poster can still be shown.
+            if prior == nil, !Task.isCancelled {
+                return await ActivityArtwork.poster(resource ?? local.asset,site:local.site)
+            }
+            return prior
         }
     }
 

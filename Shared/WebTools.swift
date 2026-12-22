@@ -244,7 +244,7 @@ struct WebMovies:View {
                 Button{play(video)}label:{
                     ZStack{
                         Color.well
-                        MediaThumbnail(source:PreviewSource(video,site:.web,source:source))
+                        MediaThumbnail(source:PreviewSource(video,site:.web,source:source),postCover:index == 0)
                         Image(systemName:"play.fill").foregroundStyle(.white).frame(width:36,height:36)
                             .background(.black.opacity(0.5),in:Circle())
                     }.frame(width:94,height:72).clipShape(.rect(cornerRadius:13))

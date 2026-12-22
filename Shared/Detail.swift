@@ -334,7 +334,10 @@ struct Detail:View {
         let chosen=adjusted(pic)
         VStack(alignment:.leading,spacing:6){
         Color.clear.aspectRatio(post.images.count==1 ? 1.22:0.85,contentMode:.fit)
-            .overlay{PhotoTile(source:PreviewSource(chosen,site:post.site,source:post.source))}
+            .overlay{
+                PhotoTile(source:PreviewSource(chosen,site:post.site,source:post.source),
+                          postCover:pic.id == post.images.first?.id)
+            }
             .overlay(alignment:.bottomLeading){
                 HStack(spacing:3){
                     if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):tr("实况"))}
@@ -397,7 +400,10 @@ struct Detail:View {
         VStack(alignment:.leading,spacing:12) {
             HStack{Text("视频").font(.headline);Spacer();if let u=v.urls.first {CopyLinkButton(url:u,trace:post.id)};Button(movie ? tr("取消选择"):tr("选择视频")){toggleVideo(v)}}
             Color.clear.aspectRatio(1.65,contentMode:.fit)
-                .overlay{MediaThumbnail(source:PreviewSource(withAudio(v),site:post.site,source:post.source))}
+                .overlay{
+                    MediaThumbnail(source:PreviewSource(withAudio(v),site:post.site,source:post.source),
+                                   postCover:post.images.isEmpty)
+                }
                 .clipShape(.rect(cornerRadius:21))
                 .overlay{
                     Button("播放",systemImage:"play.fill"){

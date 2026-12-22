@@ -190,7 +190,7 @@ struct DownloadActivityView: View {
     var body: some View {
         let quiet = reduceMotion || dimmed
         HStack(alignment:.center,spacing:12) {
-            if !type.isAccessibilitySize {ActivityThumbnail(state:state)}
+            ActivityThumbnail(state:state).fixedSize()
             VStack(alignment:.leading,spacing:4) {
                 byline
                 Text(verbatim:state.overview?.groupTitle ?? title)

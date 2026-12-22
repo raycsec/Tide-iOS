@@ -61,15 +61,31 @@ enum ActivityArtwork {
         cache.totalCostLimit = 512 * 1024
         return cache
     }()
+    // Scrolling through a long list should not start a separate concurrent
+    // encoder per row. Hold at most six pending covers and one active image.
+    @MainActor private static var queue = [(id:UUID, image:UIImage)]()
+    @MainActor private static var encoding: UUID?
     @MainActor private static var epoch = UUID()
     @MainActor static func rememberCover(_ image:UIImage,itemID:UUID) {
         guard enabled, Space.defaults.object(forKey:"activity") as? Bool != false,
-              covers.object(forKey:itemID as NSUUID) == nil else {return}
-        let ticket = epoch
+              covers.object(forKey:itemID as NSUUID) == nil, encoding != itemID,
+              !queue.contains(where:{$0.id == itemID}) else {return}
+        if queue.count == 6 {queue.removeFirst()}
+        queue.append((itemID,image))
+        encodeNext()
+    }
+    @MainActor private static func encodeNext() {
+        guard encoding == nil, !queue.isEmpty else {return}
+        let ticket = epoch, job = queue.removeFirst()
+        encoding = job.id
         Task(priority:.utility) {
-            let bytes = await Task.detached(priority:.utility) {encode(image)}.value
-            guard ticket == epoch, enabled, let bytes else {return}
-            covers.setObject(bytes as NSData,forKey:itemID as NSUUID,cost:bytes.count)
+            let bytes = await Task.detached(priority:.utility) {encode(job.image)}.value
+            guard ticket == epoch else {return}
+            encoding = nil
+            if enabled, let bytes {
+                covers.setObject(bytes as NSData,forKey:job.id as NSUUID,cost:bytes.count)
+            }
+            encodeNext()
         }
     }
 
@@ -82,11 +98,50 @@ enum ActivityArtwork {
     }
     @MainActor static func purge() {
         epoch = UUID()
+        queue.removeAll()
+        encoding = nil
         visible.removeAllObjects()
         covers.removeAllObjects()
     }
-    @MainActor private static func cached(_ id: UUID) -> Data? {
-        covers.object(forKey:id as NSUUID) as Data?
+    @MainActor static func cached(_ id: UUID) -> Data? {
+        guard enabled else {return nil}
+        return covers.object(forKey:id as NSUUID) as Data?
+    }
+
+    // On relaunch use only the first resource from the history snapshot.
+    // Never materialize a whole gallery to restore one 32 pt thumbnail.
+    static func original(_ row:Transfer, parsed:Resource?) async -> Data? {
+        var item = parsed
+        if item == nil, row.source != nil,
+           let snapshot = await HistoryCoverStore.shared.read(HistoryItem(row)), snapshot.site == row.site {
+            item = snapshot.item
+        }
+        guard enabled, !Task.isCancelled else {return nil}
+        guard let item else {return await read(row.asset,site:row.site,local:row)}
+        if let image = await read(item,site:row.site) {return image}
+        return await archived(item,site:row.site,source:row.source)
+    }
+
+    static func archived(_ item:Resource,site:Site,source:URL?) async -> Data? {
+        // Match the same media and format as the normal Photos-backed preview.
+        // At 280 px this path will never trigger a download from iCloud.
+        guard enabled, !Task.isCancelled,
+              let frame = await PreviewSource(item,site:site,source:source).localFrame(pixels:280),
+              enabled, !Task.isCancelled else {return nil}
+        return encode(frame.image)
+    }
+
+    // The app can join an existing 640 px request for a distinct poster even
+    // if a gallery row has not scrolled into view. Never start another copy of
+    // the original resource just for the activity. Cancelling a subscriber
+    // leaves any preview still in use by the gallery running.
+    static func poster(_ item:Resource, site:Site) async -> Data? {
+        guard enabled, !Task.isCancelled, let url = item.preview,
+              WebLink.isPublic(url), url != item.photoSource,
+              !item.urls.contains(url), !item.motion.contains(url), !item.audio.contains(url),
+              let image = await ImagePipeline.shared.load(url, site:site, pixels:640),
+              !Task.isCancelled, enabled else {return nil}
+        return encode(image)
     }
 
     /// Read the preview of one specific resource. No second download of an

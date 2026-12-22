@@ -258,8 +258,9 @@ struct LiveLayer:View {
 
 struct PhotoTile:View {
     let source:PreviewSource
+    var postCover=false
     var body:some View {
-        MediaThumbnail(source:source)
+        MediaThumbnail(source:source,postCover:postCover)
             .overlay{if source.isLive {LiveLayer(source:source)}}
             .clipped()
     }

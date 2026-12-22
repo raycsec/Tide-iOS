@@ -208,6 +208,7 @@ grep -q '^PASS: native Live Activity views' out/Build.txt
 grep -q 'Live Activity icons resolved as SF Symbols' out/Build.txt
 grep -q 'PASS: active image, stable parallel focus' out/Build.txt
 grep -q 'PASS: bounded ActivityKit thumbnail' out/Build.txt
+grep -q 'PASS: four distinct Live Activity thumbnails' out/Build.txt
 cp "$data/Documents/ActivityLight.png" "$data/Documents/ActivityDark.png" out/
 shot "$PHONE" zh-Hans light -URLProbe Tide
 for t in $(seq 1 90); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
@@ -339,6 +340,7 @@ grep -q 'PASS: re-save paired media' out/Build.txt
 grep -q 'PASS: active movie preview' out/Build.txt
 grep -q 'PASS: first foreground requested Photos access' out/Build.txt
 grep -q 'PASS: QueueBatch album' out/Build.txt
+grep -q 'PASS: Live Activity cover restored from Photos' out/Build.txt
 grep -q 'PASS: background handoff keeps healthy segments' out/Build.txt
 grep -q 'PASS: paused transfers' out/Build.txt
 grep -q 'PASS: history filters' out/Build.txt

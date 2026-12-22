@@ -245,7 +245,7 @@ private struct HistoryRow:View {
                 if let t=entry.files.first {
                     TransferPreview(item:t)
                     if t.asset.kind == .live {LiveLayer(source:PreviewSource(t))}
-                } else if let first {PhotoTile(source:first)}
+                } else if let first {PhotoTile(source:first,postCover:true)}
                 else if checked {Thumb(url:entry.record.thumb,site:entry.record.site)}
                 else {Color.well.overlay{PreviewWait()}}
             }

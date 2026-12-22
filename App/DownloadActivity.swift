@@ -83,16 +83,24 @@ extension ActivityTotals {
         var state = State(progress: 0, detail: tr("正在下载"), total: members.count, ended: false,
                           result: .running, completed: 0, media: media)
         state.overview = presentation.describe(items)
+        state = state.withThumbnail(presentation.picture,attributes:attributes)
         do {
             current = try Card.request(attributes: attributes,
                                        content: ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 1800)),
                                        pushType: nil)
         } catch {
+            DiagnosticLog.record(.operationError,task:presentation.lead?.id,trace:presentation.lead?.traceID,
+                fields:RequestTrace.error(error).merging(["operation":"activity.request",
+                    "activity_batch":RequestTrace.short(batchID)]){$1})
             #if DEBUG && targetEnvironment(simulator)
             probeFailure = String(describing: error).prefix(100).description
             #endif
             return
         }
+        DiagnosticLog.record(.operation,task:presentation.lead?.id,count:items.count,trace:presentation.lead?.traceID,fields:[
+            "operation":"activity.request","activity_batch":RequestTrace.short(batchID),
+            "thumbnail_bytes":String(state.picture?.count ?? 0)
+        ])
         lastState = state
         lastSent = .distantPast
         if let current {loadCurrent(items, card:current)}
@@ -156,9 +164,10 @@ extension ActivityTotals {
         state.overview = presentation.describe(items)
         lastSent = now
         if state.ended {
-            let finished = state.phase == .complete || state.phase == .partial
-            let artwork = finished ? presentation.finalPicture(items) : nil
-            if !finished {state = state.withThumbnail(presentation.picture,attributes:card.attributes)}
+            // Retained results include outright failures, even before 1%.
+            // Keep the displayed frame if decoding the original cover times out.
+            state = state.withThumbnail(presentation.picture, attributes:card.attributes)
+            let artwork = state.phase.retain ? presentation.finalPicture(items) : nil
             finish(card, state: state, after: writing, animate: true, artwork:artwork)
             reset()
         } else {
@@ -216,7 +225,9 @@ extension ActivityTotals {
                 recovered.configure(post:nil,restored:state)
                 var final = ActivityTotals.summarize(restored).snapshot(at: Date(), minutes: minutes)
                 final.overview = state.overview ?? recovered.describe(restored)
-                finish(card, state: final, after: nil, animate: true, artwork:recovered.finalPicture(restored))
+                final = final.withThumbnail(recovered.picture,attributes:card.attributes)
+                let art = final.phase.retain ? recovered.finalPicture(restored) : nil
+                finish(card, state: final, after: nil, animate: true, artwork:art)
             } else if current == nil, !restored.isEmpty, !dismissed {
                 current = card
                 batchID = card.attributes.batchID ?? batchID
@@ -294,6 +305,17 @@ extension ActivityTotals {
                 }
                 let bytes = ActivityArtwork.enabled ? (finalImage ?? state.picture) : nil
                 let final = state.withThumbnail(bytes, attributes:card.attributes)
+                let outcome:String
+                if discarded {outcome = "discarded"}
+                else if !ActivityArtwork.enabled {outcome = "disabled"}
+                else if bytes != nil && final.picture == nil {outcome = "payload-limit"}
+                else if artwork != nil && !imageReady {outcome = "timeout"}
+                else {outcome = final.picture == nil ? "unavailable" : "ready"}
+                DiagnosticLog.record(.lookup,count:state.total,fields:[
+                    "stage":"activity.thumbnail.final","result":outcome,"phase":state.phase.rawValue,
+                    "activity_batch":card.attributes.batchID.map {RequestTrace.short($0)} ?? "legacy",
+                    "thumbnail_bytes":String(final.picture?.count ?? 0)
+                ])
                 let content = ActivityContent(state: final, staleDate: nil)
                 if animate && !discarded && card.activityState != .dismissed {
                     await card.update(content)

@@ -6,12 +6,101 @@ import UIKit
 /// Render the actual widget views. These are component previews, not screenshots
 /// of SpringBoard. No media, user data, or notification permissions are needed.
 @MainActor enum ActivityProbe {
+    private struct TerminalFixture {
+        let title:String
+        let state:TransferAttributes.ContentState
+    }
+
     private struct ArtFixture {
         let post:Post
         let selected:Resource
         let running:Data
         let cover:Data
+        let partial:TerminalFixture
+        let failure:TerminalFixture
         let info:TransferAttributes.Overview
+    }
+
+    // Two additional, independent parsed cards. No media goes on the network
+    // and no local download exists when the final (failed) card is produced.
+    private static func terminalArt(failed:Bool) async throws -> TerminalFixture {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size:CGSize(width:256,height:256),format:format).image { context in
+            let g = context.cgContext
+            func color(_ rgb:Int) -> CGColor {
+                UIColor(red:CGFloat((rgb>>16)&255)/255,green:CGFloat((rgb>>8)&255)/255,
+                        blue:CGFloat(rgb&255)/255,alpha:1).cgColor
+            }
+            func polygon(_ rgb:Int, _ points:[CGPoint]) {
+                g.setFillColor(color(rgb))
+                g.addLines(between:points)
+                g.closePath()
+                g.fillPath()
+            }
+            let colors = failed ? [0x101631,0x615299,0xef908a] : [0xe08b47,0xfad988,0xe9f6ef]
+            let stops = colors.map {color($0)}
+            if let ramp = CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(), colors:stops as CFArray,locations:[0,0.55,1]) {
+                g.drawLinearGradient(ramp,start:.zero,end:CGPoint(x:0,y:184),options:[.drawsAfterEndLocation])
+            }
+            if failed {
+                g.setFillColor(color(0xffe6b0))
+                g.fillEllipse(in:CGRect(x:149,y:33,width:61,height:61))
+                g.setFillColor(color(0x322f69))
+                g.fill(CGRect(x:0,y:174,width:256,height:82))
+                g.setFillColor(color(0x151835))
+                for (i,h) in [53,92,39,65,28,33,55,79,50].enumerated() {
+                    g.fill(CGRect(x:i*30,y:182-h,width:31,height:h))
+                }
+                g.setFillColor(color(0xffc384))
+                for (i,w) in [49,28,41,22,16].enumerated() {
+                    g.fill(CGRect(x:177-w/2,y:187+i*13,width:w,height:5))
+                }
+            } else {
+                polygon(0x688b86,[.init(x:0,y:121),.init(x:68,y:73),.init(x:256,y:160),.init(x:256,y:256),.init(x:0,y:256)])
+                polygon(0x205263,[.init(x:0,y:218),.init(x:149,y:45),.init(x:256,y:151),.init(x:256,y:256),.init(x:0,y:256)])
+                polygon(0x487e85,[.init(x:149,y:45),.init(x:117,y:155),.init(x:256,y:212),.init(x:256,y:151)])
+                polygon(0xf7f4dc,[.init(x:80,y:125),.init(x:149,y:45),.init(x:217,y:112),.init(x:154,y:93),.init(x:119,y:134),.init(x:118,y:104)])
+                polygon(0x0e343e,[.init(x:0,y:158),.init(x:137,y:207),.init(x:256,y:170),.init(x:256,y:256),.init(x:0,y:256)])
+            }
+        }
+        let address = URL(string:failed ? "https://preview.invalid/harbour" : "https://preview.invalid/summit")!
+        let asset = Resource(kind:failed ? .live : .image,urls:[address])
+        var post = Post(source:address,site:failed ? .red : .web,title:failed ? "夜航":"雪线之上 · 四月",images:[asset])
+        // Use the same path as the parsed result card. Leave the visible bitmap
+        // cache empty, as if this card had scrolled off screen.
+        ActivityArtwork.rememberCover(image,itemID:asset.id)
+        for _ in 0..<120 {
+            if ActivityArtwork.cached(asset.id) != nil {break}
+            try await Task.sleep(for:.milliseconds(30))
+        }
+        var row = Transfer(title:post.title,site:post.site,asset:asset,album:true,retries:0,source:address,traceID:post.id)
+        row.phase = .failed
+        let presentation = ActivityPresentation()
+        presentation.include(row)
+        var rows = [row]
+        if !failed {
+            for kind in [Kind.image,Kind.video] {
+                var other = row
+                other.id = UUID()
+                other.asset = Resource(kind:kind,urls:[address])
+                if kind == .video {post.videos.append(other.asset)} else {post.images.append(other.asset)}
+                other.phase = .finished
+                other.saved = true
+                rows.append(other)
+            }
+        }
+        presentation.configure(post:post)
+        var state = ActivityTotals.summarize(rows).snapshot(at:Date(),minutes:15)
+        state.overview = presentation.describe(rows)
+        let phase = state.phase
+        guard phase == (failed ? .failed : .partial), phase.retain,
+              let source = ActivityArtwork.cached(asset.id), presentation.picture == source,
+              let job = presentation.finalPicture(rows), let result = await job.value,
+              result == source, UIImage(data:result) != nil else {throw Problem("missing terminal cover")}
+        let attributes = TransferAttributes(title:post.title,batchID:UUID())
+        return TerminalFixture(title:post.title,state:state.withThumbnail(result,attributes:attributes))
     }
 
     private static func artwork() async throws -> ArtFixture {
@@ -67,7 +156,9 @@ import UIKit
               let running = current, running != cover, UIImage(data:running) != nil, UIImage(data:cover) != nil,
               let info = images.describe([row]), info.platform == post.site.label,
               info.contents == post.summary else {throw Problem("preview and final art")}
-        return ArtFixture(post:post,selected:selected,running:running,cover:cover,info:info)
+        let partial = try await terminalArt(failed:false)
+        let failure = try await terminalArt(failed:true)
+        return ArtFixture(post:post,selected:selected,running:running,cover:cover,partial:partial,failure:failure,info:info)
     }
 
     static func run() async {
@@ -108,23 +199,29 @@ import UIKit
         lines.append("PASS: active image, stable parallel focus, interrupted swap and original post cover after saving only item 5")
         let now = Date()
         let phases: [[TransferAttributes.Phase]] = [
-            [.complete, .complete, .running, .running, .running], Array(repeating:.complete,count:5),
-            [.complete, .complete, .failed], [.failed]
+            [.complete, .complete, .running, .running, .running], Array(repeating:.complete,count:5)
         ]
-        let kinds: [TransferAttributes.Media] = [.photo, .photo, .mixed, .live]
-        let states = phases.enumerated().map { index, values in
+        let firstTwo = phases.enumerated().map { index, values in
             var summary = ActivityTotals()
             for phase in values {
                 summary.include(phase, progress: 0.52, received: 4_800_000,
-                                album: true, savedToPhotos: true, kind: kinds[index])
+                                album: true, savedToPhotos: true, kind: .photo)
             }
             var state = summary.snapshot(at: now, minutes: 15)
-            state.overview = index < 2 ? fixture.info : .init(platform:index==2 ? tr("多平台"):tr("小红书"),
-                contents:index==2 ? MediaText.summary(photos:2,live:0,videos:1):MediaText.live(1))
-            let bytes = index == 0 ? fixture.running : index == 1 ? fixture.cover : nil
+            state.overview = fixture.info
+            let bytes = index == 0 ? fixture.running : fixture.cover
             let attrs = TransferAttributes(title:fixture.post.title,batchID:UUID())
             return state.withThumbnail(bytes,attributes:attrs)
         }
+        let states = firstTwo + [fixture.partial.state, fixture.failure.state]
+        let titles = [fixture.post.title, fixture.post.title, fixture.partial.title, fixture.failure.title]
+        let thumbnails = states.compactMap(\.picture)
+        guard thumbnails.count == 4, Set(thumbnails).count == 4,
+              thumbnails.allSatisfy({ UIImage(data:$0)?.cgImage != nil }) else {
+            lines.append("FAIL: missing or repeated thumbnail in widget rows")
+            return
+        }
+        lines.append("PASS: four distinct Live Activity thumbnails for running, complete, partial and failed")
         do {
             let attributes = TransferAttributes(title:TransferAttributes.short(String(repeating:"🟡",count:300)),batchID:UUID())
             let payload = states[1].withThumbnail(fixture.cover,attributes:attributes)
@@ -149,7 +246,7 @@ import UIKit
                         }
                     }
                     ForEach(Array(states.indices), id: \.self) { index in
-                        DownloadActivityView(title: [fixture.post.title,fixture.post.title,"雪线之上 · 四月","夜航"][index], state: states[index])
+                        DownloadActivityView(title:titles[index], state: states[index])
                             .padding(.horizontal, 18).padding(.vertical, 15)
                             .background(Color.surface, in: .rect(cornerRadius: 24))
                     }
@@ -243,6 +340,32 @@ import UIKit
             lines.append("NOTE: ActivityKit observations on simulator, result \(observed), ended \(ended), elapsed \(Int(elapsed * 1000)) ms")
             if !ended { await card.end(nil, dismissalPolicy: .immediate) }
         }
+        // Fail the fifth photo synchronously, before any progress callback
+        // or task turn could provide a thumbnail. The app still has the
+        // original parsed cover. This goes through DownloadActivity.finish.
+        var failed = Transfer(title:post.title,site:post.site,asset:fixture.selected,
+                              album:true,retries:0,source:post.source,traceID:post.id)
+        subject.include(&failed)
+        subject.start(post.title,post:post,submitted:[failed])
+        guard let failedCard = subject.probeCard else {
+            lines.append("SKIP: simulator did not accept a second Live Activity")
+            return
+        }
+        failed.phase = .failed
+        subject.changed(failed, rows:[failed])
+        var delivered = false
+        for _ in 0..<65 {
+            let value = failedCard.content.state
+            if value.phase == .failed, value.ended, value.percent == 0, let picture = value.picture,
+               picture != activeImage, UIImage(data:picture)?.cgImage != nil, value.overview == fixture.info {
+                delivered = true
+            }
+            if failedCard.activityState == .ended || failedCard.activityState == .dismissed {break}
+            try? await Task.sleep(for:.milliseconds(100))
+        }
+        lines.append(delivered ? "PASS: ActivityKit delivered the parsed cover after failure at 0 percent"
+                               : "NOTE: second ActivityKit request did not expose a failure image")
+        if failedCard.activityState == .active {await failedCard.end(nil,dismissalPolicy:.immediate)}
     }
 }
 #endif
