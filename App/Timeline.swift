@@ -263,7 +263,7 @@ private struct HistoryRow:View {
                 if entry.files.isEmpty {
                     // Retain the visible image while rechecking this same work.
                     // Loading the list never decodes every item in a gallery.
-                    let cover=await HistoryCoverStore.shared.read(entry.record.snapshotURL)
+                    let cover=await HistoryCoverStore.shared.read(entry.record)
                     guard !Task.isCancelled else{return}
                     if let cover,cover.site==entry.record.site,let item=cover.item {
                         first=PreviewSource(item,site:cover.site,source:cover.source)

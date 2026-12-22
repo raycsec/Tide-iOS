@@ -157,12 +157,25 @@ struct HistoryItem:Codable,Identifiable {
     // A newly published index may be visible before its snapshot reaches
     // disk. Give readers the most recent value during that interval.
     private static var writing=[String:(version:UUID,post:Post)]()
-    private func readSnapshot()->Post? {
+    func pendingSnapshot()->Post? {
         let key=HistoryFavorites.key(self)
-        Self.mutationLock.lock()
-        let queued=Self.writing[key]?.post
-        Self.mutationLock.unlock()
-        if let queued {return queued}
+        Self.mutationLock.lock();defer{Self.mutationLock.unlock()}
+        return Self.writing[key]?.post
+    }
+    #if DEBUG && targetEnvironment(simulator)
+    static func withPendingSnapshots<T>(_ check:() async->T) async->T {
+        snapshotQueue.suspend()
+        defer {snapshotQueue.resume()}
+        return await check()
+    }
+    static func waitForSnapshots() async {
+        await withCheckedContinuation {continuation in
+            snapshotQueue.async {continuation.resume()}
+        }
+    }
+    #endif
+    private func readSnapshot()->Post? {
+        if let queued=pendingSnapshot() {return queued}
         guard let data=try? Data(contentsOf:snapshotURL,options:.mappedIfSafe) else{return nil}
         return try? JSONDecoder().decode(Post.self,from:data)
     }

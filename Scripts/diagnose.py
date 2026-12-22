@@ -74,6 +74,10 @@ def selected(logs, args):
     result = []
     for e in events:
         fields = e.get("fields", {})
+        if args.batch and str(fields.get("batch_id", "")).upper() != args.batch.upper():
+            continue
+        if args.link_index is not None and str(fields.get("batch_index")) != str(args.link_index):
+            continue
         if args.trace and e.get("trace") != args.trace:
             continue
         if args.task:
@@ -97,7 +101,7 @@ def describe(event):
     for name in ("trace", "task", "attempt", "code", "bytes", "elapsed_ms", "report"):
         if name in event:
             parts.append(f"{name}={event[name]}")
-    keys = ("transfer_id", "request_id", "generation_id", "submission", "retry_source", "transaction", "transactions",
+    keys = ("batch_id", "batch_index", "batch_total", "transfer_id", "request_id", "generation_id", "submission", "retry_source", "transaction", "transactions",
             "operation", "stage", "snapshot", "system_state", "system_received_bytes", "app_bytes",
             "system_expected_bytes", "system_error_code", "awaiting_file", "inventory_ms", "app_sample_age_ms",
             "progress_origin", "known", "missing", "handoffs", "fallback", "part", "method", "host", "route", "status", "final.host", "final.route",
@@ -119,9 +123,13 @@ def main():
     for name in ("trace", "task", "request", "generation"):
         cli.add_argument("--" + name, help=f"only this {name} ID")
     cli.add_argument("--context", metavar="EVENT_ID", help="60 s before and 10 s after the original incident")
+    cli.add_argument("--batch", metavar="BATCH_ID", help="only this link batch")
+    cli.add_argument("--link-index", type=int, metavar="N", help="one-based row within --batch")
     cli.add_argument("--problems", action="store_true", help="only errors, retries and warnings")
     cli.add_argument("--json", action="store_true", help="preserve all technical fields as JSON Lines")
     args = cli.parse_args()
+    if args.link_index is not None and (not args.batch or args.link_index < 1):
+        cli.error("--link-index requires --batch and a positive row number")
     try:
         rows = selected(args.logs, args)
         for event in rows:

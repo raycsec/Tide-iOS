@@ -276,6 +276,14 @@ def run(series, case):
     submissions = {}
     first_peers = {}
     class Response(http.server.BaseHTTPRequestHandler):
+        # Match persistent HTTP responses used by media servers, so that
+        # URLSession can consume the entire body before the socket closes.
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(10)
+
         def log_message(self, *_):
             pass
 
@@ -413,6 +421,12 @@ def run(series, case):
             stamp("Safari")
             if cold:
                 wait(zero_confirmed, 2, "zero progress at the background transition")
+                stamp("zero-confirmed")
+                # Keep the transfer at zero across the handover, even on a
+                # fast loopback socket. The app has already left the screen.
+                time.sleep(2)
+                if not zero_confirmed():
+                    raise RuntimeError("Cold transfer lost its background marker before the response")
                 print("Cold start: Safari active, zero progress recorded, releasing headers and full JPEG", flush=True)
             else:
                 print(f"Background probe: Safari active, holding {len(routes)} foreground GET(s) for 5 s", flush=True)
@@ -437,10 +451,15 @@ def run(series, case):
             wait(lambda: all(event.is_set() for event in sent.values()), 60 if cold else 5,
                  "completion of loopback responses", until=check_stage)
             sent_time = time.monotonic()
-            deadline = min(sent_time + 35, released + 60) if cold else sent_time + 35
+            # Capture the 50 s in-app inventory for delayed delegate delivery.
+            # Activation never counts as a successful background persistence.
+            deadline = min(sent_time + 55, released + 60) if cold else sent_time + 55
             while time.monotonic() < deadline and not (folder / "persisted-in-background").exists():
                 if (folder / "failed").exists() or errors:
                     break
+                if time.monotonic() - sent_time >= 35 and "late-delivery" not in stamps:
+                    stamp("late-delivery")
+                    diagnostics("35s since final bytes")
                 check_stage()
                 time.sleep(0.1)
             if (folder / "foreground").exists():

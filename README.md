@@ -46,6 +46,7 @@ iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iO
 
     python Scripts/diagnose.py Tide.zip --problems
     python Scripts/diagnose.py first.zip second.zip --trace TRACE_ID
+python Scripts/diagnose.py first.zip second.zip --batch BATCH_ID --link-index 2 --json
     python Scripts/diagnose.py Tide.zip --task TASK_ID --json
     python Scripts/diagnose.py Tide.zip --request REQUEST_ID
     python Scripts/diagnose.py Tide.zip --generation GENERATION_ID

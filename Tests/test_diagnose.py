@@ -73,6 +73,21 @@ class DiagnoseTests(unittest.TestCase):
         self.assertEqual(self.query("--task", a["task"]), [a, b, c])
         self.assertEqual(self.query("--trace", a["trace"], "--request", "AAA-2"), [b])
 
+    def test_batch_row_across_packages(self):
+        start = event(1, "12:00:00", batch_id="AB01", operation="batch.start")
+        initial = event(2, "12:00:01", batch_id="AB01", batch_index="2", batch_total="12")
+        retry = event(3, "12:00:02", batch_id="AB01", batch_index="2", request_id="R-2")
+        initial["problem"] = True
+        other = event(4, "12:00:03", batch_id="CD01", batch_index="2")
+        last = event(5, "12:00:04", batch_id="AB01", batch_index="12")
+        self.package([start, initial, other])
+        self.package([retry, initial, last])
+        self.assertEqual(self.query("--batch", "ab01"), [start, initial, retry, last])
+        self.assertEqual(self.query("--batch", "AB01", "--link-index", "2"), [initial, retry])
+        self.assertEqual(self.query("--batch", "AB01", "--link-index", "2", "--problems"), [initial])
+        self.assertEqual(self.query("--batch", "AB01", "--link-index", "0", ok=False), [])
+        self.assertEqual(self.query("--link-index", "2", ok=False), [])
+
     def test_rejects_unsupported_input(self):
         self.package([{"schema": 1}])
         self.assertEqual(self.query(ok=False), [])

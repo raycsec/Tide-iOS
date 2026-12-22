@@ -264,21 +264,25 @@ import WebKit
             catch {lines.append("FAIL: preview readers "+error.localizedDescription)}
             let short=URL(string:"https://xhslink.cn/o/TestAa19")!
             let other=URL(string:"https://xhslink.cn/o/Testaa19")!
-            HistoryItem.record(sample,input:short)
-            let simulated=HistoryItem.load()
-            for _ in 0..<40 {
-                if await HistoryItem.preview(for:short) != nil {break}
-                try await Task.sleep(for:.milliseconds(25))
+            let coverRecord=HistoryItem(sample)
+            let coverFile=coverRecord.snapshotURL
+            let (cover,hit)=await HistoryItem.withPendingSnapshots {
+                HistoryItem.record(sample,input:short)
+                let pending=await HistoryCoverStore.shared.read(coverRecord)
+                return (pending,await HistoryItem.preview(for:short))
             }
-            if let hit=await HistoryItem.preview(for:short),hit.id==sample.id,
+            let simulated=HistoryItem.load()
+            if let hit,hit.id==sample.id,
                await HistoryItem.preview(for:other)==nil,
                let index=try? Data(contentsOf:HistoryItem.path),
                index.range(of:Data("TestAa19".utf8))==nil {
                 lines.append("PASS: instant history by case-sensitive share link, no raw short link in index")
             }else{lines.append("FAIL: share link lookup") }
-            let coverFile=HistoryItem(sample).snapshotURL
-            let cover=await HistoryCoverStore.shared.read(coverFile)
+            await HistoryItem.waitForSnapshots()
             let warmCover=await HistoryCoverStore.shared.read(coverFile)
+            if let cover,cover.item==sample.images.first,cover.item != nil {
+                lines.append("PASS: history row displays the latest pending cover before disk write")
+            }else{lines.append("FAIL: history cover unavailable during write")}
             let temp=URL.temporaryDirectory.appendingPathComponent("TideMovies").appendingPathComponent(UUID().uuidString)
             MovieFolders.reserve(temp)
             try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)

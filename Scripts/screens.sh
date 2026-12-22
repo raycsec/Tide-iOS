@@ -62,7 +62,14 @@ shot() {
   xcrun simctl launch --terminate-running-process "$device" "$bundle" -TideUITest "$flag" -AppleLanguages "($language)"
   sleep 4
   if [ -n "$marker" ]; then
-    for t in $(seq 1 45); do if [ -f "$marker" ]; then break; fi; sleep 1; done
+    for t in $(seq 1 75); do
+      if [ -f "$marker" ]; then break; fi
+      if [ "$t" = 45 ]; then
+        echo "Slow simulator launch for $name, awaiting readiness" | tee -a out/Build.txt
+        xcrun simctl io "$device" screenshot "out/$name-slow.png" || true
+      fi
+      sleep 1
+    done
     if [ ! -f "$marker" ]; then
       xcrun simctl io "$device" screenshot "out/$name-error.png" || true
       echo "No ready signal for $name"; exit 1
@@ -316,6 +323,7 @@ grep -q 'PASS: ImageIO native versions' out/Build.txt
 grep -q 'PASS: partially inspected versions' out/Build.txt
 grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
 grep -q 'PASS: album-only still' out/Build.txt
+grep -q 'PASS: history row displays the latest pending cover' out/Build.txt
 grep -q 'PASS: history cover matches first resource' out/Build.txt
 grep -q 'PASS: scrolling joins preview readers' out/Build.txt
 grep -q 'PASS: instant history by case-sensitive' out/Build.txt

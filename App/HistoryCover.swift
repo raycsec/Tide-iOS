@@ -8,6 +8,12 @@ struct HistoryCover: Decodable {
     let item: Resource?
 
     private enum CodingKeys: CodingKey { case source, site, images, videos }
+    init(source: URL, site: Site, item: Resource?) {
+        self.source = source
+        self.site = site
+        self.item = item
+    }
+
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         source = try values.decode(URL.self, forKey: .source)
@@ -54,6 +60,10 @@ actor HistoryCoverStore {
     func purge() { recent.removeAllObjects() }
 
     func read(_ file: URL) -> HistoryCover? {
+        read(file, retryReplacement: true)
+    }
+
+    private func read(_ file: URL, retryReplacement: Bool) -> HistoryCover? {
         guard !Task.isCancelled, let stamp = Stamp(file) else { return nil }
         if let entry = recent.object(forKey: file as NSURL), entry.stamp == stamp { return entry.value }
         guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
@@ -61,7 +71,9 @@ actor HistoryCoverStore {
               let cover = try? JSONDecoder().decode(HistoryCover.self, from: data),
               !Task.isCancelled else { return nil }
         // History snapshots are atomically replaced on refresh or re-parse.
-        guard stamp == Stamp(file) else { return nil }
+        guard stamp == Stamp(file) else {
+            return retryReplacement ? read(file, retryReplacement: false) : nil
+        }
         if let item = cover.item {
             let cost = (try? JSONEncoder().encode(item).count) ?? data.count
             recent.setObject(Entry(stamp, cover), forKey: file as NSURL, cost: cost + 512)
