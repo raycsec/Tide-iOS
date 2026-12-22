@@ -3,6 +3,8 @@ import Foundation
 extension Transfer {
     var traceFields:[String:String] {
         var values=RequestTrace.media(asset)
+        if let linkBatch {values["batch_id"]=linkBatch}
+        if let linkNumber {values["batch_index"]=String(linkNumber)}
         values["platform"]=site.rawValue
         values["retry_limit"]=String(retries)
         values["backup"]=String(usedBackup)
@@ -61,6 +63,8 @@ final class TransferTrace {
             "submission":stage=="download.restored" ? "restored":"application",
             "candidate":String(max(0,item.attempt-item.retries)+1)
         ]
+        if let batch=item.linkBatch {fields["batch_id"]=batch}
+        if let number=item.linkNumber {fields["batch_index"]=String(number)}
         if let part {fields["part"]=String(part)}
         if let date=task.earliestBeginDate {fields["delay_ms"]=String(max(0,Int(date.timeIntervalSinceNow*1000)))}
         info=fields

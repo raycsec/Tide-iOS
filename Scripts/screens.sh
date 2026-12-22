@@ -134,7 +134,7 @@ if [ "$mode" = "viewer" ]; then
     xcrun xcresulttool get test-results summary --path build/ViewerControls.xcresult | tee out/Viewer.txt || true
     exit "$rc"
   fi
-  grep 'GALLERY-HIT' build/viewer.log | tee out/Viewer.txt || true
+  grep -E 'GALLERY-HIT|BATCH-HIT' build/viewer.log | tee out/Viewer.txt || true
   # Only compare the synthetic URL set by the UI test, never print clipboard data.
   if [ "$(xcrun simctl pbpaste "$PHONE")" != "https://preview.invalid/album-only.jpg" ]; then
     echo 'FAIL: copy button did not write the fixture URL' | tee -a out/Viewer.txt
@@ -146,7 +146,8 @@ if [ "$mode" = "viewer" ]; then
 import json
 from pathlib import Path
 summary=json.loads(Path("build/viewer-summary.json").read_text())
-assert summary["passedTests"] >= 3 and summary["failedTests"] == 0, summary
+assert summary["passedTests"] >= 4 and summary["failedTests"] == 0, summary
+print("PASS: batch select, clear, filter failed, dismiss and return with selection intact")
 print("PASS: native gallery hit targets, edge taps, selection, zoom, PNG 720 px switch and close")
 print("PASS: gallery tap to hide and restore controls, two-way paging and independent selections")
 print("XCUITest:",summary["passedTests"],"passed,",summary["failedTests"],"failed")
@@ -183,6 +184,7 @@ if [ "$mode" = "pad" ]; then
   shot "$deviceID" zh-Hans light -PadHistoryProbe PadHistory
   shot "$deviceID" zh-Hans light -ConfigProbe PadSettings
   shot "$deviceID" en light -PreviewProbe PadSingle
+  shot "$deviceID" en light -LinkBatchProbe PadBatchLinks
   shot "$deviceID" zh-Hans dark -GalleryProbe PadGallery
   xcrun simctl shutdown "$deviceID" || true
   exit 0
@@ -228,6 +230,9 @@ else
   data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
   background_status=$(cat build/background-status)
 fi
+shot "$PHONE" zh-Hans light -ClipboardBatchProbe ClipboardBatch
+shot "$PHONE" zh-Hans dark -LinkBatchProbe BatchLinks
+shot "$PHONE" zh-Hans dark -QueueFilterProbe FailedDownloads
 shot "$PHONE" zh-Hans dark -MixedProbe Mixed
 # Inspect the pushed pages and the same stack after popping. No modal test sheets.
 shot "$PHONE" zh-Hans dark -DetailProbe Detail
@@ -324,6 +329,7 @@ grep -q 'PASS: QueueBatch album' out/Build.txt
 grep -q 'PASS: background handoff keeps healthy segments' out/Build.txt
 grep -q 'PASS: paused transfers' out/Build.txt
 grep -q 'PASS: history filters' out/Build.txt
+grep -q '^PASS: 93 ordered links,' out/Build.txt
 grep -q 'PASS: favorite retention' out/Build.txt
 test "$background_status" -eq 0
 grep -q '^PASS: background transport,' out/Build.txt

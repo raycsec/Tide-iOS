@@ -132,10 +132,10 @@ struct Settings:View {
             TideToggle("静默扫描动态内容",isOn:$webRender)
             TideToggle("自动补充关联图集",isOn:$webGallery)
             Stepper(value:$webWorkers,in:1...WebConcurrency.maximum){
-                setting(fmt("并行解析 %ld 路",webWorkers),tr("控制同时处理的任务数，结果不限条数。"))
+                setting(fmt("并行解析 %ld 路",webWorkers),tr("适用于多条链接和网页扫描，结果不限条数。"))
             }
-        }header:{Text("网页扫描")}
-        footer:{Text("仅在预览时加载网页。关联图集限同目录的单个图片入口。")}
+        }header:{Text("链接解析与网页扫描")}
+        footer:{Text("关联图集仅扫描同目录的图片入口。")}
     }
     private var downloadPreferences:some View {
         Section("下载偏好"){

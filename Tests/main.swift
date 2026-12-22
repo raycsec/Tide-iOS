@@ -185,3 +185,5 @@ print("PASS: AUTO, 16K, portrait fallback, fractional frame rates and up to nine
 
 try WebTest.run()
 try LogChecks.run()
+
+testLinkList()

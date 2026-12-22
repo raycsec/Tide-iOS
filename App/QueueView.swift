@@ -3,14 +3,43 @@ import UIKit
 
 private enum QueueDecision {
     case remove([Transfer])
-    case retry(Transfer)
+    case retry([Transfer],Set<UUID>)
     case save(QueueBatch,Set<UUID>)
 
     var title:String {
         switch self {
         case .remove(let items):return fmt("删除 %ld 项本地下载？",items.count)
-        case .retry:return tr("相册中已有此项目")
+        case .retry(let items,let duplicates):
+            if duplicates.isEmpty {return fmt("重试 %ld 项失败的下载？",items.count)}
+            return items.count==1 ? tr("相册中已有此项目"):fmt("相册中已有 %ld 项",duplicates.count)
         case .save(_,let duplicates):return fmt("相册中已有 %ld 项",duplicates.count)
+        }
+    }
+}
+
+enum QueueFilter:String,CaseIterable,Identifiable {
+    case all="全部状态",running="进行中",paused="已暂停",failed="失败",finished="已完成",album="存入相册失败",cancelled="已取消"
+    var id:String {rawValue}
+    var icon:String {
+        switch self {
+        case .all:return "tray.full"
+        case .running:return "arrow.down.circle"
+        case .paused:return "pause.circle"
+        case .failed:return "exclamationmark.circle"
+        case .finished:return "checkmark.circle"
+        case .album:return "exclamationmark.triangle"
+        case .cancelled:return "xmark.circle"
+        }
+    }
+    func matches(_ item:Transfer)->Bool {
+        switch self {
+        case .all:return true
+        case .running:return item.active
+        case .paused:return item.canResume
+        case .failed:return item.phase == .failed
+        case .finished:return item.phase == .finished
+        case .album:return item.phase == .finished && item.album && !item.saved
+        case .cancelled:return item.phase == .cancelled
         }
     }
 }
@@ -28,6 +57,7 @@ struct QueueView:View {
     @State private var decision:QueueDecision?
     @State private var notice:String?
     @State private var search=""
+    @State private var filter=QueueFilter.all
     @State private var depth=ListDepth()
     @State private var selectionDepth=ListDepth()
     @State private var selecting=false
@@ -47,8 +77,9 @@ struct QueueView:View {
         }
     }
     private func matches(_ t:Transfer)->Bool {
-        search.isEmpty || t.title.localizedCaseInsensitiveContains(search) || t.site.label.localizedCaseInsensitiveContains(search)
+        filter.matches(t) && (search.isEmpty || t.title.localizedCaseInsensitiveContains(search) || t.site.label.localizedCaseInsensitiveContains(search))
     }
+    private var failed:[Transfer] {completed.filter{$0.phase == .failed && matches($0)}}
     private var ready:[Transfer] {completed.filter{$0.phase == .finished && matches($0)}}
     private var chosen:[Transfer] {ready.filter{selection.contains($0.id)}}
 
@@ -76,6 +107,7 @@ struct QueueView:View {
                 }
                 #endif
                 .onChange(of:search){_,_ in pruneSelection()}
+                .onChange(of:filter){_,_ in pruneSelection()}
                 .sheet(item:$current){t in
                     NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})}
                         .mediaPage(in:windowWidth)
@@ -153,6 +185,16 @@ struct QueueView:View {
             let paused=pausedRows
             let results=completed.filter(matches)
             List {
+                if filter != .all && (!running.isEmpty || !paused.isEmpty || !results.isEmpty) {
+                    Section {
+                        HStack {
+                            Label(tr(filter.rawValue),systemImage:filter.icon).foregroundStyle(Color.tide)
+                            Text(String(running.count+paused.count+results.count)).monospacedDigit().foregroundStyle(.secondary)
+                            Spacer()
+                            Button("显示全部"){filter = .all}.buttonStyle(.borderless)
+                        }.font(.subheadline)
+                    }
+                }
                 if !running.isEmpty {
                     Section {
                         ForEach(running.enumerated(),id:\.element.id){i,t in row(t).observeDepth(depth,id:t.id,offset:i)}
@@ -194,8 +236,12 @@ struct QueueView:View {
             .overlay {
                 if center.rows.isEmpty {
                     ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))
-                } else if !search.isEmpty && running.isEmpty && paused.isEmpty && results.isEmpty {
-                    ContentUnavailableView.search(text:search)
+                } else if running.isEmpty && paused.isEmpty && results.isEmpty {
+                    if filter != .all {
+                        ContentUnavailableView {
+                            Label("无匹配的下载",systemImage:"line.3.horizontal.decrease.circle")
+                        } description:{Text(tr(filter.rawValue))} actions:{Button("显示全部"){filter = .all;search=""}}
+                    }else if !search.isEmpty {ContentUnavailableView.search(text:search)}
                 }
             }
             .searchable(text:$search,placement:.navigationBarDrawer(displayMode:.automatic),prompt:"搜索标题或平台")
@@ -213,9 +259,37 @@ struct QueueView:View {
             ToolbarItem(placement:.topBarTrailing) {
                 Button("取消"){finishSelection()}.disabled(busy)
             }
-        } else if !ready.isEmpty {
-            ToolbarItem(placement:.topBarTrailing) {
-                Button("选择"){selecting=true}.disabled(busy)
+        } else {
+            if !ready.isEmpty {
+                ToolbarItem(placement:.topBarTrailing) {
+                    Button("选择"){selecting=true}.disabled(busy)
+                }
+            }
+            if !center.rows.isEmpty || filter != .all {
+                ToolbarItem(placement:.topBarTrailing) {
+                    Menu {
+                        Picker("下载状态",selection:$filter){
+                            ForEach(QueueFilter.allCases){option in
+                                Label(tr(option.rawValue),systemImage:option.icon).tag(option)
+                            }
+                        }.pickerStyle(.inline)
+                        let problems=failed
+                        if !problems.isEmpty {
+                            Divider()
+                            Button(fmt("重试失败项（%ld）",problems.count),systemImage:"arrow.clockwise"){
+                                retry(problems)
+                            }
+                            if problems.contains(where:{$0.source != nil}) {
+                                Button("复制失败链接",systemImage:"link"){copySources(problems)}
+                            }
+                        }
+                        if filter == .album && !ready.isEmpty {
+                            Button("重新存入相册",systemImage:"photo.badge.plus"){checkAlbum(QueueBatch(items:ready))}
+                        }
+                    } label:{
+                        Label("筛选下载",systemImage:filter == .all ? "line.3.horizontal.decrease.circle":"line.3.horizontal.decrease.circle.fill")
+                    }.disabled(busy).accessibilityIdentifier("queue.filter")
+                }
             }
         }
     }
@@ -250,8 +324,16 @@ struct QueueView:View {
                 for item in items {center.remove(item)}
                 finishSelection()
             }
-        case .retry(let t):
-            Button("保留重复项并重试"){center.retry(t)}
+        case .retry(let items,let existing):
+            if existing.isEmpty {
+                Button("重试"){commitRetry(items)}
+            } else {
+                let remaining=items.filter{!existing.contains($0.id)}
+                if !remaining.isEmpty {
+                    Button(fmt("仅重试非重复项（%ld）",remaining.count)){commitRetry(remaining)}
+                }
+                Button("保留重复项并重试"){commitRetry(items)}
+            }
         case .save(let batch,let existing):
             let count=batch.items.count-existing.count
             if count>0 {
@@ -306,6 +388,8 @@ struct QueueView:View {
                 Button("暂停下载",systemImage:"pause.fill"){center.pause(item)}.tint(.orange)
             } else if item.canResume {
                 Button("继续下载",systemImage:"play.fill"){center.resume(item)}.tint(.action)
+            } else if item.phase == .failed {
+                Button("重试",systemImage:"arrow.clockwise"){retry([item])}.tint(.action)
             } else if !item.active {
                 Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.action)
             }
@@ -338,7 +422,7 @@ struct QueueView:View {
                     if item.phase == .finished {
                         Button(item.saved ? tr("再次存入相册"):tr("存入相册"),systemImage:"photo"){checkAlbum(QueueBatch(items:[item]))}
                     } else {
-                        Button("重试",systemImage:"arrow.clockwise"){retry(item)}
+                        Button("重试",systemImage:"arrow.clockwise"){retry([item])}
                     }
                     if item.phase == .finished && item.asset.kind == .live {
                         Button("分享实况照片",systemImage:"square.and.arrow.up"){share(item)}
@@ -359,6 +443,17 @@ struct QueueView:View {
         pruneSelection()
         #if DEBUG && targetEnvironment(simulator)
         let args=ProcessInfo.processInfo.arguments
+        if args.contains("-TideUITest") && args.contains("-QueueFilterProbe") {
+            let preview=SimulatorProbe.example().images[0].urls[0]
+            completed=BatchProbe.makePosts(preview).prefix(2).compactMap { result -> Transfer? in
+                guard let post=result.post,let asset=post.images.first ?? post.videos.first else{return nil}
+                var item=Transfer(title:post.title,site:post.site,asset:asset,album:true,retries:2,source:post.source)
+                item.phase = .failed
+                item.message=URLError(.timedOut).localizedDescription
+                return item
+            }
+            filter = .failed
+        }
         if args.contains("-TideUITest") && args.contains("-BatchProbe") && !ready.isEmpty {
             selecting=true
             selection=Set(ready.prefix(2).map(\.id))
@@ -391,14 +486,29 @@ struct QueueView:View {
             }
         }
     }
-    private func retry(_ item:Transfer){
+    private func copySources(_ items:[Transfer]){
+        var seen=Set<String>()
+        let links=items.compactMap(\.source).filter{WebLink.isPublic($0) && seen.insert(ShareLinks.key($0)).inserted}
+        guard !links.isEmpty else{notice=tr("没有识别到有效链接");return}
+        UIPasteboard.general.string=links.map(\.absoluteString).joined(separator:"\n")
+        RequestTrace.action("downloads.copy_failed",values:["count":String(links.count)])
+        notice=fmt("已复制 %ld 项",links.count)
+    }
+    private func retry(_ items:[Transfer]){
         run("核对相册…",stage:"album.check"){
-            let existing=await AlbumDuplicates.matchingTransfers([item])
-            guard !center.rows.contains(where:{($0.active || $0.canResume) && $0.contentIdentity==item.contentIdentity}) else{
-                notice=tr("任务已在下载列表中");return
-            }
-            if existing.isEmpty {center.retry(item)} else {decision = .retry(item)}
+            let candidates=Transfer.retryCandidates(items,in:center.rows,includeCancelled:items.count==1)
+            guard !candidates.isEmpty else{notice=tr("没有可重试的任务");return}
+            let existing=await AlbumDuplicates.matchingTransfers(candidates)
+            if existing.isEmpty && candidates.count==1 {commitRetry(candidates)}
+            else {decision = .retry(candidates,existing)}
         }
+    }
+    private func commitRetry(_ items:[Transfer]){
+        let pending=Transfer.retryCandidates(items,in:center.rows,includeCancelled:items.count==1)
+        guard !pending.isEmpty else{notice=tr("没有可重试的任务");return}
+        RequestTrace.action("downloads.retry",values:["count":String(pending.count),"skipped":String(items.count-pending.count)])
+        for item in pending {center.retry(item)}
+        if filter == .failed || filter == .cancelled {filter = .all}
     }
     private func checkAlbum(_ batch:QueueBatch){
         guard !batch.items.isEmpty else{return}

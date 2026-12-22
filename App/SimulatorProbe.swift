@@ -152,6 +152,8 @@ import WebKit
         var diagnosticFiles:(Transfer,Transfer)?
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
         var lines=[String]()
+        do {lines.append(try await BatchProbe.run())}
+        catch {lines.append("Batch resolution test failed: "+String(describing:error))}
         let post=example()
         let duplicate=Transfer(title:post.title,site:post.site,asset:post.images[0],album:false,retries:0,source:post.source)
         let filtered=IntentResolver.unique(post.images,post:post,active:[duplicate])

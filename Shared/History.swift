@@ -154,12 +154,20 @@ struct HistoryItem:Codable,Identifiable {
         (Space.defaults.object(forKey:hiddenKey) as? Date)
             ?? (Space.defaults.object(forKey:"history.hidden."+hashKey) as? Date)
     }
+    // A newly published index may be visible before its snapshot reaches
+    // disk. Give readers the most recent value during that interval.
+    private static var writing=[String:(version:UUID,post:Post)]()
+    private func readSnapshot()->Post? {
+        let key=HistoryFavorites.key(self)
+        Self.mutationLock.lock()
+        let queued=Self.writing[key]?.post
+        Self.mutationLock.unlock()
+        if let queued {return queued}
+        guard let data=try? Data(contentsOf:snapshotURL,options:.mappedIfSafe) else{return nil}
+        return try? JSONDecoder().decode(Post.self,from:data)
+    }
     func snapshot() async -> Post? {
-        let file=snapshotURL
-        return await Task.detached(priority:.userInitiated) {
-            guard let data=try? Data(contentsOf:file,options:.mappedIfSafe) else{return nil}
-            return try? JSONDecoder().decode(Post.self,from:data)
-        }.value
+        await Task.detached(priority:.userInitiated) {readSnapshot()}.value
     }
     private static func digest(_ url:URL)->String {
         Data(SHA256.hash(data:Data(url.absoluteString.utf8))).base64EncodedString()
@@ -174,8 +182,7 @@ struct HistoryItem:Codable,Identifiable {
                 if record.inputDigest==key || record.url==input {return true}
                 return site != .web && site==record.site && record.id==id
             }
-            guard !Task.isCancelled,let match,let bytes=try? Data(contentsOf:match.snapshotURL,options:.mappedIfSafe),
-                  let post=try? JSONDecoder().decode(Post.self,from:bytes),!post.images.isEmpty || !post.videos.isEmpty,
+            guard !Task.isCancelled,let match,let post=match.readSnapshot(),!post.images.isEmpty || !post.videos.isEmpty,
                   HistoryFavorites.key(HistoryItem(post))==HistoryFavorites.key(match) else{return nil}
             return post
         }
@@ -243,7 +250,14 @@ struct HistoryItem:Codable,Identifiable {
     }
     // Only touch the work that changed. Never enumerate or expire other snapshots.
     private func saveSnapshot(_ post:Post,replacing prior:HistoryItem?=nil) {
+        let key=HistoryFavorites.key(self),version=UUID()
+        Self.writing[key]=(version,post)
         Self.snapshotQueue.async {
+            defer {
+                Self.mutationLock.lock()
+                if Self.writing[key]?.version==version {Self.writing.removeValue(forKey:key)}
+                Self.mutationLock.unlock()
+            }
             let file=snapshotURL
             do {
                 try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
@@ -292,6 +306,43 @@ struct HistoryItem:Codable,Identifiable {
         }
         items[i].saveSnapshot(post)
     }
+    /// One atomic index update for a group of parsed links. The individual
+    /// snapshots use the existing serial writer. A preview opened during the
+    /// batch may already have a newer dynamic gallery or a user deletion.
+    @discardableResult
+    static func recordBatch(_ entries:[(post:Post,input:URL)],since start:Date)->Bool {
+        guard !entries.isEmpty else{return true}
+        mutationLock.lock();defer{mutationLock.unlock()}
+        guard let current=read() else{return false}
+        let previous=Dictionary(uniqueKeysWithValues:current.map{(HistoryFavorites.key($0),$0)})
+        var keys=Set<String>()
+        var next=[(HistoryItem,Post,HistoryItem?)]()
+        for entry in entries {
+            var item=HistoryItem(entry.post)
+            let key=HistoryFavorites.key(item)
+            let old=previous[key]
+            guard (old?.date ?? .distantPast)<start,
+                  (item.hiddenBefore ?? .distantPast)<start,keys.insert(key).inserted else{continue}
+            item.workKey=key
+            let input=entry.input
+            if input != item.url,input.scheme=="https",input.path.count>1 || input.query != nil {
+                item.inputDigest=digest(input)
+            }else{item.inputDigest=old?.inputDigest}
+            next.append((item,entry.post,old))
+        }
+        guard !next.isEmpty else{return true}
+        let rows=next.map{$0.0}+current.filter{!keys.contains(HistoryFavorites.key($0))}
+        guard commit(rows) else{return false}
+        for (item,post,prior) in next {
+            item.saveSnapshot(post,replacing:prior)
+            if item.hiddenBefore != nil {
+                Space.defaults.removeObject(forKey:item.hiddenKey)
+                Space.defaults.removeObject(forKey:"history.hidden."+item.hashKey)
+            }
+        }
+        return true
+    }
+
     static func record(_ post:Post,input:URL?=nil){
         mutationLock.lock();defer{mutationLock.unlock()}
         guard var items=read() else{return}
@@ -322,6 +373,7 @@ struct HistoryItem:Codable,Identifiable {
         if items.count != previous.count && !commit(items) {return false}
         HistoryFavorites.save(favorites)
         Space.defaults.set(Date(),forKey:item.hiddenKey)
+        writing.removeValue(forKey:key)
         snapshotQueue.async {try? FileManager.default.removeItem(at:removed.snapshotURL)}
         return true
     }

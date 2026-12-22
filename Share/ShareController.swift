@@ -5,8 +5,10 @@ import UIKit
 final class ShareController:UIViewController {
     override func viewDidLoad(){
         super.viewDidLoad()
-        let sources=(extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap{$0.attachments ?? []}
-        let host=UIHostingController(rootView:ShareRoot(sources:sources){[weak self] in
+        let items=extensionContext?.inputItems as? [NSExtensionItem] ?? []
+        let sources=items.flatMap{$0.attachments ?? []}
+        let text=items.compactMap{$0.attributedContentText?.string}
+        let host=UIHostingController(rootView:ShareRoot(sources:sources,sharedText:text){[weak self] in
             self?.extensionContext?.completeRequest(returningItems:nil)
         })
         addChild(host);host.view.frame=view.bounds;host.view.autoresizingMask=[.flexibleWidth,.flexibleHeight]
@@ -15,6 +17,8 @@ final class ShareController:UIViewController {
 }
 struct ShareRoot:View {
     let sources:[NSItemProvider]
+    let sharedText:[String]
+    @State private var batch:LinkBatchSession?
     var done:()->Void
     @ObservedObject var center=Transfers.shared
     @State private var liveShare:Resource?
@@ -25,11 +29,10 @@ struct ShareRoot:View {
     @State private var loading=false
     var body:some View {
         NavigationStack {
-            if let p=post {
-                Detail(post:p,center:center,input:input,shareClose:done){ids in
-                    if Space.shared != nil {done()}
-                    else {localIDs=ids;post=nil}
-                }
+            if let batch {
+                BatchReview(session:batch,center:center,close:done,onSubmit:submitted)
+            } else if let p=post {
+                Detail(post:p,center:center,input:input,shareClose:done,onSubmit:submitted)
             } else {
                 Group {
                     if !localIDs.isEmpty {
@@ -62,22 +65,31 @@ struct ShareRoot:View {
             }
         }.tint(.tide).liveShare($liveShare).task{await load()}
     }
+    private func submitted(_ ids:[UUID]) {
+        if Space.shared != nil {done()}
+        else {localIDs=ids;post=nil;batch=nil}
+    }
     func load() async {
-        guard localIDs.isEmpty else{return}
+        guard !loading,localIDs.isEmpty,post==nil,batch==nil else{return}
         loading=true
         defer{loading=false}
+        var parts=[String]()
         for provider in sources {
-            for type in [UTType.url,UTType.plainText,UTType.text] where provider.hasItemConformingToTypeIdentifier(type.identifier){
+            for type in [UTType.plainText,UTType.url,UTType.text] where provider.hasItemConformingToTypeIdentifier(type.identifier){
                 let value=try? await provider.loadItem(forTypeIdentifier:type.identifier,options:nil)
+                guard !Task.isCancelled else{return}
                 let s=(value as? URL)?.absoluteString ?? (value as? String) ?? ((value as? Data).flatMap{String(data:$0,encoding:.utf8)} ?? "")
-                if let url=Resolver.link(s){
-                    input=url
-                    do {post=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,preview:true,origin:"share")}
-                    catch {status=error.localizedDescription}
-                    return
-                }
+                if ShareLinks(s).first != nil {parts.append(s);break}
             }
         }
-        status=tr("分享内容里没有可识别的链接。")
+        // Hosts can provide text separately, or repeat it on the item and its attachment.
+        parts.append(contentsOf:sharedText.filter{!parts.contains($0)})
+        let links=await ShareLinks.scan(parts)
+        guard !Task.isCancelled else{return}
+        if links.multiple {batch=LinkBatchSession(links,origin:"share");return}
+        guard let url=links.first else{status=tr("分享内容里没有可识别的链接。");return}
+        input=url
+        do {post=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,preview:true,origin:"share")}
+        catch {status=error.localizedDescription}
     }
 }

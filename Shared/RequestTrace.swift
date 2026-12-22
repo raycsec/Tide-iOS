@@ -133,6 +133,7 @@ enum TracePrivacy {
 /// Child tasks inherit it even when two parsers are active at once.
 enum RequestTrace {
     @TaskLocal static var current:UUID?
+    @TaskLocal static var linkBatch:[String:String]?
     @TaskLocal static var attempt:Int?
     static func short(_ id:UUID)->String {String(id.uuidString.replacingOccurrences(of:"-",with:"").prefix(16))}
     static var now:TimeInterval {ProcessInfo.processInfo.systemUptime}

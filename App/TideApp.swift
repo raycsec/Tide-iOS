@@ -40,7 +40,8 @@ struct TideApp:App {
 }
 @MainActor final class Incoming:ObservableObject {
     static let shared=Incoming()
-    @Published var url:URL?
+    @Published var links:ShareLinks?
+    @Published var recentBatch:LinkBatchSession?
 }
 
 // Keep the system's page height, but let a wide window display both media
@@ -76,7 +77,10 @@ struct Root:View {
     @State private var history=HistoryItem.load()
     @State private var value=""
     @State private var hint=""
-    @State private var parsedInput:URL?
+    @State private var parsedInput=ShareLinks()
+    @State private var clipboardInput=ShareLinks()
+    @State private var review:LinkBatchSession?
+    @State private var deferredInput:ShareLinks?
     @State private var card:Post?
     @State private var link:URL?
     @State private var selected:Post?
@@ -91,7 +95,7 @@ struct Root:View {
     @FocusState private var focused:Bool
     var body:some View {
         TabView(selection:$tab) {
-            Tab("提取",systemImage:"link",value:0){home.tabRoot(selected==nil)}
+            Tab("提取",systemImage:"link",value:0){home.tabRoot(selected==nil && review==nil)}
             Tab("下载",systemImage:"arrow.down.circle",value:1){QueueView(center:center,windowWidth:windowWidth)}
                 .badge(badgeCount)
             Tab("历史",systemImage:"clock",value:2){
@@ -111,13 +115,21 @@ struct Root:View {
                 Detail(post:post,center:center,input:selectedInput){ _ in selected=nil;tab=1 }
             }.mediaPage(in:windowWidth)
         }
+        .sheet(item:$review,onDismiss:{history=HistoryItem.load()}){batch in
+            NavigationStack {
+                BatchReview(session:batch,center:center,close:{review=nil}){_ in review=nil;tab=1}
+            }.mediaPage(in:windowWidth)
+        }
+        .onReceive(NotificationCenter.default.publisher(for:LinkBatchSession.historyUpdated)){_ in
+            if tab==2 {history=HistoryItem.load()}
+        }
         .onOpenURL {url in
             if permissionsReady {route(url)} else {deferredLink=url}
         }
-        .onReceive(incoming.$url){u in
-            guard let u else{return}
-            incoming.url=nil;selected=nil
-            if permissionsReady {open(u.absoluteString)} else {deferredLink=u}
+        .onReceive(incoming.$links){input in
+            guard let input else{return}
+            incoming.links=nil;selected=nil
+            if permissionsReady {openLinks(input,origin:"intent")} else {deferredInput=input}
         }
         .task{await LocalStorage.maintain()}
         .task(id:phase){
@@ -134,7 +146,7 @@ struct Root:View {
         .onChange(of:tab){_,current in if current==0 {readPasteboard()};if current==2 {history=HistoryItem.load()}}
         .onChange(of:autoClip){_,on in
             lastChange = -1
-            if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil}
+            if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil;clipboardInput=ShareLinks()}
         }
         .onChange(of:showActivity){_,enabled in center.activityPreferenceChanged(enabled)}
         #if DEBUG && targetEnvironment(simulator)
@@ -146,6 +158,15 @@ struct Root:View {
             if args.contains("-WebTransferProbe"){selected=await WebProbe.run();return}
             var sample=SimulatorProbe.example()
             card=sample;link=sample.source
+            if args.contains("-LinkBatchProbe") || args.contains("-ClipboardBatchProbe") {
+                clipboardInput=BatchProbe.sample
+                card=nil;link=nil
+                if args.contains("-LinkBatchProbe") {
+                    let session=BatchProbe.session()
+                    incoming.recentBatch=session;review=session
+                }
+                return
+            }
             if args.contains("-PadHistoryProbe"){
                 let work=SimulatorProbe.mixedExample()
                 HistoryItem.record(work)
@@ -191,7 +212,7 @@ struct Root:View {
             else if ["-LogsProbe","-LogDetailProbe","-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe","-LicenseProbe"].contains(where:args.contains){tab=3}
             else if args.contains("-YouTubeProbe"){tab=3}
             else if args.contains("-StorageProbe"){tab=3}
-            else if args.contains("-DownloadProbe") || args.contains("-BatchProbe"){tab=1}
+            else if args.contains("-DownloadProbe") || args.contains("-BatchProbe") || args.contains("-QueueFilterProbe"){tab=1}
             else if args.contains("-QueuePauseProbe") || args.contains("-TaskLogProbe"){tab=1}
             else if args.contains("-DetailProbe"){tab=2}
             else if args.contains("-URLProbe"){await SimulatorProbe.run()}
@@ -209,7 +230,9 @@ struct Root:View {
                     let cardWidth=wide ? (contentWidth-18)/2:min(contentWidth,640)
                     let layout=wide ? AnyLayout(HStackLayout(alignment:.top,spacing:18)) : AnyLayout(VStackLayout(alignment:.leading,spacing:18))
                     layout {
-                        if let u=link {
+                        if clipboardInput.multiple {
+                            multiCard(clipboardInput).frame(width:cardWidth)
+                        } else if let u=link {
                             clipboardCard(u,compact:cardWidth<330).frame(width:cardWidth)
                         }
                         inputCard(width:cardWidth).frame(width:cardWidth)
@@ -218,7 +241,36 @@ struct Root:View {
                     .frame(maxWidth:.infinity)
                 }.scrollDismissesKeyboard(.interactively)
             }.background(TideBackground()).navigationTitle("拾流")
+                .toolbar {
+                    if let recentBatch=incoming.recentBatch {
+                        ToolbarItem(placement:.topBarTrailing){
+                            Button("最近批量预览",systemImage:"clock.arrow.circlepath"){
+                                focused=false;review=recentBatch
+                            }.disabled(busy).accessibilityIdentifier("home.recentBatch")
+                        }
+                    }
+                }
         }
+    }
+    private func multiCard(_ input:ShareLinks)->some View {
+        let sources=Set(input.urls.map{Site.detect($0)})
+        let names=Site.allCases.filter{sources.contains($0)}.map(\.label).joined(separator:" · ")
+        return VStack(alignment:.leading,spacing:14){
+            Label("来自剪贴板",systemImage:"doc.on.clipboard").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            HStack(spacing:14) {
+                Image(systemName:"square.stack").font(.title2.weight(.medium)).foregroundStyle(Color.tide)
+                    .frame(width:56,height:60).background(Color.well,in:.rect(cornerRadius:14))
+                VStack(alignment:.leading,spacing:5){
+                    Text(fmt("%ld 条链接",input.urls.count)).font(.headline)
+                    Text(names).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    if input.repeats>0 {Text(fmt("合并重复 %ld 项",input.repeats)).font(.caption).foregroundStyle(.secondary)}
+                }
+            }
+            Button {openLinks(input,origin:"clipboard")} label:{
+                Label("批量预览",systemImage:"eye").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
+            }.buttonStyle(.glassProminent).controlSize(.large).tint(.action).disabled(busy)
+                .accessibilityIdentifier("home.clipboardBatch")
+        }.panel()
     }
     func clipboardCard(_ u:URL,compact:Bool)->some View {
         let header=textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment:.leading,spacing:8)):AnyLayout(HStackLayout(spacing:8))
@@ -256,7 +308,7 @@ struct Root:View {
                 Label("分享链接",systemImage:"link").font(.headline)
                 Spacer()
                 if !value.isEmpty {
-                    Button {value="";hint="";parsedInput=nil}label:{
+                    Button {value="";hint="";parsedInput=ShareLinks()}label:{
                         Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary).frame(width:44,height:44).contentShape(.rect)
                     }.accessibilityLabel("清空")
                 }
@@ -264,8 +316,22 @@ struct Root:View {
             TextField("粘贴链接或整段分享文案",text:$value,axis:.vertical)
                 .focused($focused).lineLimit(4...7).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .padding(15).background(Color.well,in:.rect(cornerRadius:16))
-                .onChange(of:value){_,s in hint="";parsedInput=Resolver.link(s)}
-            if let u=parsedInput {
+                .onChange(of:value){_,_ in hint="";parsedInput=ShareLinks()}
+                .task(id:value){
+                    let input=value
+                    guard !input.isEmpty else{return}
+                    let detected=await ShareLinks.scan([input])
+                    if !Task.isCancelled && value==input {parsedInput=detected}
+                }
+                .accessibilityIdentifier("home.input")
+            if parsedInput.multiple {
+                HStack {
+                    Label(fmt("%ld 条链接",parsedInput.urls.count),systemImage:"checkmark.circle")
+                        .foregroundStyle(Color.tide)
+                    Spacer()
+                    if parsedInput.repeats>0 {Text(fmt("合并重复 %ld 项",parsedInput.repeats)).foregroundStyle(.secondary)}
+                }.font(.footnote)
+            } else if let u=parsedInput.first {
                 HStack(spacing:6) {
                     Image(systemName:"checkmark.circle").foregroundStyle(Color.tide)
                     Text(u.host ?? u.absoluteString).font(.footnote).lineLimit(1).foregroundStyle(.secondary)
@@ -276,8 +342,7 @@ struct Root:View {
             if !hint.isEmpty {Text(hint).foregroundStyle(.secondary).font(.footnote)}
             buttons {
                 Button {
-                    let pb=UIPasteboard.general
-                    let content=pb.string ?? pb.url?.absoluteString ?? ""
+                    let content=Self.clipboardParts().joined(separator:"\n")
                     if content.isEmpty {hint=tr("剪贴板中没有可用文字")}else{value=content;hint=""}
                 } label:{Label("粘贴",systemImage:"doc.on.clipboard").frame(maxWidth:.infinity)}
                 .buttonStyle(.glass).controlSize(.large)
@@ -285,19 +350,38 @@ struct Root:View {
                     if busy {lookup?.cancel();busy=false} else {open(value)}
                 } label:{
                     if busy {Label("取消解析",systemImage:"xmark").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
-                    else {Label("解析链接",systemImage:"arrow.right").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
+                    else {Label(parsedInput.multiple ? tr("批量预览"):tr("解析链接"),systemImage:"arrow.right").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
                 }.buttonStyle(.glassProminent).controlSize(.large).tint(.action)
+                    .accessibilityIdentifier("home.parse")
             }
         }.panel()
     }
     func route(_ url:URL){
         let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
-        if url.host=="downloads" {selected=nil;tab=1;return}
+        if url.host=="downloads" {lookup?.cancel();busy=false;selected=nil;review?.stop();review=nil;tab=1;return}
         guard url.scheme=="tide",url.host=="download" else{return}
         if let text=args.first(where:{$0.name=="url" || $0.name=="text"})?.value {open(text)}
     }
     func open(_ text:String){
-        guard let url=Resolver.link(text) else {DiagnosticLog.record(.resolveFailed,fields:["reason":"input.no_url"]);hint=tr("没有识别到有效链接");return}
+        lookup?.cancel();focused=false;busy=true
+        lookup=Task {
+            let links=await ShareLinks.scan([text])
+            guard !Task.isCancelled else{return}
+            busy=false
+            openLinks(links,origin:"manual")
+        }
+    }
+    private func openLinks(_ input:ShareLinks,origin:String){
+        guard let url=input.first else{DiagnosticLog.record(.resolveFailed,fields:["reason":"input.no_url"]);hint=tr("没有识别到有效链接");return}
+        if input.multiple {
+            lookup?.cancel();busy=false;focused=false;tab=0;hint=""
+            if let recentBatch=incoming.recentBatch,recentBatch.input.urls==input.urls {review=recentBatch;return}
+            review?.stop()
+            let session=LinkBatchSession(input,origin:origin)
+            incoming.recentBatch=session;review=session
+            return
+        }
+        review?.stop();review=nil
         lookup?.cancel();focused=false;busy=true;tab=0;hint=""
         lookup=Task {
             defer{if !Task.isCancelled {busy=false}}
@@ -337,23 +421,40 @@ struct Root:View {
         Task{await DiagnosticLog.maintain()}
         center.reload()
         history=HistoryItem.load()
-        if let url=deferredLink {
+        if let input=deferredInput {
+            deferredInput=nil
+            openLinks(input,origin:"intent")
+        } else if let url=deferredLink {
             deferredLink=nil
             if url.scheme=="tide" {route(url)} else {open(url.absoluteString)}
         } else {readPasteboard()}
+    }
+    static func clipboardParts()->[String] {
+        let board=UIPasteboard.general
+        var text=board.strings ?? []
+        if board.hasURLs {
+            for url in board.urls ?? [] where !text.contains(where:{$0.contains(url.absoluteString)}) {
+                text.append(url.absoluteString)
+            }
+        }
+        return text
     }
     func readPasteboard(){
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-TideUITest") || ProcessInfo.processInfo.arguments.contains("-GalleryProbe"){return}
         #endif
-        guard permissionsReady,autoClip,tab==0,selected==nil,!busy else{return}
+        guard permissionsReady,autoClip,tab==0,selected==nil,review==nil,!busy else{return}
         let pb=UIPasteboard.general
         guard lastChange != pb.changeCount else{return}
         lastChange=pb.changeCount
-        clipTask?.cancel();link=nil;card=nil
+        clipTask?.cancel();link=nil;card=nil;clipboardInput=ShareLinks()
         guard pb.hasStrings || pb.hasURLs else{return}
         clipTask=Task {
-            guard !Task.isCancelled,let u=Resolver.link(pb.string ?? pb.url?.absoluteString ?? "") else{return}
+            guard !Task.isCancelled else{return}
+            let links=await ShareLinks.scan(Self.clipboardParts())
+            guard !Task.isCancelled,let u=links.first else{return}
+            clipboardInput=links
+            if links.multiple {link=u;return}
             let direct=["mp4","mov","m4v","jpg","jpeg","webp","png","heic"].contains(u.pathExtension.lowercased())
             link=u
             // Reuse the saved cover before the network response. Refresh the

@@ -29,6 +29,43 @@ final class ViewerControls: XCTestCase {
     }
 
     @MainActor
+    func testBatchSelectionAndReturn() throws {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-TideUITest","-LinkBatchProbe","-AppleLanguages","(zh-Hans)"]
+        app.launch()
+        let pick=app.buttons["batch.pick.0"]
+        let all=app.buttons["batch.selectAll"]
+        let confirm=app.buttons["batch.download"]
+        let failed=app.buttons["batch.failedOnly"]
+        XCTAssertTrue(pick.waitForExistence(timeout:45),app.debugDescription)
+        XCTAssertTrue(confirm.isEnabled)
+        let initial=confirm.label
+        pick.tap()
+        XCTAssertNotEqual(confirm.label,initial)
+        pick.tap()
+        XCTAssertEqual(confirm.label,initial)
+        all.tap()
+        XCTAssertFalse(confirm.isEnabled)
+        all.tap()
+        XCTAssertTrue(confirm.isEnabled)
+        failed.tap()
+        XCTAssertTrue(app.buttons["batch.preview.3"].waitForExistence(timeout:6))
+        XCTAssertTrue(pick.waitForNonExistence(timeout:5))
+        failed.tap()
+        XCTAssertTrue(pick.waitForExistence(timeout:5))
+        pick.tap()
+        let saved=confirm.label
+        app.buttons["batch.close"].tap()
+        let recent=app.buttons["home.recentBatch"]
+        XCTAssertTrue(recent.waitForExistence(timeout:8))
+        recent.tap()
+        XCTAssertTrue(pick.waitForExistence(timeout:8))
+        XCTAssertEqual(confirm.label,saved)
+        print("BATCH-HIT",initial,saved)
+    }
+
+    @MainActor
     func testGalleryControls() throws {
         let app = open("-CheckVersions")
         let close = app.buttons["viewer.close"]

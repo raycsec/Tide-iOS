@@ -47,12 +47,15 @@ enum IntentResolver {
 @AppIntent(.tool)
 #endif
 struct ImportLink:AppIntent {
-    static let description=IntentDescription("在拾流打开作品预览，由用户选择项目和规格。不会开始下载。")
+    static let description=IntentDescription("打开单篇或批量预览，由你选择内容和规格。")
     static var title:LocalizedStringResource="用拾流打开链接"
     static var supportedModes:IntentModes { .foreground(.immediate) }
     @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
     @MainActor func perform() async throws -> some IntentResult {
-        Incoming.shared.url=try IntentResolver.link(link)
+        let input=await ShareLinks.scan([link])
+        try Task.checkCancellation()
+        guard input.first != nil else{throw Problem("没有识别到有效链接")}
+        Incoming.shared.links=input
         return .result()
     }
 }
@@ -76,7 +79,7 @@ struct ResolveTideLink:AppIntent {
 #endif
 struct QueueTideMedia:LiveActivityIntent {
     static var title:LocalizedStringResource="下载作品媒体"
-    static var description=IntentDescription("从分享链接直接下载图片、实况、视频或全部媒体。按偏好排队，返回新增任务数。")
+    static var description=IntentDescription("下载图片、实况或视频。多条链接可一起处理，返回新增任务数。")
     @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
     @Parameter(title:"媒体类型",description:"选择静态图片、实况照片、视频或全部媒体。",default:.all) var selection:TideSelection
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
@@ -87,7 +90,19 @@ struct QueueTideMedia:LiveActivityIntent {
 
 extension IntentResolver {
     @MainActor static func download<I:AppIntent>(_ text:String,selection:TideSelection,intent:I)async throws->Int {
-        let post=try await resolve(text)
+        let input=await ShareLinks.scan([text])
+        try Task.checkCancellation()
+        guard let first=input.first else{throw Problem("没有识别到有效链接")}
+        if input.multiple {
+            let all=IntentChoiceOption(title:"全部处理")
+            let one=IntentChoiceOption(title:"仅第一条")
+            let choice=try await intent.requestChoice(between:[all,one,.cancel],
+                dialog:"识别到 \(input.urls.count) 条链接，要下载哪些？")
+            try Task.checkCancellation()
+            if choice==all {return try await downloadBatch(input,selection:selection,intent:intent)}
+            guard choice==one else{throw CancellationError()}
+        }
+        let post=try await resolve(first.absoluteString)
         let config=Space.defaults
         let items=ShortcutMedia.select(post,kind:selection.rawValue,videoLimit:config.integer(forKey:"video"))
         guard !items.isEmpty else {throw Problem("作品中没有所选类型的媒体。")}
@@ -106,20 +121,52 @@ extension IntentResolver {
         let candidates=unique(prepared,post:post,active:center.rows)
         let batch=await DownloadBatch.checked(candidates,post:post)
         try Task.checkCancellation()
-        let keep=try await keepDuplicates(batch,intent:intent)
+        let keep=try await keepDuplicates(batch.duplicateCount,intent:intent)
         let waiting=unique(batch.selected(keepDuplicates:keep),post:post,active:center.rows)
         guard !waiting.isEmpty else{return 0}
         return center.enqueue(waiting,post:post,album:toAlbum,retries:config.object(forKey:"retries") as? Int ?? 2,
                               liveIntent:intent is QueueTideMedia).count
     }
-    @MainActor static func keepDuplicates<I:AppIntent>(_ batch:DownloadBatch,intent:I)async throws->Bool {
+    @MainActor static func downloadBatch<I:AppIntent>(_ input:ShareLinks,selection:TideSelection,intent:I)async throws->Int {
+        let session=LinkBatchSession(input,origin:"intent")
+        try await session.resolveForIntent()
+        defer {Incoming.shared.recentBatch=session}
+        let rows=session.board.chosen
+        let media=BatchMedia(rawValue:selection.rawValue) ?? .all
+        guard !rows.isEmpty else{throw Problem("解析失败，请在最近批量预览中重试。")}
+        guard rows.contains(where:{($0.result?.count(media) ?? 0)>0}) else{throw Problem("作品中没有所选类型的媒体。")}
+        let config=Space.defaults
+        let toAlbum=config.object(forKey:"album") as? Bool ?? true
+        if toAlbum {
+            guard await Library.prepare() else{throw Problem("请在设置中允许添加照片，或关闭保存到相册。")}
+        }
+        try Task.checkCancellation()
+        let center=Transfers.shared
+        let handoff=DownloadHandoff()
+        defer {handoff.end()}
+        let plan=try await BatchDownload.prepare(rows,media:media,batch:session.key,active:center.rows,
+            album:toAlbum,allowed:toAlbum,videoLimit:config.integer(forKey:"video"),
+            format:config.string(forKey:"photoPreference") ?? "AUTO",retries:config.object(forKey:"retries") as? Int ?? 2)
+        let keep=try await keepDuplicates(plan.duplicates.count,intent:intent)
+        try Task.checkCancellation()
+        let tasks=plan.confirmed(keep:keep,queue:center.rows)
+        guard !tasks.isEmpty else{return 0}
+        let indices=Set(tasks.compactMap{$0.linkNumber.map{$0-1}})
+        let title=indices.count==1 ? tasks[0].title:fmt("%ld 个作品",indices.count)
+        let ids=center.enqueuePrepared(tasks,title:title,liveIntent:intent is QueueTideMedia)
+        session.submitted(indices)
+        RequestTrace.action("batch.intent",values:["batch_id":session.key,"queued":String(ids.count),
+            "failed":String(session.board.failed.count)])
+        return ids.count
+    }
+    @MainActor static func keepDuplicates<I:AppIntent>(_ count:Int,intent:I)async throws->Bool {
         try Task.checkCancellation()
         var keep=false
-        if !batch.duplicates.isEmpty {
+        if count>0 {
             let skip=IntentChoiceOption(title:"仅下载非重复项")
             let all=IntentChoiceOption(title:"保留重复项并下载全部")
             let choice=try await intent.requestChoice(between:[skip,all,.cancel],
-                dialog:"相册中已有 \(batch.duplicateCount) 项，如何下载？")
+                dialog:"相册中已有 \(count) 项，如何下载？")
             guard choice==skip || choice==all else{throw CancellationError()}
             keep=choice==all
         }
@@ -142,8 +189,8 @@ struct ClipboardDownload:AppIntent {
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
         await LaunchAccess.request()
         try Task.checkCancellation()
-        let paste=UIPasteboard.general
-        guard let input=paste.string ?? paste.url?.absoluteString else {throw Problem("剪贴板中没有可用文字")}
+        let input=Root.clipboardParts().joined(separator:"\n")
+        guard !input.isEmpty else{throw Problem("剪贴板中没有可用文字")}
         let count=try await IntentResolver.download(input,selection:selection,intent:self)
         return .result(value:count)
     }
@@ -178,7 +225,7 @@ struct RetryLastDownload:LiveActivityIntent {
         if let source=failure.source {
             let post=Post(source:source,site:failure.site,title:failure.title)
             let batch=await DownloadBatch.checked([failure.asset],post:post)
-            let keep=try await IntentResolver.keepDuplicates(batch,intent:self)
+            let keep=try await IntentResolver.keepDuplicates(batch.duplicateCount,intent:self)
             guard !batch.selected(keepDuplicates:keep).isEmpty else{return .result(value:0)}
         }
         guard center.rows.contains(where:{$0.generation==failure.generation && $0.phase == .failed}),
@@ -206,9 +253,25 @@ struct CopyTideCaption:AppIntent {
     }
 }
 
+#if !(DEBUG && targetEnvironment(simulator) && TIDE_OLDER_SIM)
+@AppIntent(.tool)
+#endif
+struct CollectTideLinks:AppIntent {
+    static let title:LocalizedStringResource="提取链接列表"
+    static let description=IntentDescription("从分享文字中提取所有链接，按原顺序去重并返回列表。全程离线。")
+    @Parameter(title:"分享内容",description:"一条或多条链接，也可以是整段分享文字。") var link:String
+    func perform()async throws -> some IntentResult & ReturnsValue<[String]> {
+        let matches=await ShareLinks.scan([link])
+        try Task.checkCancellation()
+        RequestTrace.action("intent.links",values:["count":String(matches.urls.count),"repeated":String(matches.repeats)])
+        return .result(value:matches.urls.map(\.absoluteString))
+    }
+}
+
 struct TideShortcuts:AppShortcutsProvider {
     static var appShortcuts:[AppShortcut] {
         AppShortcut(intent:ImportLink(),phrases:["用\(.applicationName)预览链接"],shortTitle:"预览链接",systemImageName:"eye")
+        AppShortcut(intent:CollectTideLinks(),phrases:["用\(.applicationName)提取链接列表"],shortTitle:"提取链接列表",systemImageName:"list.bullet")
         AppShortcut(intent:ResolveTideLink(),phrases:["用\(.applicationName)解析链接"],shortTitle:"解析分享链接",systemImageName:"link")
         AppShortcut(intent:QueueTideMedia(),phrases:["用\(.applicationName)下载作品"],shortTitle:"下载作品媒体",systemImageName:"arrow.down.circle")
 
@@ -236,9 +299,10 @@ struct AutomationGuide:View {
                 Text("查看拾流下载进度")
             }
             Section {
-                guide("预览链接","eye","选择内容和规格。")
+                guide("预览链接","eye","多条链接会并行解析，确认后下载。")
+                guide("提取链接列表","list.bullet","离线提取并去重，返回链接列表。")
                 guide("解析分享链接","link","返回文案、链接或 JSON。")
-                guide("下载作品媒体","arrow.down.circle","按偏好下载图片、实况或视频。")
+                guide("下载作品媒体","arrow.down.circle","支持多条链接，按偏好下载图片、实况或视频。")
                 guide("复制作品文案","doc.on.doc","复制并返回标题和正文。")
                 guide("下载剪贴板链接","doc.on.clipboard","从剪贴板读取分享链接。")
                 guide("查询下载进度","list.bullet","返回各状态的任务数。")

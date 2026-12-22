@@ -20,15 +20,16 @@ struct Detail:View {
         return post.images.filter{$0.origin==imageSource}
     }
     init(post:Post,center:Transfers,input:URL?=nil,shareClose:(()->Void)?=nil,history:HistoryEntry?=nil,
-         historyPending:Bool=false,historyError:String="",onSubmit:@escaping([UUID])->Void){
+         historyPending:Bool=false,historyError:String="",onRefresh:((Post)->Void)?=nil,onSubmit:@escaping([UUID])->Void){
         self.original=post;self.input=input;self.center=center;self.shareClose=shareClose
         self.history=history;self.historyPending=historyPending;self.historyError=historyError
-        self.onSubmit=onSubmit
+        self.onRefresh=onRefresh;self.onSubmit=onSubmit
     }
     var shareClose:(()->Void)?=nil
     var history:HistoryEntry?=nil
     var historyPending=false
     var historyError=""
+    var onRefresh:((Post)->Void)?
     var onSubmit:([UUID])->Void
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -198,6 +199,7 @@ struct Detail:View {
             if let chosen=overrides[item.id],!item.urls.contains(chosen){overrides[item.id]=nil}
         }
         updated=value
+        onRefresh?(value)
         (history?.record ?? HistoryItem(value)).updateSnapshot(value)
     }
     var body:some View {

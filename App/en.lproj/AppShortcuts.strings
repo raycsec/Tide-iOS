@@ -5,3 +5,4 @@
 "查看${applicationName}下载进度" = "Check download progress in ${applicationName}";
 "用${applicationName}重试下载" = "Retry a download with ${applicationName}";
 "用${applicationName}复制作品文案" = "Copy post text with ${applicationName}";
+"用${applicationName}提取链接列表" = "Extract a list of links with ${applicationName}";

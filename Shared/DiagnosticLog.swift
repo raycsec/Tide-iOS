@@ -353,6 +353,7 @@ enum DiagnosticLog {
                        file:StaticString=#fileID,line:UInt=#line,function:StaticString=#function) {
         guard isEnabled else{return}
         var metadata=fields()
+        if let batch=RequestTrace.linkBatch {for (key,value) in batch {metadata[key]=value}}
         // The short display key is retained for v1 exports. A second, longer
         // prefix disambiguates tasks with colliding eight-character IDs.
         if let task {metadata["transfer_id"]=RequestTrace.short(task)}

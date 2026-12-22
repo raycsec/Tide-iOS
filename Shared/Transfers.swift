@@ -67,6 +67,8 @@ struct Transfer:Identifiable,Codable {
     var fileExt="jpg"
     var liveBatch:UUID?=nil
     var traceID:UUID?=nil
+    var linkBatch:String?=nil
+    var linkNumber:Int?=nil
     var folder:URL {Space.root.appendingPathComponent(id.uuidString,isDirectory:true)}
     func file(_ s:String)->URL {folder.appendingPathComponent(s)}
     var primary:URL {
@@ -250,14 +252,18 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int,liveIntent:Bool=false)->[UUID] {
         guard !assets.isEmpty else{return []}
+        let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
+        let plans=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total,traceID:post.id)}
+        return enqueuePrepared(plans,title:post.title,liveIntent:liveIntent)
+    }
+    /// One handoff, registration check and Live Activity for a mixed batch.
+    func enqueuePrepared(_ plans:[Transfer],title:String,liveIntent:Bool=false)->[UUID] {
+        guard !plans.isEmpty else{return []}
         #if MAIN_APP
-        // Cover direct enqueues too. Nested reservations share one finite
-        // assertion with the tap and the queued tasks, without extending it.
         let startup=DownloadHandoff()
         defer {startup.end()}
         #endif
-        let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
-        var new=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total,traceID:post.id)}
+        var new=plans
         // Send the first resume() before requesting UI or doing disk I/O for
         // the rest of a batch. start persists the real task IDs before resume.
         _=session(Space.own)
@@ -273,7 +279,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         confirmSubmission(new)
         #if MAIN_APP
         ContinuedDownloads.shared.track(new)
-        liveDownloads.start(post.title,intent:liveIntent)
+        liveDownloads.start(title,intent:liveIntent)
         #endif
         return new.map(\.id)
     }
