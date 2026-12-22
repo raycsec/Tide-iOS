@@ -104,9 +104,9 @@ struct BatchLink:Identifiable {
         if let result {
             if failed {return result.error}
             var parts=[String]()
-            if result.photos>0 {parts.append(fmt("%ld 张图片",result.photos))}
-            if result.live>0 {parts.append(fmt("%ld 张实况",result.live))}
-            if result.videos>0 {parts.append(fmt("%ld 段视频",result.videos))}
+            if result.photos>0 {parts.append(MediaText.photos(result.photos))}
+            if result.live>0 {parts.append(MediaText.live(result.live))}
+            if result.videos>0 {parts.append(MediaText.videos(result.videos))}
             if post?.text.isEmpty==false {parts.append(tr("文案"))}
             return parts.joined(separator:" · ")
         }
@@ -136,6 +136,24 @@ struct BatchBoard {
     mutating func pick(_ value:Bool) {
         pickFuture=value
         for i in rows.indices where rows[i].selectable {rows[i].picked=value}
+    }
+    func visible(onlyFailed:Bool,query:String)->[BatchLink] {
+        let term=query.trimmingCharacters(in:.whitespacesAndNewlines)
+        if term.isEmpty {return onlyFailed ? rows.filter(\.failed):rows}
+        let index=Int(term.hasPrefix("#") ? String(term.dropFirst()):term)
+        return rows.filter { item in
+            if onlyFailed && !item.failed {return false}
+            if let index {return item.id+1==index}
+            if let post=item.post, post.title.localizedStandardContains(term) || post.author.localizedStandardContains(term) {return true}
+            return (item.post?.site ?? Site.detect(item.url)).label.localizedStandardContains(term)
+                || (item.url.host ?? "").localizedStandardContains(term)
+                || item.url.lastPathComponent.localizedStandardContains(term)
+        }
+    }
+    mutating func pick(_ value:Bool,within selected:Set<Int>) {
+        for index in selected where rows.indices.contains(index) && rows[index].selectable {
+            rows[index].picked=value
+        }
     }
     mutating func submitted(_ ids:Set<Int>) {
         for i in ids where rows.indices.contains(i) {rows[i].picked=false}
@@ -217,7 +235,9 @@ struct BatchBoard {
     var key:String {RequestTrace.short(id)}
     func toggle(_ index:Int){board.toggle(index)}
     func replacePreview(_ index:Int,post:Post){board.replacePreview(index,post:post)}
-    func pick(_ yes:Bool){board.pick(yes)}
+    func pick(_ yes:Bool,within indexes:Set<Int>?=nil){
+        if let indexes {board.pick(yes,within:indexes)}else{board.pick(yes)}
+    }
     func submitted(_ indexes:Set<Int>){board.submitted(indexes)}
     func appear(){
         guard !begun else{return}

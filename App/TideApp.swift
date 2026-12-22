@@ -19,6 +19,7 @@ final class Lifecycle:NSObject,UIApplicationDelegate {
                              fields:["state":String(application.applicationState.rawValue)])
         Task {
             AlbumPreview.purge()
+            ActivityArtwork.purge()
             await HistoryCoverStore.shared.purge()
             await RecordCoverStore.shared.purge()
         }
@@ -72,6 +73,7 @@ struct Root:View {
     @State private var windowWidth:CGFloat=0
     @AppStorage("autoClip",store:Space.defaults) private var autoClip=true
     @AppStorage("activity",store:Space.defaults) private var showActivity=true
+    @AppStorage("activity.cover",store:Space.defaults) private var showActivityCover=true
     @AppStorage("retries",store:Space.defaults) private var retries=2
     @State private var tab=0
     @State private var history=HistoryItem.load()
@@ -149,6 +151,7 @@ struct Root:View {
             if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil;clipboardInput=ShareLinks()}
         }
         .onChange(of:showActivity){_,enabled in center.activityPreferenceChanged(enabled)}
+        .onChange(of:showActivityCover){_,_ in center.liveDownloads.coverPreferenceChanged(rows:center.rows)}
         #if DEBUG && targetEnvironment(simulator)
         .task {
             let args=ProcessInfo.processInfo.arguments
@@ -263,7 +266,7 @@ struct Root:View {
                 VStack(alignment:.leading,spacing:5){
                     Text(fmt("%ld 条链接",input.urls.count)).font(.headline)
                     Text(names).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                    if input.repeats>0 {Text(fmt("合并重复 %ld 项",input.repeats)).font(.caption).foregroundStyle(.secondary)}
+                    if input.repeats>0 {Text(MediaText.repeats(input.repeats)).font(.caption).foregroundStyle(.secondary)}
                 }
             }
             Button {openLinks(input,origin:"clipboard")} label:{
@@ -284,7 +287,7 @@ struct Root:View {
                 Color.clear.frame(width:compact ? 64:86,height:compact ? 76:96)
                     .overlay{
                         if let post=card,let item=post.images.first ?? post.videos.first {
-                            MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source))
+                            MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source),postCover:true)
                         }else{SiteBadge(site:Site.detect(u))}
                     }.clipShape(.rect(cornerRadius:15))
                 VStack(alignment:.leading,spacing:6){
@@ -329,7 +332,7 @@ struct Root:View {
                     Label(fmt("%ld 条链接",parsedInput.urls.count),systemImage:"checkmark.circle")
                         .foregroundStyle(Color.tide)
                     Spacer()
-                    if parsedInput.repeats>0 {Text(fmt("合并重复 %ld 项",parsedInput.repeats)).foregroundStyle(.secondary)}
+                    if parsedInput.repeats>0 {Text(MediaText.repeats(parsedInput.repeats)).foregroundStyle(.secondary)}
                 }.font(.footnote)
             } else if let u=parsedInput.first {
                 HStack(spacing:6) {

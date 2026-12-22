@@ -263,6 +263,9 @@ struct PreviewPicture<Content: View>: View {
                     trace:trace,fields:RequestTrace.media(source.item).merging(["stage":"photo.full","outcome":origin]){$1})
             }
             if let frame {
+                #if MAIN_APP && canImport(UIKit)
+                if !full {ActivityArtwork.remember(frame.image,item:source.item)}
+                #endif
                 displayed = source.item.id
                 renderedURL = requestedURL
                 bitmap = frame.image
@@ -280,10 +283,16 @@ struct PreviewPicture<Content: View>: View {
 struct MediaThumbnail: View {
     let source: PreviewSource
     var showsProgress = true
+    var postCover = false
     var body: some View {
         Color.well.overlay {
             PreviewPicture(source: source, showsProgress: showsProgress) { image in
                 Image(uiImage: image).resizable().scaledToFill()
+                    #if MAIN_APP
+                    .onChange(of:ObjectIdentifier(image),initial:true) {_,_ in
+                        if postCover {ActivityArtwork.rememberCover(image,itemID:source.item.id)}
+                    }
+                    #endif
             }
         }.clipped().allowsHitTesting(false)
     }

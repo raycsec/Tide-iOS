@@ -6,6 +6,7 @@ struct Settings:View {
     @AppStorage("theme",store:Space.defaults) var theme=0
     @AppStorage("autoClip",store:Space.defaults) var clip=true
     @AppStorage("activity",store:Space.defaults) var activity=true
+    @AppStorage("activity.cover",store:Space.defaults) private var showActivityCover=true
     @AppStorage("activity.minutes",store:Space.defaults) private var activityMinutes=ActivityTiming.standard
     @AppStorage("web.render",store:Space.defaults) private var webRender=true
     @AppStorage("web.workers",store:Space.defaults) private var webWorkers=4
@@ -49,6 +50,7 @@ struct Settings:View {
                     TideToggle("保存到相册",isOn:$album)
                     TideToggle("实时活动",isOn:$activity)
                     if activity {
+                        TideToggle("显示活动封面",isOn:$showActivityCover)
                         Picker("完成后锁屏保留",selection:$activityMinutes) {
                             ForEach(ActivityTiming.minutes,id:\.self){value in
                                 Text(ActivityTiming.label(value)).tag(value)

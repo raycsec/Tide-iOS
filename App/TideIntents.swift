@@ -153,7 +153,8 @@ extension IntentResolver {
         guard !tasks.isEmpty else{return 0}
         let indices=Set(tasks.compactMap{$0.linkNumber.map{$0-1}})
         let title=indices.count==1 ? tasks[0].title:fmt("%ld 个作品",indices.count)
-        let ids=center.enqueuePrepared(tasks,title:title,liveIntent:intent is QueueTideMedia)
+        let lead=tasks[0].linkNumber.flatMap{n in rows.first{$0.id==n-1}?.post}
+        let ids=center.enqueuePrepared(tasks,title:title,liveIntent:intent is QueueTideMedia,coverPost:lead)
         session.submitted(indices)
         RequestTrace.action("batch.intent",values:["batch_id":session.key,"queued":String(ids.count),
             "failed":String(session.board.failed.count)])

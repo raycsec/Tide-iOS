@@ -99,6 +99,7 @@ enum LocalStorage {
         _=await DiagnosticLog.clear()
         await ImagePipeline.shared.purge()
         AlbumPreview.purge()
+        await MainActor.run { ActivityArtwork.purge() }
         await PreviewIndex.shared.purge()
         await RecordCoverStore.shared.purge()
         await HistoryCoverStore.shared.purge()

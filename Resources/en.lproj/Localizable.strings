@@ -136,7 +136,7 @@
 "微博" = "Weibo";
 "网页" = "Web";
 "源文件" = "Original";
-"%ld 张图片" = "Photos · %ld";
+"%ld 张图片" = "%ld photos";
 "平台返回 HTTP %ld，请检查链接或稍后重试。" = "HTTP %ld. Check the link or try again later.";
 "页面过大，请分享单条作品的链接。" = "Page too large. Please share a single post.";
 "无法解析此链接。" = "Could not read this link.";
@@ -687,3 +687,13 @@
 "适用于多条链接和网页扫描，结果不限条数。" = "Applies to links and web scans. No limit on results.";
 "链接解析与网页扫描" = "Links and web scans";
 "关联图集仅扫描同目录的图片入口。" = "Related galleries use image links in the same directory.";
+"显示活动封面" = "Show Activity Cover";
+"1 张图片" = "1 photo";
+"1 张实况" = "1 Live Photo";
+"1 段视频" = "1 video";
+"合并重复 1 项" = "1 duplicate merged";
+"搜索序号、标题或平台" = "Search by number, title or platform";
+"多平台" = "Multiple sources";
+"%ld 项未存入相册" = "Not in Photos · %ld";
+"选中结果" = "Select matches";
+"取消选择结果" = "Deselect matches";

@@ -81,7 +81,7 @@ struct Post:Identifiable,Codable {
     var webScan:WebSummary?
     var caption:String {(!text.isEmpty && text.hasPrefix(title)) ? text : [title,text].filter{!$0.isEmpty}.joined(separator:"\n\n")}
     var cover:URL? {images.first?.thumb ?? videos.first?.thumb}
-    var summary:String { [images.isEmpty ? "" : fmt("%ld 张图片",images.count),videos.isEmpty ? "" : clipGroups.count>1 ? fmt("%ld 段视频",clipGroups.count):tr("视频"),text.isEmpty ? "" : tr("文案")].filter{!$0.isEmpty}.joined(separator:" · ") }
+    var summary:String { [images.isEmpty ? "" : MediaText.photos(images.count),videos.isEmpty ? "" : clipGroups.count>1 ? fmt("%ld 段视频",clipGroups.count):tr("视频"),text.isEmpty ? "" : tr("文案")].filter{!$0.isEmpty}.joined(separator:" · ") }
 }
 extension String {
     func hits(_ regex:String,group:Int=1)->[String] {

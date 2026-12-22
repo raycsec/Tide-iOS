@@ -12,6 +12,10 @@ struct BatchReview:View {
     @State private var detail:BatchLink?
     @State private var media=BatchMedia.all
     @State private var onlyFailed=false
+    @State private var search=""
+    #if MAIN_APP
+    @State private var depth=ListDepth()
+    #endif
     @State private var editing:BatchLink?
     @State private var corrected=""
     @State private var message=""
@@ -32,16 +36,28 @@ struct BatchReview:View {
         var text=fmt("已解析 %ld 项",board.selectableCount)
         if failed>0 {text+=" · "+fmt("失败 %ld 项",failed)}
         let repeated=board.duplicateCount+session.input.repeats
-        if repeated>0 {text+=" · "+fmt("合并重复 %ld 项",repeated)}
+        if repeated>0 {text+=" · "+MediaText.repeats(repeated)}
         return text
     }
 
     var body:some View {
-        list
+        searchableList
             .navigationTitle("批量预览").navigationBarTitleDisplayMode(.inline)
             .toolbar {toolbar}
             .safeAreaBar(edge:.bottom,spacing:0){actions}
             .onAppear {session.appear()}
+            #if DEBUG && MAIN_APP && targetEnvironment(simulator)
+            .task {
+                guard session.origin=="fixture",ProcessInfo.processInfo.arguments.contains("-LinkBatchProbe") else{return}
+                // The screenshot helper waits for the sheet and its media,
+                // not just for a nonempty screenshot of the home screen.
+                if let post=board.rows.first?.post,let item=post.images.first {
+                    _ = await ActivityArtwork.read(item,site:post.site)
+                }
+                guard !Task.isCancelled else{return}
+                try? Data([1]).write(to:URL.documentsDirectory.appendingPathComponent("batch-ready"),options:.atomic)
+            }
+            #endif
             .onChange(of:board.failed.isEmpty) {_,empty in if empty {onlyFailed=false}}
             .onDisappear {
                 if detail==nil {cancelPreparation();session.stop()}
@@ -86,8 +102,17 @@ struct BatchReview:View {
             }
     }
 
+    @ViewBuilder private var searchableList:some View {
+        if board.rows.count>=12 {
+            list.searchable(text:$search,placement:.navigationBarDrawer(displayMode:.automatic),prompt:"搜索序号、标题或平台")
+                .scrollDismissesKeyboard(.interactively)
+        }else{list}
+    }
     private var list:some View {
-        List {
+        let shown=board.visible(onlyFailed:onlyFailed,query:search)
+        let narrow = !search.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        let available=shown.filter(\.selectable)
+        return List {
             Section {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
@@ -114,24 +139,32 @@ struct BatchReview:View {
                         }.font(.subheadline.weight(.medium)).buttonStyle(.borderless)
                             .controlSize(.large)
                     }
-                }.padding(.vertical,2)
+                }.padding(.vertical,2).id(-1)
             }
             Section {
-                ForEach(onlyFailed ? board.rows.filter(\.failed):board.rows) { item in
+                ForEach(shown.enumerated(),id:\.element.id) { offset,item in
                     cell(item)
+                        #if MAIN_APP
+                        .observeDepth(depth,id:item.id,offset:offset)
+                        #endif
                 }
+                if shown.isEmpty && narrow {ContentUnavailableView.search(text:search)}
             } header:{
                 HStack {
                     Text(onlyFailed ? fmt("失败 %ld 项",board.failed.count):fmt("已选 %ld 项",board.chosen.count))
                     Spacer()
-                    if !onlyFailed && board.selectableCount>0 {
-                        let all=board.chosen.count==board.selectableCount
-                        Button(all ? tr("取消全选"):tr("全选")){session.pick(!all)}
+                    if !onlyFailed && !available.isEmpty {
+                        let all=available.allSatisfy(\.picked)
+                        let label=narrow ? (all ? tr("取消选择结果"):tr("选中结果")):(all ? tr("取消全选"):tr("全选"))
+                        Button(label){session.pick(!all,within:narrow ? Set(available.map(\.id)):nil)}
                             .accessibilityIdentifier("batch.selectAll")
                     }
                 }
             }
         }
+        #if MAIN_APP
+        .jumpToTop(depth,first:-1,last:shown.last?.id,count:shown.count)
+        #endif
         .listStyle(.insetGrouped).scrollContentBackground(.hidden)
         .frame(maxWidth:900).frame(maxWidth:.infinity)
         .background(TideBackground())
@@ -221,7 +254,7 @@ struct BatchReview:View {
         Color.well.frame(width:58,height:68)
             .overlay{
                 if let post=row.post,let item=post.images.first ?? post.videos.first {
-                    MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source))
+                    MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source),postCover:true)
                 } else if row.failed {
                     Image(systemName:"exclamationmark.triangle").foregroundStyle(.orange)
                 } else {SiteBadge(site:Site.detect(row.url))}
@@ -324,7 +357,8 @@ struct BatchReview:View {
         }
         let indexes=Set(tasks.compactMap{$0.linkNumber.map{$0-1}})
         let title=indexes.count>1 ? fmt("%ld 个作品",indexes.count):tasks[0].title
-        let result=center.enqueuePrepared(tasks,title:title)
+        let lead=tasks[0].linkNumber.flatMap{n in board.rows.first{$0.id==n-1}?.post}
+        let result=center.enqueuePrepared(tasks,title:title,coverPost:lead)
         session.submitted(indexes)
         finish(result)
     }

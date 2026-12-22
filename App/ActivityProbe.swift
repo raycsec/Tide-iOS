@@ -6,6 +6,70 @@ import UIKit
 /// Render the actual widget views. These are component previews, not screenshots
 /// of SpringBoard. No media, user data, or notification permissions are needed.
 @MainActor enum ActivityProbe {
+    private struct ArtFixture {
+        let post:Post
+        let selected:Resource
+        let running:Data
+        let cover:Data
+        let info:TransferAttributes.Overview
+    }
+
+    private static func artwork() async throws -> ArtFixture {
+        var post = SimulatorProbe.mixedExample()
+        post.images = Array(post.images.prefix(5))
+        post.site = .red
+        post.title = "日落时分 · 海岸散步"
+        let selected = Resource(kind:.image, urls:[URL(string:"https://preview.invalid/lagoon.jpg")!])
+        post.images[4] = selected
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let lagoon = UIGraphicsImageRenderer(size:CGSize(width:280,height:320),format:format).image { context in
+            let g = context.cgContext
+            let stops = [UIColor.systemTeal.cgColor, UIColor.systemBlue.cgColor, UIColor.systemIndigo.cgColor]
+            if let gradient = CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(), colors:stops as CFArray,locations:[0,0.6,1]) {
+                g.drawLinearGradient(gradient,start:.zero,end:CGPoint(x:40,y:320),options:[.drawsAfterEndLocation])
+            }
+            UIColor.white.withAlphaComponent(0.9).setFill()
+            g.fillEllipse(in:CGRect(x:105,y:72,width:72,height:72))
+            UIColor.black.withAlphaComponent(0.25).setFill()
+            g.fill(CGRect(x:0,y:191,width:280,height:130))
+        }
+        ActivityArtwork.remember(lagoon,item:selected)
+        var row = Transfer(title:post.title,site:post.site,asset:selected,album:true,retries:2,source:post.source,traceID:post.id)
+        row.phase = .running
+        row.receivedBytes = 45000
+        let images = ActivityPresentation()
+        images.include(row)
+        images.configure(post:post)
+        var current:Data?
+        images.advance([row]) {current=$0}
+        for _ in 0..<150 {
+            if current != nil {break}
+            try await Task.sleep(for:.milliseconds(40))
+        }
+        var other = row
+        other.id = UUID()
+        other.asset = post.images[0]
+        var newer = row
+        newer.id = UUID()
+        newer.asset = post.images[1]
+        guard ActivityPresentation.focus([other,row],current:row.id,first:other.id)?.id == row.id else {
+            throw Problem("parallel focus moved")
+        }
+        row.phase = .finished
+        guard ActivityPresentation.focus([other,row],current:row.id,first:row.id)?.id == other.id else {
+            throw Problem("completed row still focused")
+        }
+        images.advance([other]) {_ in current = nil}
+        images.advance([newer]) {_ in current = nil}
+        images.cancel()
+        guard let final = images.finalPicture([row]),let cover = await final.value,
+              let running = current, running != cover, UIImage(data:running) != nil, UIImage(data:cover) != nil,
+              let info = images.describe([row]), info.platform == post.site.label,
+              info.contents == post.summary else {throw Problem("preview and final art")}
+        return ArtFixture(post:post,selected:selected,running:running,cover:cover,info:info)
+    }
+
     static func run() async {
         let root = URL.documentsDirectory
         let file = root.appendingPathComponent("activity-test.txt")
@@ -38,21 +102,39 @@ import UIKit
             return
         }
         lines.append("PASS: all \(symbols.count) Live Activity icons resolved as SF Symbols")
+        let fixture:ArtFixture
+        do {fixture = try await artwork()}
+        catch {lines.append("FAIL: Live Activity thumbnail source or phase "+error.localizedDescription);return}
+        lines.append("PASS: active image, stable parallel focus, interrupted swap and original post cover after saving only item 5")
         let now = Date()
         let phases: [[TransferAttributes.Phase]] = [
-            [.complete, .running, .running], [.complete, .complete, .complete],
+            [.complete, .complete, .running, .running, .running], Array(repeating:.complete,count:5),
             [.complete, .complete, .failed], [.failed]
         ]
-        let kinds: [TransferAttributes.Media] = [.video, .photo, .mixed, .live]
+        let kinds: [TransferAttributes.Media] = [.photo, .photo, .mixed, .live]
         let states = phases.enumerated().map { index, values in
             var summary = ActivityTotals()
             for phase in values {
                 summary.include(phase, progress: 0.52, received: 4_800_000,
                                 album: true, savedToPhotos: true, kind: kinds[index])
             }
-            return summary.snapshot(at: now, minutes: 15)
+            var state = summary.snapshot(at: now, minutes: 15)
+            state.overview = index < 2 ? fixture.info : .init(platform:index==2 ? tr("多平台"):tr("小红书"),
+                contents:index==2 ? MediaText.summary(photos:2,live:0,videos:1):MediaText.live(1))
+            let bytes = index == 0 ? fixture.running : index == 1 ? fixture.cover : nil
+            let attrs = TransferAttributes(title:fixture.post.title,batchID:UUID())
+            return state.withThumbnail(bytes,attributes:attrs)
         }
         do {
+            let attributes = TransferAttributes(title:TransferAttributes.short(String(repeating:"🟡",count:300)),batchID:UUID())
+            let payload = states[1].withThumbnail(fixture.cover,attributes:attributes)
+            let cost = try JSONEncoder().encode(attributes).count + JSONEncoder().encode(payload).count
+            guard cost <= 3650, payload.picture == fixture.cover, states[0].picture != nil,
+                  payload.withThumbnail(Data(count:4096),attributes:attributes).picture == nil else {
+                lines.append("FAIL: thumbnail budget")
+                return
+            }
+            lines.append("PASS: bounded ActivityKit thumbnail, attributes plus content " + String(cost) + " bytes")
             for dark in [true, false] {
                 let screen = VStack(alignment: .leading, spacing: 16) {
                     HStack(spacing: 12) {
@@ -67,7 +149,7 @@ import UIKit
                         }
                     }
                     ForEach(Array(states.indices), id: \.self) { index in
-                        DownloadActivityView(title: ["山间日落 · Sunset", "海岸散步", "雪线之上 · 四月", "夜航"][index], state: states[index])
+                        DownloadActivityView(title: [fixture.post.title,fixture.post.title,"雪线之上 · 四月","夜航"][index], state: states[index])
                             .padding(.horizontal, 18).padding(.vertical, 15)
                             .background(Color.surface, in: .rect(cornerRadius: 24))
                     }
@@ -115,10 +197,10 @@ import UIKit
             return
         }
         let subject = DownloadActivity()
-        let url = URL(string: "https://example.org/placeholder.png")!
-        var row = Transfer(title: "Sunset", site: .web, asset: Resource(kind: .image, urls: [url]), album: true, retries: 0)
+        let post = fixture.post
+        var row = Transfer(title:post.title, site:post.site, asset:fixture.selected, album:true, retries:0,source:post.source,traceID:post.id)
         subject.include(&row)
-        subject.start(row.title)
+        subject.start(row.title,post:post,submitted:[row])
         guard let card = subject.probeCard else {
             let failure = subject.probeFailure.isEmpty ? "not eligible" : subject.probeFailure
             lines.append("SKIP: simulator did not supply a Live Activity (\(failure))")
@@ -128,24 +210,33 @@ import UIKit
         row.phase = .running
         row.progress = 0.60
         subject.changed(row, rows: [row])
-        try? await Task.sleep(for: .milliseconds(700))
+        for _ in 0..<40 {
+            if card.content.state.picture != nil { break }
+            try? await Task.sleep(for:.milliseconds(80))
+        }
+        let activeImage = card.content.state.picture
         row.phase = .finished
         row.progress = 1
         row.saved = true
         let start = Date()
         subject.changed(row, rows: [row])
         var observed = false
+        var changedImage = false
         for _ in 0..<100 {
             let value = card.content.state
             if value.phase == .complete && value.ended && value.percent == 100 &&
                 (value.removeAt?.timeIntervalSince(start) ?? 0) > 890 && card.activityState == .active {
                 observed = true
+                if let activeImage, let image = value.picture, image != activeImage, value.overview == fixture.info {
+                    changedImage = true
+                }
             }
             if card.activityState == .ended || card.activityState == .dismissed { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
         let elapsed = Date().timeIntervalSince(start)
         let ended = card.activityState == .ended || card.activityState == .dismissed
+        lines.append(changedImage ? "PASS: ActivityKit delivered current thumbnail and switched to original cover" : "NOTE: system did not expose both picture states")
         if observed && ended && elapsed >= 2 {
             lines.append("PASS: ActivityKit completion published before end, 15-minute dismissal date, elapsed \(Int(elapsed * 1000)) ms")
         } else {

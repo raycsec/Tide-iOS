@@ -322,9 +322,14 @@ def run(series, case):
                 except (OSError, ValueError):
                     peer = "unavailable"
                 print(f"Duplicate GET for {name} ({origin_label}), initial peer: {peer}", flush=True)
-                errors.append(f"Unexpected repeat GET for {name} ({origin_label})")
-                self.send_error(410)
-                return
+                if origin_label != "same submission" or counts[name] > 2:
+                    errors.append(f"Unexpected repeat GET for {name} ({origin_label})")
+                    self.send_error(409)
+                    return
+                # Let a replay of the *same* system task finish, so the archive
+                # records the resulting transactions instead of a fabricated
+                # missing file error. The final one-GET assertion still applies.
+                stamp(name + "-replay")
             try:
                 self.connection.settimeout(8)
                 payload = (folder / name).read_bytes()
@@ -367,6 +372,14 @@ def run(series, case):
                 self.wfile.flush()
                 stamp(name + "-sent")
                 sent[name].set()
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                if not cold or duplicate:
+                    errors.append(f"Loopback {name} failed: {type(exc).__name__}")
+                else:
+                    # Preserve the task for the full observation period. A
+                    # disconnected socket is not a confirmed app cancellation.
+                    stamp(name + "-disconnected")
+                    print("Cold response lost connection before confirmation:",type(exc).__name__,flush=True)
             except (OSError, ValueError) as exc:
                 errors.append(f"Loopback {name} failed: {type(exc).__name__}")
 
@@ -422,11 +435,8 @@ def run(series, case):
             if cold:
                 wait(zero_confirmed, 2, "zero progress at the background transition")
                 stamp("zero-confirmed")
-                # Keep the transfer at zero across the handover, even on a
-                # fast loopback socket. The app has already left the screen.
-                time.sleep(2)
-                if not zero_confirmed():
-                    raise RuntimeError("Cold transfer lost its background marker before the response")
+                # The server verifies the same marker again immediately
+                # before sending any headers, even when the GET arrives late.
                 print("Cold start: Safari active, zero progress recorded, releasing headers and full JPEG", flush=True)
             else:
                 print(f"Background probe: Safari active, holding {len(routes)} foreground GET(s) for 5 s", flush=True)

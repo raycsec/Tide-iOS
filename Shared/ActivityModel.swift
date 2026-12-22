@@ -43,6 +43,14 @@ struct TransferAttributes: Codable {
         var retain: Bool { self == .complete || self == .partial || self == .failed }
     }
 
+    // Only small display strings are shared with the widget. A parsed post
+    // can have media the user did not select for download.
+    struct Overview: Codable, Hashable {
+        var platform: String
+        var contents: String
+        var groupTitle: String? = nil
+    }
+
     struct ContentState: Codable, Hashable {
         var progress: Double
         var detail: String
@@ -55,6 +63,28 @@ struct TransferAttributes: Codable {
         var removeAt: Date?
         var media: Media?
         var received: Int64?
+        var overview: Overview?
+        var picture: Data?
+        var albumMisses: Int?
+
+        // A sideloaded widget may not have an App Group container. Include a
+        // small flattened thumbnail without including file paths or URLs.
+        // Check actual Base64 and JSON escaping, with room for system keys.
+        static let thumbnailLimit = 1820
+        static let budget = 3650
+        func withThumbnail(_ bytes: Data?, attributes: TransferAttributes) -> Self {
+            var value = self
+            value.picture = nil
+            guard let bytes, !bytes.isEmpty, bytes.count <= Self.thumbnailLimit else {return value}
+            value.picture = bytes
+            let encoder = JSONEncoder()
+            guard let a = try? encoder.encode(attributes), let s = try? encoder.encode(value),
+                  a.count + s.count <= Self.budget else {
+                value.picture = nil
+                return value
+            }
+            return value
+        }
 
         var mediaSymbol: String { (media ?? .mixed).symbol(count: total) }
         var byteLabel: String? {
@@ -86,7 +116,8 @@ struct TransferAttributes: Codable {
     static func short(_ text: String) -> String {
         // A single grapheme can itself exceed the ActivityKit payload limit.
         let value = String(decoding: text.utf8.prefix(240), as: UTF8.self)
-        return String(value.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let line = value.components(separatedBy: .controlCharacters).filter { !$0.isEmpty }.joined(separator:" ")
+        return String(line.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -186,6 +217,7 @@ struct ActivityTotals {
         return .init(progress: progress, detail: detail, total: total, ended: ended,
                      result: phase, completed: done, finishedAt: ended ? date : nil,
                      removeAt: keep > 0 ? date.addingTimeInterval(Double(keep * 60)) : nil,
-                     media: media, received: bytes == 0 ? nil : bytes)
+                     media: media, received: bytes == 0 ? nil : bytes,
+                     albumMisses: missing == 0 ? nil : missing)
     }
 }

@@ -54,6 +54,9 @@ shot() {
   if [ "$flag" = "-GalleryProbe" ] || [ "$flag" = "-GalleryDarkProbe" ] || [ "$flag" = "-GalleryPagesProbe" ]; then
     marker="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents/gallery-ready"
     rm -f "$marker"
+  elif [ "$flag" = "-LinkBatchProbe" ]; then
+    marker="$(xcrun simctl get_app_container "$device" "$bundle" data)/Documents/batch-ready"
+    rm -f "$marker"
   elif [ "$flag" = "-LogDetailProbe" ] || [ "$flag" = "-TaskLogProbe" ]; then
     marker="$data/Documents/log-detail-ready"
     rm -f "$marker" "$data/Documents/openLogEvent"
@@ -96,7 +99,7 @@ shot() {
   # Wait out the native tab and navigation transitions on loaded runners.
   case "$flag" in
     -LogsProbe|-LogDetailProbe|-QueuePauseProbe|-ConfigProbe|-PrefsProbe|-StorageProbe|-PhotoProbe) sleep 7 ;;
-    -MixedProbe|-PreviewProbe) sleep 6 ;;
+    -MixedProbe|-PreviewProbe|-LinkBatchProbe|-ClipboardBatchProbe|-QueueFilterProbe) sleep 6 ;;
   esac
   if [ "$device" = "$DUO" ]; then
     if [ "$flag" = "-GalleryProbe" ]; then sleep 4; fi
@@ -203,6 +206,8 @@ for t in $(seq 1 48); do if [ -f "$data/Documents/activity-test.txt" ]; then bre
 cat "$data/Documents/activity-test.txt" | tee -a out/Build.txt
 grep -q '^PASS: native Live Activity views' out/Build.txt
 grep -q 'Live Activity icons resolved as SF Symbols' out/Build.txt
+grep -q 'PASS: active image, stable parallel focus' out/Build.txt
+grep -q 'PASS: bounded ActivityKit thumbnail' out/Build.txt
 cp "$data/Documents/ActivityLight.png" "$data/Documents/ActivityDark.png" out/
 shot "$PHONE" zh-Hans light -URLProbe Tide
 for t in $(seq 1 90); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done

@@ -254,10 +254,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         guard !assets.isEmpty else{return []}
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
         let plans=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total,traceID:post.id)}
-        return enqueuePrepared(plans,title:post.title,liveIntent:liveIntent)
+        return enqueuePrepared(plans,title:post.title,liveIntent:liveIntent,coverPost:post)
     }
     /// One handoff, registration check and Live Activity for a mixed batch.
-    func enqueuePrepared(_ plans:[Transfer],title:String,liveIntent:Bool=false)->[UUID] {
+    func enqueuePrepared(_ plans:[Transfer],title:String,liveIntent:Bool=false,coverPost:Post?=nil)->[UUID] {
         guard !plans.isEmpty else{return []}
         #if MAIN_APP
         let startup=DownloadHandoff()
@@ -279,7 +279,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         confirmSubmission(new)
         #if MAIN_APP
         ContinuedDownloads.shared.track(new)
-        liveDownloads.start(title,intent:liveIntent)
+        liveDownloads.start(title,intent:liveIntent,post:coverPost,submitted:new)
         #endif
         return new.map(\.id)
     }
