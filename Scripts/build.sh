@@ -20,9 +20,13 @@ app=Path('build/Payload/Tide.app')
 assert (app/'LICENSE.md').read_bytes()==Path('LICENSE.md').read_bytes()
 checks=[]
 identity='app.raysec.tide'
-for entitlements in ('Tide', 'Share'):
- e=plistlib.loads(Path('Generated',entitlements+'.entitlements').read_bytes())
- assert e['com.apple.security.application-groups']==['group.'+identity]
+project=Path("Tide.xcodeproj/project.pbxproj").read_text()
+for name in ('Tide','TideShare'):
+ file=Path('Entitlements',name+'.entitlements')
+ assert project.count(str(file))>=2, 'Missing Debug/Release entitlement settings for '+name
+ assert plistlib.loads(file.read_bytes())=={'com.apple.security.application-groups':['group.'+identity]}
+assert ('static let group="group.'+identity+'"') in Path('Shared/Transfers.swift').read_text()
+checks.append('App Group: group.'+identity+' (Tide + TideShare)')
 for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'PlugIns/TideActivity.appex','.activity')]:
  p=plistlib.loads((target/'Info.plist').read_bytes())
  assert p['CFBundleIdentifier']==identity+suffix

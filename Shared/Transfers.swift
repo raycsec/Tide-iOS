@@ -250,10 +250,11 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         waitingNotices[item.id]=code ?? 0
         DiagnosticLog.record(.waiting,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:code,elapsedMS:item.elapsedMS,trace:item.traceID,fields:item.traceFields)
     }
-    func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int,liveIntent:Bool=false)->[UUID] {
+    func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int,liveIntent:Bool=false,forward:(@MainActor (ShareSubmission)->[UUID])?=nil)->[UUID] {
         guard !assets.isEmpty else{return []}
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
         let plans=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total,traceID:post.id)}
+        if let forward {return forward(ShareSubmission(items:plans,title:post.title,cover:post))}
         return enqueuePrepared(plans,title:post.title,liveIntent:liveIntent,coverPost:post)
     }
     /// One handoff, registration check and Live Activity for a mixed batch.

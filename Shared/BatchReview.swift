@@ -7,6 +7,7 @@ struct BatchReview:View {
     @ObservedObject var session:LinkBatchSession
     let center:Transfers
     let close:()->Void
+    @Environment(\.shareSubmission) private var shareSubmission
     let onSubmit:([UUID])->Void
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var detail:BatchLink?
@@ -91,14 +92,14 @@ struct BatchReview:View {
                 titleVisibility:.visible,presenting:confirmation
             ){ plan in
                 if plan.duplicates.isEmpty {
-                    Button("仅保存到下载"){commit(plan,keep:true)}
+                    Button(ShareAccess.localAction){commit(plan,keep:true)}
                 }else{
                     Button(plan.newCount==0 ? tr("跳过全部"):fmt("仅下载非重复项（%ld）",plan.newCount)){commit(plan,keep:false)}
                     Button(fmt("保留重复项并下载全部（%ld）",plan.tasks.count)){commit(plan,keep:true)}
                 }
                 Button("取消",role:.cancel){}
             } message:{plan in
-                if plan.needsPermission {Text("本次仅保存到拾流，可稍后存入相册。")}
+                if plan.needsPermission {Text(ShareAccess.localNotice)}
             }
     }
 
@@ -358,7 +359,7 @@ struct BatchReview:View {
         let indexes=Set(tasks.compactMap{$0.linkNumber.map{$0-1}})
         let title=indexes.count>1 ? fmt("%ld 个作品",indexes.count):tasks[0].title
         let lead=tasks[0].linkNumber.flatMap{n in board.rows.first{$0.id==n-1}?.post}
-        let result=center.enqueuePrepared(tasks,title:title,coverPost:lead)
+        let result=shareSubmission?(ShareSubmission(items:tasks,title:title,cover:lead)) ?? center.enqueuePrepared(tasks,title:title,coverPost:lead)
         session.submitted(indexes)
         finish(result)
     }

@@ -9,7 +9,7 @@ settings:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     MARKETING_VERSION: "1.8.0"
-    CURRENT_PROJECT_VERSION: "46"
+    CURRENT_PROJECT_VERSION: "47"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -29,6 +29,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.raysec.tide
+        CODE_SIGN_ENTITLEMENTS: Entitlements/Tide.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MAIN_APP $(TIDE_TEST_CONDITIONS)"
     info:
@@ -54,10 +55,6 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: app.raysec.tide
             CFBundleURLSchemes: [tide]
-    entitlements:
-      path: Generated/Tide.entitlements
-      properties:
-        com.apple.security.application-groups: [group.app.raysec.tide]
     dependencies:
       - target: TideActivity
         embed: true
@@ -84,10 +81,11 @@ targets:
   TideShare:
     type: app-extension
     platform: iOS
-    sources: [Share, Shared, Resources]
+    sources: [Share, Shared, Resources, App/TransferReadout.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.raysec.tide.share
+        CODE_SIGN_ENTITLEMENTS: Entitlements/TideShare.entitlements
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
     info:
@@ -105,10 +103,6 @@ targets:
             NSExtensionActivationRule:
               NSExtensionActivationSupportsText: true
               NSExtensionActivationSupportsWebURLWithMaxCount: 2147483647
-    entitlements:
-      path: Generated/Share.entitlements
-      properties:
-        com.apple.security.application-groups: [group.app.raysec.tide]
   TideViewerTests:
     type: bundle.ui-testing
     platform: iOS

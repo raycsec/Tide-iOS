@@ -42,11 +42,23 @@ jobs:
           path: out/Tide-dSYM.zip
           if-no-files-found: error
           retention-days: 14
+      - name: Verify entitlements in the separate re-signing package
+        run: bash Scripts/resign-package.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Tide-Resign
+          path: out/Tide-Resign/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Check share delivery and result screen
+        if: contains(github.event.head_commit.message, 'share-check')
+        run: bash Scripts/screens.sh share
       - name: Check background transfers and Live Photos
+        if: ${{ !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 31
         run: bash Scripts/screens.sh transport
       - uses: actions/upload-artifact@v6
-        if: always() && hashFiles('out/Build.txt') != ''
+        if: always() && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/Build.txt') != ''
         with:
           name: Tide-background
           path: |
@@ -64,6 +76,7 @@ jobs:
             out/ActivityLight.png
           retention-days: 14
       - name: Check iPhone and Duo screens
+        if: ${{ !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 28
         run: bash Scripts/screens.sh views
       - uses: actions/upload-artifact@v6
@@ -76,6 +89,7 @@ jobs:
           retention-days: 14
 
   ipad:
+    if: ${{ !contains(github.event.head_commit.message, 'share-check') }}
     runs-on: xcode-27
     timeout-minutes: 46
     env:

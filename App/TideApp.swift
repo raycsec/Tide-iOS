@@ -3,9 +3,11 @@ import UIKit
 import ActivityKit
 import AppIntents
 import Combine
+import UserNotifications
 
 final class Lifecycle:NSObject,UIApplicationDelegate {
     func application(_ application:UIApplication,didFinishLaunchingWithOptions launchOptions:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool {
+        UNUserNotificationCenter.current().delegate=ShareReceiver.shared
         ProcessingWindow.shared.register()
         ContinuedDownloads.shared.register()
         Transfers.shared.warmForegroundSession()
@@ -33,14 +35,24 @@ final class Lifecycle:NSObject,UIApplicationDelegate {
 struct TideApp:App {
     @UIApplicationDelegateAdaptor(Lifecycle.self) var delegate
     @AppStorage("theme",store:Space.defaults) var theme=0
+    private var appContent:some View {
+        Root().tint(.tide).preferredColorScheme(theme==0 ? nil:theme==1 ? .light:.dark)
+    }
     var body:some Scene {
         WindowGroup {
-            Root().tint(.tide).preferredColorScheme(theme==0 ? nil:theme==1 ? .light:.dark)
+            #if DEBUG && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains(where:{["-ShareProbe","-ShareBatchProbe"].contains($0)}) {
+                ShareProbe()
+            } else {appContent}
+            #else
+            appContent
+            #endif
         }
     }
 }
 @MainActor final class Incoming:ObservableObject {
     static let shared=Incoming()
+    @Published var shareRequests=[ShareDelivery]()
     @Published var links:ShareLinks?
     @Published var recentBatch:LinkBatchSession?
 }
@@ -127,6 +139,9 @@ struct Root:View {
         }
         .onOpenURL {url in
             if permissionsReady {route(url)} else {deferredLink=url}
+        }
+        .onChange(of:incoming.shareRequests.map(\.id)){_,_ in
+            if permissionsReady && phase == .active {_=acceptShareRequests()}
         }
         .onReceive(incoming.$links){input in
             guard let input else{return}
@@ -419,9 +434,20 @@ struct Root:View {
             if UIApplication.shared.applicationState == .active {resumeForeground()}
         }
     }
+    private func acceptShareRequests()->Bool {
+        guard !incoming.shareRequests.isEmpty else{return false}
+        let requests=incoming.shareRequests
+        incoming.shareRequests.removeAll()
+        clipTask?.cancel();lookup?.cancel();busy=false
+        selected=nil;review?.stop();review=nil;tab=1
+        for packet in requests {Self.acceptShare(packet,center:center)}
+        history=HistoryItem.load()
+        return true
+    }
     private func resumeForeground(){
         WebSessions.shared.begin()
         Task{await DiagnosticLog.maintain()}
+        if acceptShareRequests(){return}
         center.reload()
         history=HistoryItem.load()
         if let input=deferredInput {

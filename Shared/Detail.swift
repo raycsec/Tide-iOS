@@ -30,6 +30,7 @@ struct Detail:View {
     var historyPending=false
     var historyError=""
     var onRefresh:((Post)->Void)?
+    @Environment(\.shareSubmission) private var shareSubmission
     var onSubmit:([UUID])->Void
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -477,7 +478,7 @@ struct Detail:View {
             titleVisibility:.visible,presenting:pending
         ){ request in
             if request.batch.duplicates.isEmpty {
-                Button("仅保存到下载"){commit(request,keepDuplicates:true)}
+                Button(ShareAccess.localAction){commit(request,keepDuplicates:true)}
             } else {
                 Button(request.batch.newCount==0 ? tr("跳过全部"):fmt("仅下载非重复项（%ld）",request.batch.newCount)){
                     commit(request,keepDuplicates:false)
@@ -488,7 +489,7 @@ struct Detail:View {
             }
             Button("取消",role:.cancel){RequestTrace.action("download.cancel_confirmation",trace:post.id)}
         } message:{request in
-            if request.needsLocalConsent {Text("本次仅保存到拾流，可稍后存入相册。")}
+            if request.needsLocalConsent {Text(ShareAccess.localNotice)}
         }
     }
     func submit(){
@@ -562,7 +563,7 @@ struct Detail:View {
             notice=tr("任务已在下载列表中")+(request.caption == nil ? "":" · "+tr("文案已复制"))
             return
         }
-        onSubmit(center.enqueue(waiting,post:request.post,album:request.toAlbum,retries:request.retries))
+        onSubmit(center.enqueue(waiting,post:request.post,album:request.toAlbum,retries:request.retries,forward:shareSubmission))
     }
     func withAudio(_ v:Resource)->Resource {
         var copy=v

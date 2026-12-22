@@ -2,6 +2,10 @@
 
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
+## 分享面板
+
+共享容器可用时，分享窗口把任务交给系统后台会话后关闭。通知可用时，轻点通知即可查看进度。没有共享容器时，轻点本机通知在拾流中启动所选任务。此时通知的本地数据包含媒体地址和选择，不包含登录凭据或请求头。通知不可用时才在窗口内显示缩略图、进度和保存结果，传输期间需要保持打开。相册写入失败后可就地重试或分享成品，独立音轨等原件收在更多菜单。主应用和扩展的签名状态请参阅 [App 群组说明](Entitlements/README.md)。
+
 ## 下载实时活动
 
 - 下载时，左侧显示当前图片、实况照片的静态图或视频封面。已在传输的项目优先，同一项继续传输时保持画面稳定。完成、部分完成和失败都恢复解析时的作品封面，包括传输尚未开始就失败的情况。批量下载使用首篇入队作品的封面。
@@ -264,6 +268,6 @@ python Scripts/diagnose.py first.zip second.zip --batch BATCH_ID --link-index 2 
 
 GitHub Actions 使用 `xcode-27` 运行器完成解析测试、iPhone Release 编译、未签名打包和模拟器检查。构建产物包括 `Tide.ipa` 和 `Build.txt`。本地构建可在有 Xcode 27 和 XcodeGen 的 Mac 执行 `bash Scripts/build.sh`。工程由 `project.yml` 生成，图标使用 Core Graphics 绘制。
 
-IPA 需要另行签名后安装。主应用和两个扩展均需有效签名，且扩展的 Bundle ID 以主应用的 ID 加点号为前缀。保留 WidgetKit 扩展以显示实时活动。分享扩展和主应用都要配置同一个 App Group，默认值为 `group.app.raysec.tide`。更换标识符时同步修改 `project.yml` 和 `Shared/Transfers.swift` 中的组名。没有共享容器时，分享面板会退回到前台下载，需要保持打开。若签名工具移除了扩展，对应入口和实时活动将不可用。
+IPA 需要另行签名后安装。主应用和两个扩展均需有效签名，且扩展的 Bundle ID 以主应用的 ID 加点号为前缀。保留 WidgetKit 扩展以显示实时活动。分享扩展和主应用都要配置同一个 App Group，默认值为 `group.app.raysec.tide`。权限声明位于 [Entitlements](Entitlements/README.md)。构建产物 `Tide-Resign` 附带重签用 IPA、两份声明和同内容的 plist。临时签名只携带声明，设备仍需有效授权。没有共享容器时，分享面板会退回到前台下载，需要保持打开。若签名工具移除了扩展，对应入口和实时活动将不可用。
 
 下载原件和进度记录存放在应用沙盒或共享容器中，可在下载记录菜单中导出或删除。网页登录由系统 WebKit 处理，完成后把所选平台的会话同步到主应用的 HTTP Cookie 存储，不向开发者或构建服务上传登录信息。

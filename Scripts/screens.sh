@@ -188,6 +188,15 @@ if [ "$mode" != "pad" ]; then
 fi
 boot "$deviceID"
 install "$deviceID"
+if [ "$mode" = "share" ]; then
+  data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
+  shot "$PHONE" zh-Hans dark -ShareProbe ShareResult
+  grep -q PASS "$data/Documents/share-ready"
+  shot "$PHONE" zh-Hans light -ShareBatchProbe ShareBatch
+  echo "PASS: selection handoff, session ownership, file rejection, share results" | tee -a out/Build.txt
+  xcrun simctl shutdown "$PHONE" || true
+  exit 0
+fi
 if [ "$mode" = "pad" ]; then
   shot "$deviceID" zh-Hans dark -HomeProbe PadHome
   shot "$deviceID" zh-Hans dark -MixedProbe PadPreview

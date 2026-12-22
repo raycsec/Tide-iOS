@@ -1,6 +1,7 @@
 import SwiftUI
 import ActivityKit
 import Photos
+import UserNotifications
 
 /// The foreground scene and a foreground clipboard intent can launch together.
 /// Use one system request. The OS stores the choice, including a denial.
@@ -8,6 +9,13 @@ import Photos
     private static var pending:Task<Void,Never>?
 
     static func request()async {
+        #if !targetEnvironment(simulator)
+        let center=UNUserNotificationCenter.current()
+        let status=await center.notificationSettings()
+        if status.authorizationStatus == .notDetermined {
+            _=try? await center.requestAuthorization(options:[.alert])
+        }
+        #endif
         if let pending {await pending.value;return}
         guard PHPhotoLibrary.authorizationStatus(for:.readWrite) == .notDetermined else{return}
         let task=Task { @MainActor in
@@ -34,6 +42,8 @@ struct PermissionsView:View {
     @State private var add=PHPhotoLibrary.authorizationStatus(for:.addOnly)
     @State private var allowed=ActivityAuthorizationInfo().areActivitiesEnabled
     @State private var refresh=UIApplication.shared.backgroundRefreshStatus
+    @State private var notices=false
+    @State private var lastShare=ShareAccess.lastVisit
     @State private var report=BackgroundStatus.latest()
     @State private var lowPower=ProcessInfo.processInfo.isLowPowerModeEnabled
     @ObservedObject private var continued=ContinuedDownloads.shared
@@ -53,6 +63,11 @@ struct PermissionsView:View {
         add=PHPhotoLibrary.authorizationStatus(for:.addOnly)
         allowed=ActivityAuthorizationInfo().areActivitiesEnabled
         refresh=UIApplication.shared.backgroundRefreshStatus
+        Task {
+            let settings=await UNUserNotificationCenter.current().notificationSettings()
+            notices=settings.authorizationStatus == .authorized && settings.alertSetting == .enabled
+        }
+        lastShare=ShareAccess.lastVisit
         report=BackgroundStatus.latest()
         lowPower=ProcessInfo.processInfo.isLowPowerModeEnabled
     }
@@ -82,6 +97,27 @@ struct PermissionsView:View {
                 Text("后台下载")
             } footer:{
                 Text("进度可能延后更新。请勿从多任务界面划掉拾流。")
+            }
+            Section {
+                LabeledContent("主应用共享容器",value:Space.shared == nil ? tr("不可用"):tr("可用"))
+                LabeledContent("交接通知",value:notices ? tr("已开启"):tr("已关闭"))
+                if let lastShare {
+                    LabeledContent("分享扩展上次访问") {
+                        Text(lastShare,format:.dateTime.month().day().hour().minute())
+                    }
+                }
+                LabeledContent("App 群组") {
+                    Text(verbatim:Space.group).font(.footnote.monospaced()).textSelection(.enabled)
+                }
+            } header:{Text("分享扩展")} footer:{
+                if Space.shared == nil {
+                    if notices {Text("轻点分享通知，在拾流中开始后台下载。")}
+                    else {Text("开启通知可交给拾流下载。关闭时在分享窗口保存。")}
+                } else if lastShare == nil {
+                    Text("从其他应用分享链接后，可在这里查看扩展访问时间。")
+                } else {
+                    Text("主应用和分享扩展需使用同一 App 群组。")
+                }
             }
             Section {
                 Button {
