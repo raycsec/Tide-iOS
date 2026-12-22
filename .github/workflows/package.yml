@@ -1,0 +1,57 @@
+name: Package a built Tide IPA
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Successful iPhone build step on main (Actions run ID)
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  resign:
+    runs-on: macos-26
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify source of the unsigned artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.build }}
+        run: |
+          set -eo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/source.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.head_repository.full_name==$repo and .event=="push" and .head_branch=="main" and .path==".github/workflows/ios.yml"' "$RUNNER_TEMP/source.json"
+      - uses: actions/download-artifact@v7
+        with:
+          name: Tide-unsigned
+          run-id: ${{ inputs.build }}
+          github-token: ${{ github.token }}
+          path: input
+      - name: Verify identifiers and prepare re-signing copy
+        run: |
+          set -eo pipefail
+          mkdir -p build out
+          /usr/bin/ditto -xk input/Tide.ipa build
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          root=Path("build/Payload/Tide.app")
+          for name,suffix in [("Tide",""),("TideShare",".share"),("TideActivity",".activity")]:
+              base=root/"PlugIns"/(name+".appex") if suffix else root
+              info=plistlib.loads((base/"Info.plist").read_bytes())
+              assert info['CFBundleIdentifier']=='app.raysec.tide'+suffix
+              assert info['CFBundleExecutable']==name
+              assert not (base/"embedded.mobileprovision").exists()
+          PY
+          bash Scripts/resign-package.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Tide-Resign
+          path: out/Tide-Resign/
+          if-no-files-found: error
+          retention-days: 14
