@@ -31,7 +31,7 @@ extension Transfer {
 
 @MainActor final class DownloadNotifications {
     private var results = DownloadResults()
-    private var pending = [UUID: (session: String, focus: UUID, task: Task<Void, Never>)]()
+    private var pending = [UUID: (session: String, focus: UUID?, task: Task<Void, Never>)]()
 
     // A stop or error can be deleted before its last sibling settles. Retain
     // only the result UUID, never a deleted title, transfer ID or outcome.
@@ -55,7 +55,10 @@ extension Transfer {
         var batches = Set<UUID>()
         for id in ids {
             guard let row = center.transfer(id) else { continue }
-            if let delivery = pending[row.resultBatch], delivery.focus == id { delivery.task.cancel() }
+            if let delivery = pending[row.resultBatch] {
+                if (row.resultOutcome?.priority ?? 0) > 1 { pending[row.resultBatch]?.focus = nil }
+                else if delivery.focus == id { delivery.task.cancel() }
+            }
             if results.discardProblem(id, in: row.resultBatch) { batches.insert(row.resultBatch) }
         }
         guard !batches.isEmpty else { return }
@@ -74,6 +77,23 @@ extension Transfer {
         // been running before the deletion and needs the current value.
         return Self.load().contains(batch)
         #endif
+    }
+
+    // A problem disappeared while waiting for authorization settings. Only
+    // this narrow case needs to inspect the surviving rows again.
+    private static func remainingError(_ batch: UUID, in center: Transfers) -> DownloadResults.Notice? {
+        let rows = center.rows
+        guard let first = rows.first(where: { $0.resultBatch == batch && ($0.resultOutcome?.priority ?? 0) > 1 }),
+              let outcome = first.resultOutcome else { return nil }
+        var visible = DownloadResults()
+        visible.begin(first.id, in: batch)
+        for row in rows where row.id != first.id && row.resultBatch == batch {
+            guard let value = row.resultOutcome else { return nil }
+            visible.restore(row.id, in: batch, as: value)
+        }
+        return visible.finish(first.id, in: batch, as: outcome) { id in
+            center.transfer(id).map { ($0.title, $0.responseIssueCode) }
+        }
     }
 
     /// Assign before the first start() persists the row. A closed batch's
@@ -132,8 +152,13 @@ extension Transfer {
             let system = UNUserNotificationCenter.current()
             let settings = await system.notificationSettings()
             guard !Task.isCancelled, settings.authorizationStatus == .authorized, settings.alertSetting == .enabled else { return }
+            var result = notice
+            if self?.pending[notice.batch]?.focus == nil {
+                guard let center, let current = Self.remainingError(notice.batch, in: center) else { return }
+                result = current
+            }
             do {
-                try await system.add(notice.request)
+                try await system.add(result.request)
             } catch {
                 DiagnosticLog.record(.operationError, code: (error as NSError).code,
                                      fields: ["operation": "notification.result"])

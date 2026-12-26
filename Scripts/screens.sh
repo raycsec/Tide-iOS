@@ -284,6 +284,7 @@ if [ "$mode" = "share" ]; then
   xcrun simctl shutdown "$PHONE" || true
   exit 0
 fi
+rm -f "$data/Documents/res.txt"
 shot "$PHONE" zh-Hans light -URLProbe Tide
 for t in $(seq 1 90); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
 if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
