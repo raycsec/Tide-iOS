@@ -60,10 +60,12 @@ final class HistoryDatabase {
         let db = try SQL(file, create: stamp == nil)
         let version = try db.int("PRAGMA user_version")
         guard version == 1 || (version == 0 && marker == nil) else { throw Failure.invalid }
+        let importing = version == 0 && Stamp(HistoryItem.legacyPath) != nil
+        let progress: (() -> Int64)? = importing ? { Stamp(Self.journal)?.bytes ?? 0 } : nil
         if version == 0 {
             guard try db.int("SELECT count(*) FROM sqlite_master") == 0 ||
                     db.int("PRAGMA user_version") == 1 else { throw Failure.invalid }
-            try db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            try db.configureVacuum(importProgress: progress)
         }
         guard try db.first("PRAGMA journal_mode=WAL") == "wal" else { throw Failure.invalid }
         try db.execute("""
@@ -74,11 +76,11 @@ final class HistoryDatabase {
         if version == 0 {
             // A second process can finish an import while this process is
             // waiting for the writer. Recheck under the transaction lock.
-            try db.transaction {
+            try db.transaction(importProgress: progress) {
                 if try db.int("PRAGMA user_version") == 0 { try Self.install(db) }
             }
             // Reclaim the initial bulk journal as soon as readers permit.
-            try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            try db.checkpoint()
         }
         guard try db.int("PRAGMA user_version") == 1,
               let id = try db.first("SELECT id FROM meta"), UUID(uuidString: id) != nil,
@@ -236,7 +238,7 @@ final class HistoryDatabase {
         // A stalled reader can prevent automatic checkpoints indefinitely.
         // Do not keep appending a full journal while waiting for that reader.
         if (Stamp(Self.journal)?.bytes ?? 0) > 16 * Self.mib {
-            try sql.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            try sql.checkpoint()
             if (Stamp(Self.journal)?.bytes ?? 0) > 16 * Self.mib { throw Failure.full }
         }
         if !removing { try ensureSpace() }

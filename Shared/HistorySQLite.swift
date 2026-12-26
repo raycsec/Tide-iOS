@@ -161,8 +161,57 @@ final class HistorySQLite {
         return output
     }
 
-    func transaction<T>(write: Bool = true, _ body: () throws -> T) throws -> T {
-        try execute(write ? "BEGIN IMMEDIATE" : "BEGIN")
+    /// Another process may already be importing the old library. Wait only
+    /// while acquiring the writer, never replay the transaction body. Keep
+    /// SQLite's normal short timeout per attempt so cancellation is observed.
+    private func acquire(_ command: String, progress: (() -> Int64)?) throws {
+        guard let journalBytes = progress else { return try execute(command) }
+        let absolute = ContinuousClock.now + .seconds(22)
+        var idle = ContinuousClock.now + .seconds(8)
+        var previous = journalBytes()
+        var attempts = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                try execute(command)
+                return
+            } catch Failure.sqlite(let code) where code & 255 == SQLITE_BUSY {
+                let now = ContinuousClock.now
+                let size = journalBytes()
+                if size > previous { previous = size; idle = now + .seconds(8) }
+                attempts += 1
+                guard now < absolute, now < idle, attempts < 15 else { throw Failure.sqlite(code) }
+            }
+        }
+    }
+
+    func configureVacuum(importProgress: (() -> Int64)?) throws {
+        guard try int("PRAGMA auto_vacuum") != 2 else { return }
+        try acquire("PRAGMA auto_vacuum=INCREMENTAL", progress: importProgress)
+    }
+
+    /// A competing checkpointer bypasses the busy handler and reports -1
+    /// frame counts. Give that specific race a short grace period. An actual
+    /// reader holding the journal must still trigger the normal WAL limit.
+    func checkpoint() throws {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while true {
+            var competing = false
+            try rows("PRAGMA wal_checkpoint(TRUNCATE)") { row in
+                let busy = try row.int(0), frames = try row.int(1)
+                competing = busy != 0 && frames < 0
+                return false
+            }
+            guard competing, ContinuousClock.now < deadline else { return }
+            try Task.checkCancellation()
+            sqlite3_sleep(25)
+        }
+    }
+
+    func transaction<T>(write: Bool = true, importProgress: (() -> Int64)? = nil,
+                        _ body: () throws -> T) throws -> T {
+        if write { try acquire("BEGIN IMMEDIATE", progress: importProgress) }
+        else { try execute("BEGIN") }
         do {
             let value = try body()
             try execute("COMMIT")

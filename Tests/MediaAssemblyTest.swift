@@ -118,6 +118,22 @@ enum SizeHeader { static func condition(for value: String) -> String? { nil } }
         try MediaAssembly.validate([still,movie], maximum: 6)
         do { try MediaAssembly.validate([still,movie], maximum: 5); preconditionFailure("aggregate") }
         catch Failure.tooLarge {}
+
+        // Reuse exactly the same URL without a run-loop turn. A former
+        // nonzero length must never authorize an empty replacement either.
+        try new.write(to: pair.stagedMovie)
+        let valid = try StreamOutput.length(pair.stagedMovie)
+        precondition(valid == 3)
+        try Data().write(to: pair.stagedMovie)
+        do {
+            try StreamOutput.install(pair.stagedMovie, at: movie)
+            preconditionFailure("stale size allowed empty replacement")
+        } catch CocoaError.fileReadCorruptFile {}
+        precondition((try? Data(contentsOf: movie)) == new)
+        try Data([8,9]).write(to: pair.stagedMovie)
+        let replacement = try StreamOutput.length(pair.stagedMovie)
+        precondition(replacement == 2)
+        pair.discard()
     }
 
     private static func writing(_ root: URL) async throws {

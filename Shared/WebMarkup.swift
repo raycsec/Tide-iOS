@@ -44,7 +44,11 @@ enum PageText {
         return result + text.substring(from: offset)
     }
 
-    private static let captionTag = try! NSRegularExpression(pattern: #"<(/?)([a-zA-Z][a-zA-Z0-9:_-]{0,95})\b[^<>]*>"#)
+    private static let captionTag = try! NSRegularExpression(pattern: #"<(/?)([a-zA-Z][a-zA-Z0-9:_-]{0,95})\b(?:[^<>"']++|"[^"]*"|'[^']*')*>"#)
+    // JSON-LD and embedded HTML can end inside an attribute at the byte cap.
+    // Recognize an actual tag and assignment, never a lone comparison sign.
+    private static let cutAttribute = try! NSRegularExpression(
+        pattern: #"<[a-zA-Z][\w:-]{0,95}\s++[^<>=]++=(?:[^<>"']++|"[^"]*"|'[^']*')*(?:"[^"]*|'[^']*)?\z"#)
     private static let excluded: Set<String> = ["script","style","nav","aside","form","noscript","footer","button","textarea","template"]
     private static let breaks: Set<String> = ["p","div","br","li","tr","blockquote","h1","h2","h3","h4","h5","h6"]
 
@@ -68,18 +72,61 @@ enum PageText {
         return end.utf16Offset(in: html)
     }
 
+    // Only extend sufficiently specific excerpts. A repeated title by
+    // itself is not evidence that two articles describe the same story.
+    static func continuation(_ input: Body, of prior: Post, excerpt: Bool) -> Body? {
+        var body = input
+        guard !prior.text.isEmpty else { return body }
+        guard prior.site == .web, prior.captionLimited == true || excerpt else { return nil }
+        func normalized(_ value: String) -> String {
+            var out = "", space = false
+            out.reserveCapacity(value.utf8.count)
+            for scalar in value.unicodeScalars {
+                if scalar.properties.isWhitespace { space = !out.isEmpty; continue }
+                if space { out.append(" "); space = false }
+                out.unicodeScalars.append(scalar)
+            }
+            return out
+        }
+        var prefix = normalized(prior.text)
+        if excerpt {
+            if prefix.hasSuffix("…") { prefix.removeLast() }
+            else if prefix.hasSuffix("...") { prefix.removeLast(3) }
+            prefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let title = prior.generatedTitle == true ? "" : normalized(prior.title)
+        let evidence = prefix.dropFirst(!title.isEmpty && prefix.hasPrefix(title) ? title.count : 0)
+        guard evidence.unicodeScalars.lazy.filter({ CharacterSet.alphanumerics.contains($0) }).prefix(12).count == 12 else { return nil }
+        // Some pages repeat the exact headline as their first heading.
+        // Match the remaining body against the independent excerpt.
+        if !title.isEmpty, !prefix.hasPrefix(title),
+           let lineEnd = body.text.firstIndex(where: \.isNewline),
+           normalized(String(body.text[..<lineEnd])) == title {
+            body = .init(String(body.text[lineEnd...]), limited: body.limited)
+        }
+        let next = normalized(body.text)
+        guard next.hasPrefix(prefix),
+              next.dropFirst(prefix.count).unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { return nil }
+        return body
+    }
+
     static func html(_ raw: String) -> String { article(raw).text }
 
     static func article(_ raw: String, limited: Bool = false) -> Body {
         let source = limit(raw, bytes: 3 * WebLimits.captionBytes)
         var clipped = limited || raw.utf8.count > 3 * WebLimits.captionBytes
         let text = source as NSString
+        var end = text.length
+        if raw.utf8.count > 3 * WebLimits.captionBytes,
+           let open = cutAttribute.firstMatch(in: source, range: NSRange(location: 0, length: end)) {
+            end = open.range.location
+        }
         var content = "", offset = 0, hidden: String?, nested = 0, count = 0
         // One pass, including malformed documents with no closing script.
-        captionTag.enumerateMatches(in: source, range: NSRange(location: 0, length: text.length)) { match, _, stop in
+        captionTag.enumerateMatches(in: source, range: NSRange(location: 0, length: end)) { match, _, stop in
             guard let match, count < WebLimits.markupMatches, !Task.isCancelled else {
                 clipped = true
-                offset = text.length
+                offset = end
                 stop.pointee = true
                 return
             }
@@ -98,7 +145,7 @@ enum PageText {
             }
             offset = NSMaxRange(match.range)
         }
-        if hidden == nil { content += text.substring(from: offset) }
+        if hidden == nil { content += text.substring(with: NSRange(location: offset, length: end - offset)) }
         let lines = entities(content).split(whereSeparator: \.isNewline).compactMap { raw -> String? in
             let line = raw.trimmingCharacters(in: .whitespaces)
             return line.isEmpty ? nil : line
@@ -146,6 +193,158 @@ private struct HTMLTag {
     }
 }
 
+/// Select an article as a unit. A title from one graph node must never
+/// be combined with an author, body or media from a sibling article.
+private struct SchemaArticle {
+    struct Match {
+        var row: Object
+        let base: URL
+        let rank, depth: Int
+    }
+    var best: Match?
+    private var tie = false
+    var chosen: Match? { tie ? nil : best }
+
+    static func labels(_ row: Object) -> Set<String> {
+        let types = (row["@type"] as? [String]) ?? [row.str("@type")]
+        return Set(types.prefix(16).map { $0.split(separator: "/").last?.lowercased() ?? "" })
+    }
+    static func isArticle(_ row: Object, _ labels: Set<String>) -> Bool {
+        if row["articleBody"] != nil { return true }
+        if !labels.isDisjoint(with: ["videoobject","imageobject","mediaobject"]) { return false }
+        return labels.contains { $0.contains("article") || $0.hasSuffix("posting") ||
+            ["blog","review","creativework","recipe","comment","answer","question"].contains($0) }
+    }
+
+    // Keep the query and fragment here. The media URL normalizer intentionally
+    // drops anchors, which can distinguish stories on a single page.
+    private static func rank(_ row: Object, base: URL, page: URL) -> Int {
+        let identifier = row.firstText("@id")
+        let raw = [row.firstText("url","mainEntityOfPage"),
+                   row.obj("mainEntityOfPage").firstText("@id","url"), identifier].first { !$0.isEmpty }
+        guard let raw else { return 1 }
+        func link(_ value: String) -> URL? {
+            guard value.utf8.count <= WebLimits.urlBytes,
+                  let url = URL(string: value.cleaned, relativeTo: base)?.absoluteURL,
+                  WebLink.isPublic(url), WebLink.sameOrigin(url, page),
+                  url.path == page.path, url.query == page.query else { return nil }
+            return url
+        }
+        guard let identity = link(raw) else { return 0 }
+        if let target = page.fragment, !target.isEmpty {
+            if let fragment = identity.fragment { return fragment == target ? 5 : 0 }
+            if !identifier.isEmpty, let id = link(identifier), let fragment = id.fragment {
+                return fragment == target ? 5 : 0
+            }
+            return 2
+        }
+        return identity.fragment == nil ? 4 : 2
+    }
+
+    // Resolve one local @id hop only. Do not fetch identifiers, recurse
+    // through graph references, or import unreferenced media.
+    private static func linkID(_ raw: Any?, base: URL) -> URL? {
+        let text = (raw as? Object)?.str("@id") ?? (raw as? String ?? "")
+        guard !text.isEmpty, text.utf8.count <= WebLimits.urlBytes,
+              let id = URL(string: text, relativeTo: base)?.absoluteURL, WebLink.isPublic(id) else { return nil }
+        return id
+    }
+
+    private static func linked(_ row: Object, in list: [Any], base: URL) -> Object {
+        let keys = ["author","image","primaryImageOfPage","video","associatedMedia"]
+        var pending = Set<URL>()
+        func reference(_ raw: Any) -> URL? {
+            guard (raw as? Object)?.count == 1 else { return nil }
+            return linkID(raw, base: base)
+        }
+        for key in keys {
+            guard let value = row[key] else { continue }
+            for item in ((value as? [Any]) ?? [value]).prefix(WebLimits.alternatives) {
+                if let id = reference(item) { pending.insert(id) }
+            }
+        }
+        guard !pending.isEmpty else { return row }
+        var matches = [URL: Object](), seen = Set<URL>()
+        for case let node as Object in list.prefix(WebLimits.media) {
+            if Task.isCancelled { break }
+            guard node["@type"] != nil, let id = linkID(node["@id"], base: base),
+                  pending.contains(id) else { continue }
+            // Two conflicting definitions do not identify a reliable owner.
+            guard seen.insert(id).inserted, !node.protectedMedia, !isArticle(node, labels(node))
+            else { matches[id] = nil; continue }
+            matches[id] = node
+        }
+        var result = row
+        for key in keys {
+            guard let value = row[key] else { continue }
+            func resolve(_ raw: Any) -> Any {
+                guard let id = reference(raw), let found = matches[id] else { return raw }
+                let types = labels(found)
+                let accepted: Set<String>
+                switch key {
+                case "author": accepted = ["person","organization"]
+                case "video": accepted = ["videoobject","mediaobject"]
+                case "associatedMedia": accepted = ["videoobject","imageobject","mediaobject"]
+                default: accepted = ["imageobject","mediaobject"]
+                }
+                guard !types.isDisjoint(with: accepted) else { return raw }
+                // A repeated reference cannot multiply a large media subtree.
+                matches[id] = nil
+                return found
+            }
+            if var values = value as? [Any] {
+                for index in values.indices.prefix(WebLimits.alternatives) { values[index] = resolve(values[index]) }
+                result[key] = values
+            } else { result[key] = resolve(value) }
+        }
+        return result
+    }
+
+
+    /// Collect only containers that can describe an article. The selected
+    /// article owns its descendants. Never promote a nested recommendation.
+    mutating func collect(_ root: Any, base: URL, page: URL, depth: Int = 0, preferred: URL? = nil) -> Bool {
+        guard depth < 12, !Task.isCancelled else { return false }
+        var found = false
+        if let list = root as? [Any] {
+            let previous = best?.rank ?? 0
+            var main: URL?
+            if page.fragment == nil {
+                for case let node as Object in list.prefix(WebLimits.media) {
+                    if Task.isCancelled { return true }
+                    guard let raw = node["mainEntity"], Self.labels(node).contains("webpage"),
+                          Self.rank(node, base: base, page: page) > 0 else { continue }
+                    if let id = Self.linkID(raw, base: base) { main = id; break }
+                }
+            }
+            for child in list.prefix(WebLimits.media) {
+                if Task.isCancelled { break }
+                if collect(child, base: base, page: page, depth: depth+1, preferred: main) { found = true }
+            }
+            if let match = chosen, match.rank > previous {
+                best?.row = Self.linked(match.row, in: list, base: base)
+            }
+        } else if let row = root as? Object {
+            if Self.isArticle(row, Self.labels(row)) {
+                var score = Self.rank(row, base: base, page: page)
+                guard score > 0 else { return true }
+                if let preferred, preferred == Self.linkID(row["@id"], base: base) { score = 5 }
+                if score > (best?.rank ?? 0) {
+                    best = Match(row: row, base: base, rank: score, depth: depth)
+                    tie = false
+                } else if score == best?.rank && score < 4 { tie = true }
+                return true
+            }
+            guard !row.protectedMedia else { return false }
+            for key in ["@graph","mainEntity","itemListElement","item","hasPart"] {
+                if let child = row[key], collect(child, base: base, page: page, depth: depth+1) { found = true }
+            }
+        }
+        return found
+    }
+}
+
+
 extension WebCatalog {
     private static let literal=try! NSRegularExpression(pattern:#"(?i)["'\x60]([^\s"'\x60<>]{1,4096}\.(?:jpe?g|gif|bmp|avif|webp|heif|heic|png|apng|svg|jxl|tiff?|mp4|m4v|webm|mov|mkv|m3u8|mpd|ogv|avi|3gp)(?:[?#][^"'\x60<>\s]{0,4096})?)["'\x60]"#)
     private static let background=try! NSRegularExpression(pattern:#"(?i)\burl\(\s*["']?([^"')\r\n]{1,8192}?)["']?\s*\)"#)
@@ -189,14 +388,28 @@ extension WebCatalog {
             if let u=WebLink.target(raw,at:base) {reference(u,origin:.script)}
         }
     }
+    mutating func schema(_ root: Any, at base: URL, includeText: Bool = true) {
+        var article = SchemaArticle()
+        if article.collect(root, base: base, page: base) {
+            loadArticle(article, includeText: includeText)
+        } else {
+            readSchema(root, at: base, includeText: includeText)
+        }
+    }
+
+    private mutating func loadArticle(_ selection: SchemaArticle, includeText: Bool) {
+        guard let match = selection.chosen else { return }
+        readSchema(match.row, at: match.base, depth: match.depth, includeText: includeText, selected: true)
+    }
+
     /// Only traverse content-bearing properties. Publisher logos,
     /// site navigation, related posts and player pages are not media.
-    mutating func schema(_ root: Any, at base: URL, depth: Int = 0,
-                         hint: Kind? = nil, includeText: Bool = true) {
+    private mutating func readSchema(_ root: Any, at base: URL, depth: Int = 0,
+                                    hint: Kind? = nil, includeText: Bool, selected: Bool = false) {
         guard depth < 12, !Task.isCancelled else { return }
         if let array = root as? [Any] {
             for value in array.prefix(WebLimits.media) {
-                schema(value, at: base, depth: depth + 1, hint: hint, includeText: includeText)
+                readSchema(value, at: base, depth: depth + 1, hint: hint, includeText: includeText)
             }
             return
         }
@@ -206,11 +419,9 @@ extension WebCatalog {
             return
         }
         guard let row = root as? Object else { return }
-        let types = (row["@type"] as? [String]) ?? [row.str("@type")]
-        let labels = Set(types.prefix(16).map { $0.split(separator: "/").last?.lowercased() ?? "" })
-        let article = labels.contains(where: { $0.contains("article") || $0.hasSuffix("posting") ||
-            ["blog","review","creativework","recipe","comment","answer","question"].contains($0) }) ||
-            row["articleBody"] != nil
+        let labels = SchemaArticle.labels(row)
+        let article = SchemaArticle.isArticle(row, labels)
+        guard !article || selected else { return }
         let format = row.firstText("encodingFormat","fileFormat").lowercased()
         let videoType = labels.contains("videoobject") || (labels.contains("mediaobject") && format.hasPrefix("video/"))
         let photoType = labels.contains("imageobject") || (labels.contains("mediaobject") && format.hasPrefix("image/"))
@@ -234,9 +445,17 @@ extension WebCatalog {
         guard !row.protectedMedia else { return }
         if photoType || videoType || hint != nil {
             let type: Kind = videoType ? .video : photoType ? .image : hint ?? .image
-            let thumbnails = (row["thumbnailUrl"] as? [String]) ?? [row.str("thumbnailUrl")]
-            let preview = thumbnails.prefix(WebLimits.alternatives).compactMap { WebLink.target($0, at: base) }
-            for url in preview { image([url], origin: .page) }
+            var preview: URL?
+            let thumbnails = row["thumbnailUrl"].map { ($0 as? [Any]) ?? [$0] } ?? []
+            for raw in thumbnails.prefix(WebLimits.alternatives) {
+                let entry = raw as? Object
+                guard !Task.isCancelled, entry?.protectedMedia != true,
+                      let value = raw as? String ?? entry?.firstText("contentUrl","url","@id"),
+                      let url = WebLink.target(value, at: base), WebLink.accepts(url, as: .image),
+                      !info.rejected.contains(url) else { continue }
+                if preview == nil { preview = url }
+                image([url], origin: .page)
+            }
             // Only contentUrl or a recognizable direct media URL. A
             // VideoObject's regular URL is often just the watch page.
             var group: String?
@@ -248,7 +467,7 @@ extension WebCatalog {
             }
             if let url = address(row) {
                 if type == .video {
-                    video(url, origin: .page, poster: preview.first, meta: row, type: format)
+                    video(url, origin: .page, poster: preview, meta: row, type: format)
                     group = videoGroup(for: url)
                 } else if !format.hasPrefix("video/") && !format.hasPrefix("audio/") {
                     image([url], origin: .page, w: row.num("width"), h: row.num("height"))
@@ -262,7 +481,7 @@ extension WebCatalog {
                     let variantType = variant.firstText("encodingFormat","fileFormat").lowercased()
                     guard variantType.hasPrefix("video/") || WebLink.stream(url, type: variantType) != nil ||
                           (variantType.isEmpty && WebLink.mediaKind(url) == .video) else { continue }
-                    video(url, origin: .page, group: group, poster: preview.first, meta: variant, type: variantType)
+                    video(url, origin: .page, group: group, poster: preview, meta: variant, type: variantType)
                     if group == nil { group = videoGroup(for: url) }
                 }
             }
@@ -270,7 +489,7 @@ extension WebCatalog {
         for key in ["@graph","mainEntity","associatedMedia","image","video","primaryImageOfPage","itemListElement","item","hasPart"] {
             guard let value = row[key] else { continue }
             let child: Kind? = key == "video" ? .video : (key == "image" || key == "primaryImageOfPage") ? .image : nil
-            schema(value, at: base, depth: depth + 1, hint: child, includeText: includeText && child == nil)
+            readSchema(value, at: base, depth: depth + 1, hint: child, includeText: includeText && !article && child == nil)
         }
     }
 
@@ -340,7 +559,7 @@ extension WebCatalog {
         var simple = depth == 0 && body.utf8.count <= WebLimits.captionBytes * 2
         var headingStart: Int?, headingEnd: Int?, proseStart: Int?, proseEnd: Int?
         // Iterate in document order. Treat script, style and title as raw text.
-        var catalog=self
+        var catalog=self, story=SchemaArticle()
         func saveOpenGraphVideo() {
             guard let url = openGraphVideo else { return }
             if WebLink.mediaKind(url) == .video || openGraphType.hasPrefix("video/") ||
@@ -375,7 +594,9 @@ extension WebCatalog {
                 } else {
                     let type = open["type"]?.lowercased() ?? ""
                     if type.contains("ld+json") || type == "application/json" {
-                        if let json = PageJSON.decode(raw) { catalog.schema(json, at: base, includeText: depth == 0) }
+                        if let json = PageJSON.decode(raw), !story.collect(json, base: base, page: document) {
+                            catalog.readSchema(json, at: base, includeText: depth == 0)
+                        }
                     } else { catalog.script(raw,base:base) }
                 }
                 openTag=nil
@@ -550,9 +771,14 @@ extension WebCatalog {
         }
         if let picture {catalog.image(picture.sorted{$0.1>$1.1}.map(\.0),origin:origin)}
         saveOpenGraphVideo()
+        catalog.loadArticle(story, includeText: depth == 0)
         if !catalog.structuredBody && !articleText.text.isEmpty {
-            catalog.post.replaceCaption(articleText)
-            catalog.info.captionIsExcerpt = false
+            let body = story.chosen == nil ? articleText :
+                PageText.continuation(articleText, of: catalog.post, excerpt: catalog.info.captionIsExcerpt)
+            if let body {
+                catalog.post.replaceCaption(body)
+                catalog.info.captionIsExcerpt = false
+            }
         }
         if simple, catalog.post.text.isEmpty,
            let a=headingStart,let b=headingEnd,let c=proseStart,let d=proseEnd,

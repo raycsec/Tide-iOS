@@ -72,7 +72,10 @@ enum Library {
             if fm.fileExists(atPath:working.path) {try fm.removeItem(at:working)}
         }) { allowance in
             defer {try? FileManager.default.removeItem(at:working)}
-            try await mergeTracks(input,audio:audio,working:working,allowance:allowance)
+            let limit=MediaAssembly.OutputLimit(file:working,maximum:allowance)
+            try await limit.observe {
+                try await mergeTracks(input,audio:audio,working:working,allowance:allowance)
+            }
             try Task.checkCancellation()
             try StreamOutput.install(working,at:out)
         }
@@ -95,8 +98,7 @@ enum Library {
         try Task.checkCancellation()
         guard let exporter=AVAssetExportSession(asset:c,presetName:AVAssetExportPresetPassthrough) else{throw Problem("原始轨道无法合并，可在下载中导出。")}
         exporter.fileLengthLimit=allowance
-        let limit=MediaAssembly.OutputLimit(file:working,maximum:allowance)
-        try await limit.observe {try await exporter.export(to:working,as:.mov)}
+        try await exporter.export(to:working,as:.mov)
         try MediaAssembly.validate([working],maximum:allowance)
         let written=AVURLAsset(url:working)
         let duration=try await written.load(.duration).seconds

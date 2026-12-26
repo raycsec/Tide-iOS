@@ -76,7 +76,17 @@ import CryptoKit
         let trailing = payload + Data([0x01])
         precondition(HistoryArchive.load(frame(archive, length: n, payload: trailing)) == nil)
         precondition(HistoryArchive.load(frame(archive, length: n, payload: payload.dropLast())) == nil)
-        print("PASS history corruption, exact lengths, nonzero offsets, truncation and trailing bytes")
+        let marker = Data("bvx$".utf8)
+        for invalid in [payload + marker, payload + marker + marker, payload + payload,
+                        payload + Data([0x01, 0x02, 0x03]) + marker] {
+            precondition(HistoryArchive.load(frame(archive, length: n, payload: invalid)) == nil)
+        }
+        precondition(HistoryArchive.load(frame(archive, length: n * 2, payload: payload + payload)) == nil)
+        // The bytes "bvx$" inside a raw block are data, not a terminator.
+        let raw = Data("bvx-".utf8) + Data([4, 0, 0, 0]) + marker
+        let mixed = frame(archive, length: n + 4, payload: payload.dropLast(4) + raw + marker)
+        precondition(HistoryArchive.load(mixed) == json + marker)
+        print("PASS history corruption, exact lengths, truncation, extra bytes and concatenated streams")
     }
 
     private static func poorSavings() {

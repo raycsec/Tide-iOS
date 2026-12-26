@@ -62,7 +62,7 @@ enum LocalStorage {
         StorageMaintenance.trimThumbnails(in:Space.root,all:all,maxBytes:budget.bytes,
             maxCount:budget.count,keeping:context.protected)
     }
-    static func report(keeping protected:Set<UUID>=[])->DiskReport {
+    static func report(keeping protected:Set<UUID>=[]) async->DiskReport {
         var r=DiskReport()
         // Enumerate each physical tree once even without an App Group. iOS
         // exposes the same home through /var and /private/var aliases.
@@ -81,10 +81,11 @@ enum LocalStorage {
             if url.deletingLastPathComponent().path==DiagnosticLog.directory.path {r.logs+=n}
             else {r.other+=n}
         }
+        let occupied=await PairCache.shared.occupiedKeys()
         scan(pairs){url,n in
             let parts=url.pathComponents
             let depth=pairs.pathComponents.count
-            if parts.count>depth+1 && StorageMaintenance.digest(parts[depth]) {r.previews+=n}
+            if parts.count>depth+1 && StorageMaintenance.digest(parts[depth]) && !occupied.contains(parts[depth]) {r.previews+=n}
             else {r.other+=n}
         }
         for root in temp {

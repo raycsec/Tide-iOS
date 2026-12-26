@@ -172,11 +172,13 @@ struct HistoryItem:Codable,Identifiable {
     }
     // A newly published index may be visible before its snapshot reaches
     // disk. Give readers the most recent value during that interval.
-    private static var writing=[String:(version:UUID,post:Post)]()
+    private static var writing = [String: DetailJob]()
     func pendingSnapshot()->Post? {
         let key=HistoryFavorites.key(self)
         Self.mutationLock.lock();defer{Self.mutationLock.unlock()}
-        return Self.writing[key]?.post
+        guard let job = Self.writing[key],
+              (try? Self.database?.isCurrent(key, version: job.version)) == true else { return nil }
+        return job.post
     }
     #if DEBUG && targetEnvironment(simulator)
     static func withPendingSnapshots<T>(_ check:() async->T) async->T {
@@ -217,6 +219,12 @@ struct HistoryItem:Codable,Identifiable {
             let post=await job.value
             return Task.isCancelled ? nil:post
         } onCancel:{job.cancel()}
+    }
+    private init(lookup post: Post) {
+        url = post.source
+        title = post.title
+        site = post.site
+        summary = ""
     }
     init(_ post:Post) {
         url=post.source;title=post.title;site=post.site;summary=post.summary;thumb=post.cover
@@ -346,49 +354,157 @@ struct HistoryItem:Codable,Identifiable {
         }
     }
 
-    /// Called after a successful commit while the connection is still owned.
-    /// Superseded submissions never retain their old Post inside closures.
-    private func schedule(_ post: Post, version: UUID) {
-        let key = HistoryFavorites.key(self)
-        Self.writing[key] = (version, post)
-        Self.snapshotQueue.async {
-            guard let latest = Self.mutationLock.withLock({ () -> Post? in
-                guard let pending = Self.writing[key], pending.version == version else { return nil }
-                return pending.post
-            }) else { return }
-            defer {
-                Self.mutationLock.withLock {
-                    if Self.writing[key]?.version == version { Self.writing.removeValue(forKey: key) }
+    /// Estimate retained Swift objects without allocating another encoded copy.
+    /// Limit queued work as well as bytes. A large gallery or an overloaded
+    /// queue falls back to the current background writer, never a dropped post.
+    #if MAIN_APP
+    private static let pendingLimit = 16 * 1024 * 1024
+    #else
+    private static let pendingLimit = 8 * 1024 * 1024
+    #endif
+    // Web scans retain a continuation and seen-URL sets that are not part
+    // of Codable. A saved detail never needs to pin those temporary objects.
+    private static func archiveContent(_ post: Post) -> Post {
+        guard var info = post.webScan else { return post }
+        info.pending = []
+        info.deferred = []
+        info.rejected = []
+        info.fetched = []
+        var copy = post
+        copy.webScan = info
+        return copy
+    }
+
+    private static func cost(_ post: Post, foreground: Bool = false) -> Int {
+        let text = post.title.utf8.count + post.text.utf8.count + post.author.utf8.count
+        let media = post.images.count + post.videos.count
+        let related = post.webScan?.related ?? []
+        // Never traverse an entire large album on the main thread. Give it
+        // one exclusive slot until the serial index worker picks it up.
+        if foreground && (media > 128 || related.count > 128) { return pendingLimit + 1 }
+        var size = text + 1024 + media * max(512, MemoryLayout<Resource>.stride)
+        var links = 0
+        func add(_ url: URL?) {
+            guard let url else { return }
+            size += 128 + url.absoluteString.utf8.count
+            links += 1
+        }
+        func addAll(_ urls: [URL]) {
+            if foreground && links + urls.count > 512 { size = pendingLimit + 1; return }
+            for url in urls {
+                if size > pendingLimit { return }
+                add(url)
+            }
+        }
+        add(post.source)
+        add(post.avatar)
+        add(post.webScan?.linkedGallery)
+        addAll(related)
+        size += post.warning?.utf8.count ?? 0
+        for list in [post.images, post.videos] {
+            for media in list {
+                if size > pendingLimit { return size }
+                addAll(media.urls)
+                addAll(media.audio)
+                addAll(media.motion)
+                add(media.preview)
+                add(media.photoSource)
+                add(media.stream?.master)
+                add(media.stream?.audio)
+                size += (media.stream?.videoID?.utf8.count ?? 0) + (media.stream?.audioID?.utf8.count ?? 0)
+                size += media.key.utf8.count + media.tag.utf8.count
+                size += (media.codec?.utf8.count ?? 0) + (media.videoGroup?.utf8.count ?? 0)
+                if foreground && media.sounds.count > 64 { return pendingLimit + 1 }
+                for track in media.sounds {
+                    if size > pendingLimit { return size }
+                    size += track.title.utf8.count + 64
+                    addAll(track.urls)
                 }
             }
-            do {
-                guard StorageMaintenance.directory(Space.root), DownloadBudget.permitsWrite(0, at: Space.root)
-                else { throw HistorySQLite.Failure.space }
-                let raw = try JSONEncoder().encode(latest)
-                guard raw.count <= StorageMaintenance.snapshotLimit else { HistoryNotice.snapshot.report(); return }
-                let data = HistoryArchive.store(raw)
-                guard DownloadBudget.permitsWrite(Int64(data.count), at: Space.root)
-                else { throw HistorySQLite.Failure.space }
-                try StorageMaintenance.ensureDirectory(Self.details)
-                // Stage the potentially large payload without holding any SQL
-                // lock. A final version check and rename publish it together.
-                let temp = Self.details.appendingPathComponent(UUID().uuidString + ".pending")
-                defer { try? FileManager.default.removeItem(at: temp) }
-                #if os(iOS)
-                try data.write(to: temp, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
-                #else
-                try data.write(to: temp, options: .withoutOverwriting)
-                #endif
-                try Self.withDatabase { db in
-                    guard Self.writing[key]?.version == version else { return }
-                    try db.sql.transaction {
-                        guard try db.isCurrent(key, version: version),
-                              StorageMaintenance.directory(Self.details) else { return }
-                        try Self.publish(temp, to: snapshotURL)
-                    }
-                }
-            } catch { Self.report(error, fallback: .snapshot) }
         }
+        return size
+    }
+
+    private struct DetailJob {
+        let item: HistoryItem
+        let post: Post
+        let version: UUID
+        let cost: Int
+    }
+    private static let publishLock = NSLock()
+    private static var pendingCost = 0
+    private static var workers = Set<String>()
+
+    // The caller has the store lock. Coalesce by logical work so a long
+    // refresh burst cannot keep hundreds of superseded galleries alive.
+    private func schedule(_ post: Post, version: UUID) -> DetailJob? {
+        let key = HistoryFavorites.key(self)
+        let job = DetailJob(item: self, post: Self.archiveContent(post), version: version, cost: Self.cost(post))
+        Self.releasePending(key)
+        guard Self.writing.count < 128, job.cost <= Self.pendingLimit - Self.pendingCost else {
+            return job
+        }
+        Self.writing[key] = job
+        Self.pendingCost += job.cost
+        if Self.workers.insert(key).inserted {
+            Self.snapshotQueue.async { Self.flush(key) }
+        }
+        return nil
+    }
+
+    private static func releasePending(_ key: String) {
+        if let old = writing.removeValue(forKey: key) { pendingCost -= old.cost }
+    }
+
+    private static func flush(_ key: String) {
+        // A refresh arriving during an encode replaces the queued value. The
+        // same worker consumes that value before relinquishing ownership.
+        while let job = mutationLock.withLock({ () -> DetailJob? in
+            if let job = writing[key] { return job }
+            workers.remove(key)
+            return nil
+        }) {
+            save(job)
+            mutationLock.withLock {
+                if writing[key]?.version == job.version { releasePending(key) }
+            }
+        }
+    }
+
+    private static func save(_ job: DetailJob) {
+        let key = HistoryFavorites.key(job.item), version = job.version
+        // Do not hold a SQLite lock while waiting for the compression worker.
+        publishLock.lock()
+        defer { publishLock.unlock() }
+        do {
+            guard try withDatabase({ try $0.isCurrent(key, version: version) }) else { return }
+            guard StorageMaintenance.directory(Space.root), DownloadBudget.permitsWrite(0, at: Space.root)
+            else { throw HistorySQLite.Failure.space }
+            let latest = job.post
+            let raw = try JSONEncoder().encode(latest)
+            guard raw.count <= StorageMaintenance.snapshotLimit else { HistoryNotice.snapshot.report(); return }
+            let data = HistoryArchive.store(raw)
+            // Encoding can race a delete or an updated version in either
+            // process. Recheck before any large temporary file is written.
+            guard try withDatabase({ try $0.isCurrent(key, version: version) }) else { return }
+            guard DownloadBudget.permitsWrite(Int64(data.count), at: Space.root)
+            else { throw HistorySQLite.Failure.space }
+            try StorageMaintenance.ensureDirectory(details)
+            let temp = details.appendingPathComponent(UUID().uuidString + ".pending")
+            defer { try? FileManager.default.removeItem(at: temp) }
+            #if os(iOS)
+            try data.write(to: temp, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try data.write(to: temp, options: .withoutOverwriting)
+            #endif
+            try withDatabase { db in
+                try db.sql.transaction {
+                    guard try db.isCurrent(key, version: version),
+                          StorageMaintenance.directory(details) else { return }
+                    try publish(temp, to: job.item.snapshotURL)
+                }
+            }
+        } catch { report(error, fallback: .snapshot) }
     }
 
     private static func publish(_ temp: URL, to file: URL) throws {
@@ -431,7 +547,7 @@ struct HistoryItem:Codable,Identifiable {
     func updateSnapshot(_ post: Post) {
         do {
             let key = HistoryFavorites.key(self), version = UUID()
-            try Self.withDatabase { db in
+            let overflow = try Self.withDatabase { db in
                 let item = try db.write { () -> HistoryItem? in
                     guard var item = try db.item(key), item.url == url else { return nil }
                     item.mediaKeys = post.historyKeys
@@ -441,8 +557,9 @@ struct HistoryItem:Codable,Identifiable {
                     try db.upsert(item, version: version, budget: &budget)
                     return item
                 }
-                item?.schedule(post, version: version)
+                return item?.schedule(post, version: version)
             }
+            if let overflow { Self.save(overflow) }
         } catch { Self.report(error, fallback: .record) }
     }
 
@@ -457,15 +574,19 @@ struct HistoryItem:Codable,Identifiable {
 
     /// Do not revive items the user deleted during a long batch preview.
     /// The same transaction handles ordinary single-record inserts.
-    private static func persist(_ entries: [(post: Post, input: URL?)], since start: Date?) -> Bool {
-        guard !entries.isEmpty else { return true }
+    private enum Outcome { case saved, skipped, failed }
+    private static func persist(_ entries: [(post: Post, input: URL?)], since start: Date?,
+                                requestedAt: Date? = nil) -> Outcome {
+        guard !entries.isEmpty else { return .skipped }
         do {
-            try withDatabase { db in
+            var overflow = [DetailJob]()
+            let changed = try withDatabase { db in
                 var next: [(HistoryItem, Post, UUID)] = []
                 try db.write {
                     var keys = Set<String>(), budget: Int64 = 0
                     for entry in entries {
                         var item = HistoryItem(entry.post)
+                        if let requestedAt { item.date = requestedAt }
                         let key = HistoryFavorites.key(item)
                         guard keys.insert(key).inserted else { continue }
                         let prior = try db.item(key)
@@ -493,35 +614,73 @@ struct HistoryItem:Codable,Identifiable {
                 }
                 for (item, post, version) in next {
                     item.clearLegacyHidden()
-                    item.schedule(post, version: version)
+                    if let job = item.schedule(post, version: version) { overflow.append(job) }
                 }
+                return !next.isEmpty
             }
-            return true
-        } catch { report(error, fallback: .record); return false }
+            for job in overflow { save(job) }
+            return changed ? .saved : .skipped
+        } catch { report(error, fallback: .record); return .failed }
     }
 
     @discardableResult
     static func recordBatch(_ entries: [(post: Post, input: URL)], since start: Date) -> Bool {
-        persist(entries.map { ($0.post, Optional($0.input)) }, since: start)
+        persist(entries.map { ($0.post, Optional($0.input)) }, since: start) != .failed
     }
 
     static func record(_ post: Post, input: URL? = nil) {
         _ = persist([(post, input)], since: nil)
     }
 
+    private struct Submission {
+        let post: Post
+        let input: URL?
+        let requested: Date
+        let cost: Int
+    }
+
+    // The main thread never waits on the migration lock. A second preview
+    // of the same work replaces the pending submission before it hits disk.
+    private static let submissionLock = NSLock()
+    private static var submissions = [String: Submission]()
+    private static var submittedCost = 0
+
     static func enqueue(_ post: Post, input: URL? = nil) {
-        let requested = Date()
-        indexQueue.async {
-            if persist([(post, input)], since: requested) {
-                DispatchQueue.main.async { NotificationCenter.default.post(name: historyUpdated, object: nil) }
+        let key = HistoryFavorites.key(HistoryItem(lookup: post))
+        let cost = cost(post, foreground: true) + (input?.absoluteString.utf8.count ?? 0)
+        submissionLock.withLock {
+            let older = submissions[key]
+            // Allow one large post to progress by itself. Every other queued
+            // preview shares a finite budget and reports pressure to the user.
+            let otherCost = submittedCost - (older?.cost ?? 0)
+            guard otherCost == 0 || (cost <= pendingLimit - otherCost &&
+                    (older != nil || submissions.count < 128)) else {
+                HistoryNotice.full.report()
+                return
+            }
+            submissions[key] = Submission(post: archiveContent(post), input: input ?? older?.input, requested: Date(), cost: cost)
+            submittedCost = otherCost + cost
+            guard older == nil else { return }
+            indexQueue.async {
+                guard let request = submissionLock.withLock({ () -> Submission? in
+                    guard let request = submissions.removeValue(forKey: key) else { return nil }
+                    submittedCost -= request.cost
+                    return request
+                }) else { return }
+                let state = persist([(request.post, request.input)], since: request.requested,
+                                    requestedAt: request.requested)
+                if state == .saved {
+                    DispatchQueue.main.async { NotificationCenter.default.post(name: historyUpdated, object: nil) }
+                }
             }
         }
     }
 
     static func recordAsync(_ post: Post, input: URL?) async {
+        let requested = Date()
         await withCheckedContinuation { continuation in
             indexQueue.async {
-                record(post, input: input)
+                _ = persist([(post, input)], since: requested, requestedAt: requested)
                 continuation.resume()
             }
         }
@@ -537,7 +696,7 @@ struct HistoryItem:Codable,Identifiable {
                     try db.remove(key)
                     return snapshot
                 }
-                writing.removeValue(forKey: key)
+                releasePending(key)
                 if let name, StorageMaintenance.digest(name) {
                     let file = details.appendingPathComponent(name + ".json")
                     if let stamp = StorageMaintenance.Stamp(file) {

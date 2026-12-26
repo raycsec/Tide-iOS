@@ -9,11 +9,15 @@ import func WinSDK.MoveFileExW
 
 enum StreamOutput {
     static func length(_ file:URL)throws->Int64 {
-        let info=try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
-        guard info.isRegularFile==true,info.isSymbolicLink != true,let n=info.fileSize,n>0 else{
+        // A retry can replace a staging file before URL's cached size or
+        // type expires. Always validate the current directory entry.
+        guard file.isFileURL else{throw CocoaError(.fileReadCorruptFile)}
+        let info=try FileManager.default.attributesOfItem(atPath:file.path)
+        guard info[.type] as? FileAttributeType == .typeRegular,
+              let n=info[.size] as? NSNumber,n.int64Value>0 else{
             throw CocoaError(.fileReadCorruptFile)
         }
-        return Int64(n)
+        return n.int64Value
     }
 
     /// The transfer directory and its staging file live on one volume.
@@ -24,8 +28,8 @@ enum StreamOutput {
             throw CocoaError(.fileWriteInvalidFileName)
         }
         let size=try length(source)
-        if let info=try? destination.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
-           info.isRegularFile != true || info.isSymbolicLink==true {throw CocoaError(.fileWriteFileExists)}
+        if let info=try? FileManager.default.attributesOfItem(atPath:destination.path),
+           info[.type] as? FileAttributeType != .typeRegular {throw CocoaError(.fileWriteFileExists)}
         do {try commit(source,at:destination)}
         catch let error as POSIXError where error.code == .EXDEV {
             // Some system download locations are on a different volume from
@@ -39,8 +43,8 @@ enum StreamOutput {
         let scratch=destination.appendingPathExtension("incoming")
         guard size>0,scratch.standardizedFileURL != source.standardizedFileURL else{throw CocoaError(.fileReadCorruptFile)}
         if fm.fileExists(atPath:scratch.path) {
-            let info=try scratch.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])
-            guard info.isRegularFile==true,info.isSymbolicLink != true else{throw CocoaError(.fileWriteFileExists)}
+            let info=try fm.attributesOfItem(atPath:scratch.path)
+            guard info[.type] as? FileAttributeType == .typeRegular else{throw CocoaError(.fileWriteFileExists)}
             try fm.removeItem(at:scratch)
         }
         try Task.checkCancellation()

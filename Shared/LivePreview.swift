@@ -170,6 +170,8 @@ actor PairCache {
         releaseWorkspaceIfIdle()
         #endif
     }
+    // Purge defers deleting these folders until the last reader or writer exits.
+    func occupiedKeys()->Set<String> {Set(leases.keys).union(flights.keys)}
     func purge(){
         backlog.removeAll()
         for key in Array(flights.keys) {

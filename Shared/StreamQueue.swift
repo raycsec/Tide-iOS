@@ -90,6 +90,22 @@ final class StreamWork {
             bytes+=n
         }
     }
+    // Without a committed plan no old slice can be associated with the
+    // new manifest. Only the loader's own flat, regular files are disposable.
+    private static func discardUncommitted(in folder:URL)throws {
+        let fm=FileManager.default
+        guard let files=fm.enumerator(at:folder,includingPropertiesForKeys:nil,
+                                      options:[.skipsSubdirectoryDescendants]) else{throw StreamIssue.invalid}
+        for case let file as URL in files {
+            try Task.checkCancellation()
+            let name=file.lastPathComponent
+            let staging=name.hasPrefix("plan-") && file.pathExtension=="tmp" &&
+                UUID(uuidString:String(file.deletingPathExtension().lastPathComponent.dropFirst(5))) != nil
+            let segment=name.first=="s" && Int(name.dropFirst()).map{(0..<StreamLimits.slices).contains($0) && name=="s\($0)"} == true
+            guard staging || segment,StorageMaintenance.Stamp(file) != nil else{continue}
+            try fm.removeItem(at:file)
+        }
+    }
     static func prepare(_ t:Transfer,folder:URL)async throws->(work:StreamWork,staged:URL?) {
         try Task.checkCancellation()
         let fm=FileManager.default
@@ -99,19 +115,7 @@ final class StreamWork {
         if fm.fileExists(atPath:folder.appendingPathComponent("plan.json").path) {
             return (try load(folder,plan:stored(folder)),nil)
         }
-        // Without a committed plan no old slice can be associated with the
-        // new manifest. A killed loader may also leave its staging file.
-        if let files=fm.enumerator(at:folder,includingPropertiesForKeys:nil,options:[.skipsSubdirectoryDescendants]) {
-            for case let file as URL in files {
-                try Task.checkCancellation()
-                let name=file.lastPathComponent
-                if (name.hasPrefix("plan-") && file.pathExtension=="tmp" &&
-                    UUID(uuidString:String(file.deletingPathExtension().lastPathComponent.dropFirst(5))) != nil) ||
-                   (name.first=="s" && Int(name.dropFirst()) != nil) {
-                    try fm.removeItem(at:file)
-                }
-            }
-        }
+        try discardUncommitted(in:folder)
         let plan=try await StreamLoader.plan(t.asset)
         try Task.checkCancellation()
         let work=try StreamWork(plan:plan)

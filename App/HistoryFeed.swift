@@ -17,6 +17,7 @@ import Observation
     @ObservationIgnored private var center: Transfers?
     @ObservationIgnored private var fixture: [HistoryItem]?
     @ObservationIgnored private var query: HistoryQuery?
+    @ObservationIgnored private var displayed: HistoryQuery?
     @ObservationIgnored private var cache: (version: HistoryVersion, source: HistorySource)?
     @ObservationIgnored private var cursor: HistoryCursor?
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -58,6 +59,9 @@ import Observation
     }
 
     func refresh() async {
+        // Pull-to-refresh starts at the top. Passive updates keep the window
+        // that is already visible, including the row behind a pushed detail.
+        displayed = nil
         reload()
         await task?.value
     }
@@ -81,6 +85,8 @@ import Observation
         guard let center, let query else { return }
         let continuation = append ? cursor : nil
         if append && continuation == nil { return }
+        let sameFilter = displayed?.filter == query.filter && displayed?.search == query.search
+        let target = max(fixture?.count ?? 0, !append && sameFilter ? entries.count : 0)
         task?.cancel()
         if !append {
             cursor = nil
@@ -114,7 +120,10 @@ import Observation
                 let chosen = selection
                 let worker = Task.detached(priority: .userInitiated) {
                     var next = try continuation ?? source.cursor(for: query)
-                    let rows = try next.next()
+                    var rows = try next.next()
+                    while rows.count < target && next.hasMore {
+                        rows.append(contentsOf: try next.next())
+                    }
                     var detail: HistoryListing?
                     if !append, let chosen {
                         if let local = rows.first(where: { $0.id == chosen }) {
@@ -133,8 +142,16 @@ import Observation
                     entries.append(contentsOf: rows)
                 } else {
                     entries = rows
+                    displayed = query
                     favorites = source.favorites
-                    if selection == chosen { selected = detail }
+                    if selection == chosen {
+                        selected = detail
+                    } else if let current = selected {
+                        // A tap may arrive after the worker captured selection.
+                        // Keep a matching detail even if it is off this page.
+                        selected = rows.first { $0.id == current.id }
+                            ?? (query.matches(current, favorites: source.favorites) ? current : nil)
+                    }
                 }
                 cursor = next
                 hasMore = next.hasMore

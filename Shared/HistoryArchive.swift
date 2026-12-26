@@ -29,6 +29,9 @@ enum HistoryArchive {
                 let n = compression_encode_buffer(dst + header, capacity - header - digest,
                                                   src, source.count, nil, COMPRESSION_LZFSE)
                 guard n > 0, n <= capacity - header - digest else { return 0 }
+                // Publish only formats this reader understands.
+                let block = UnsafeRawBufferPointer(start: dst + header, count: n)
+                guard exactFrame(block, decoded: source.count) else { return 0 }
                 target.copyBytes(from: magic)
                 target.storeBytes(of: UInt32(source.count).bigEndian, toByteOffset: 8, as: UInt32.self)
                 target.storeBytes(of: UInt32(n).bigEndian, toByteOffset: 12, as: UInt32.self)
@@ -64,6 +67,10 @@ enum HistoryArchive {
         guard let length = Int(exactly: bounds.0), length >= minimum, length <= limit,
               data.count <= length * 7 / 8, bounds.1 == UInt32(payload),
               SHA256.hash(data: data.dropLast(digest)).elementsEqual(data.suffix(digest)) else { return nil }
+        let validFrame = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            exactFrame(UnsafeRawBufferPointer(rebasing: bytes[header..<(header + payload)]), decoded: length)
+        }
+        guard validFrame else { return nil }
         var output = Data(count: length)
         let valid = output.withUnsafeMutableBytes { (target: UnsafeMutableRawBufferPointer) in
             data.withUnsafeBytes { (source: UnsafeRawBufferPointer) -> Bool in
@@ -79,6 +86,48 @@ enum HistoryArchive {
     }
 
     #if canImport(Compression) && canImport(CryptoKit)
+    /// A system decoder can buffer bytes past the first end marker. Walk only
+    /// the LZFSE block headers, never compressed literals, before allocating.
+    /// Layout: https://github.com/lzfse/lzfse/blob/master/src/lzfse_internal.h
+    private static func exactFrame(_ bytes: UnsafeRawBufferPointer, decoded: Int) -> Bool {
+        var offset = 0, left = decoded
+        func word(_ index: Int) -> Int {
+            Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + index, as: UInt32.self)))
+        }
+        while bytes.count - offset >= 4 {
+            let remaining = bytes.count - offset
+            let tag = word(0)
+            if tag == 0x24787662 { return remaining == 4 && left == 0 } // bvx$
+            guard remaining >= 8 else { return false }
+            let raw = word(4)
+            guard raw <= left else { return false }
+            let size: Int
+            switch tag {
+            case 0x2d787662: // bvx-: stored bytes
+                size = 8 + raw
+            case 0x6e787662: // bvxn: LZVN
+                guard remaining >= 12 else { return false }
+                size = 12 + word(8)
+            case 0x31787662: // bvx1: fixed frequency tables, aligned to 4 bytes
+                guard remaining >= 772, word(8) == word(20) + word(24) else { return false }
+                size = 772 + word(8)
+            case 0x32787662: // bvx2: packed header and two 20-bit stream lengths
+                guard remaining >= 32 else { return false }
+                let prefix = word(24)
+                guard (32...752).contains(prefix) else { return false }
+                let literals = (word(10) >> 4) & 0xfffff
+                let matches = word(21) & 0xfffff
+                size = prefix + literals + matches
+            default:
+                return false
+            }
+            guard size <= remaining else { return false }
+            left -= raw
+            offset += size
+        }
+        return false
+    }
+
     /// A full destination alone does not prove that a stream ended. Require
     /// both exact byte counts and an end marker. A stack byte lets the decoder
     /// consume the final marker without growing the destination allocation.

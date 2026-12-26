@@ -172,39 +172,6 @@ enum RenderedMedia {
       return globalThis.__tidePages.pop() || ""
     })()
     """#
-    // Only metadata excerpts or explicitly truncated captions are candidates.
-    // Complete source text and short or title-only matches are authoritative.
-    private static func continuation(_ item: Item, of catalog: WebCatalog) -> PageText.Body? {
-        let prior = catalog.post
-        guard let raw = item.caption, !raw.isEmpty, item.captionDocument == prior.source.absoluteString else { return nil }
-        let body = PageText.Body(raw, limited: item.captionLimited == true)
-        guard !prior.text.isEmpty else { return body }
-        guard prior.site == .web, prior.captionLimited == true || catalog.info.captionIsExcerpt else { return nil }
-        func normalized(_ value: String) -> String {
-            var out = "", space = false
-            out.reserveCapacity(value.utf8.count)
-            for scalar in value.unicodeScalars {
-                if scalar.properties.isWhitespace { space = !out.isEmpty; continue }
-                if space { out.append(" "); space = false }
-                out.unicodeScalars.append(scalar)
-            }
-            return out
-        }
-        var prefix = normalized(prior.text)
-        if catalog.info.captionIsExcerpt {
-            if prefix.hasSuffix("…") { prefix.removeLast() }
-            else if prefix.hasSuffix("...") { prefix.removeLast(3) }
-            prefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let title = prior.generatedTitle == true ? "" : normalized(prior.title)
-        let evidence = prefix.dropFirst(!title.isEmpty && prefix.hasPrefix(title) ? title.count : 0)
-        guard evidence.unicodeScalars.lazy.filter({ CharacterSet.alphanumerics.contains($0) }).prefix(12).count == 12 else { return nil }
-        let next = normalized(body.text)
-        guard next.hasPrefix(prefix),
-              next.dropFirst(prefix.count).unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { return nil }
-        return body
-    }
-
     static func merge(_ items:[Item],into post:Post)async throws->Post {
         var c=WebCatalog(post,scope:.dynamic)
         c.info.dynamic=true
@@ -213,7 +180,10 @@ enum RenderedMedia {
             try Task.checkCancellation()
             if item.kind == "limit" { c.info.omitted += 1; continue }
             if item.kind == "caption" {
-                if let body = continuation(item, of: c) {
+                if item.captionDocument == c.post.source.absoluteString,
+                   let raw = item.caption, !raw.isEmpty,
+                   let body = PageText.continuation(.init(raw, limited: item.captionLimited == true),
+                                                   of: c.post, excerpt: c.info.captionIsExcerpt) {
                     c.post.replaceCaption(body)
                     c.info.captionIsExcerpt = false
                 }
