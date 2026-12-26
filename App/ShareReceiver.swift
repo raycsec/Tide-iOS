@@ -13,16 +13,83 @@ struct ShareRequest: Identifiable {
 
 struct ShareSceneReader: UIViewRepresentable {
     @Binding var identifier: String?
+    let onFirstDisplay: @MainActor () -> Void
+    @Environment(\.scenePhase) private var phase
 
     final class Reader: UIView {
         var identifier: Binding<String?>?
+        private var pending: (@MainActor () -> Void)?
+        private var updates: UIUpdateLink?
+        private var delivered = false
+
+        private func publish(_ scene: UIWindowScene) {
+            let id = scene.session.persistentIdentifier
+            if identifier?.wrappedValue != id { identifier?.wrappedValue = id }
+        }
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            Task { @MainActor [weak self] in
-                guard let self, let scene = self.window?.windowScene else { return }
-                self.identifier?.wrappedValue = scene.session.persistentIdentifier
+            stop()
+            guard let window else { return }
+            // Scene routing remains available before activation and on reattachment.
+            Task { @MainActor [weak self, weak window] in
+                guard let self, let window, self.window === window, let scene = window.windowScene else { return }
+                self.publish(scene)
             }
+            observeIfNeeded()
+        }
+
+        func requestDisplay(_ action: (@MainActor () -> Void)?) {
+            guard !delivered else { return }
+            pending = action
+            if action == nil { stop() } else { observeIfNeeded() }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            // A zero-size background can acquire its first real bounds after
+            // the initial update. Ask once more only when it becomes visible.
+            if let updates, !updates.requiresContinuousUpdates, visibleScene != nil {
+                updates.requiresContinuousUpdates = true
+            }
+        }
+
+        private func stop() {
+            updates?.isEnabled = false
+            updates = nil
+        }
+
+        private var visibleScene: UIWindowScene? {
+            guard let window, let scene = window.windowScene, scene.activationState == .foregroundActive,
+                  !bounds.isEmpty, window.bounds.intersects(convert(bounds, to: window)) else { return nil }
+            var node: UIView? = self
+            while let view = node {
+                guard !view.isHidden, view.alpha > 0 else { return nil }
+                node = view.superview
+            }
+            return scene
+        }
+
+        private func observeIfNeeded() {
+            guard window != nil, pending != nil, updates == nil else { return }
+            let link = UIUpdateLink(view: self)
+            updates = link
+            // UIKit calls this after the Core Animation commit. Request an
+            // update even when this launch has no animation or user input.
+            link.addAction(to: .afterUpdateComplete) { [weak self] link, _ in
+                guard let self, self.updates === link else { link.isEnabled = false; return }
+                // Remain a passive observer while hidden. A later layout,
+                // visibility change or activation can deliver the first frame.
+                if link.requiresContinuousUpdates { link.requiresContinuousUpdates = false }
+                guard let scene = self.visibleScene, let action = self.pending else { return }
+                self.delivered = true
+                self.pending = nil
+                self.stop()
+                self.publish(scene)
+                action()
+            }
+            link.requiresContinuousUpdates = true
+            link.isEnabled = true
         }
     }
 
@@ -32,7 +99,22 @@ struct ShareSceneReader: UIViewRepresentable {
         view.isUserInteractionEnabled = false
         return view
     }
-    func updateUIView(_ view: Reader, context: Context) { view.identifier = $identifier }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Reader, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height,
+              width.isFinite, height.isFinite else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    func updateUIView(_ view: Reader, context: Context) {
+        view.identifier = $identifier
+        view.requestDisplay(phase == .active ? onFirstDisplay : nil)
+    }
+
+    static func dismantleUIView(_ view: Reader, coordinator: ()) {
+        view.identifier = nil
+        view.requestDisplay(nil)
+    }
 }
 
 /// A fresh identity also resets search and scrolling for repeated taps on

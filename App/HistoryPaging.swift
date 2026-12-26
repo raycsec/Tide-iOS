@@ -1,5 +1,31 @@
 import Foundation
 
+/// One owner per scene. Keep the raw first page outside the view tree so a
+/// background launch won't start cover requests or inspect completed media.
+@MainActor final class HistoryWarmup {
+    private var request: (id: UUID, worker: Task<Void, Never>)?
+
+    func start() {
+        guard request == nil else { return }
+        let id = UUID()
+        if let worker = HistoryItem.warmFirstPage(id) { request = (id, worker) }
+    }
+
+    func cancel() {
+        guard let request else { return }
+        request.worker.cancel()
+        HistoryItem.discardFirstPage(request.id)
+        self.request = nil
+    }
+
+    deinit {
+        if let request {
+            request.worker.cancel()
+            HistoryItem.discardFirstPage(request.id)
+        }
+    }
+}
+
 /// A database snapshot and the completed transfers have independent invalidation
 /// sources. Searching or toggling a filter can reuse the latter's file checks.
 struct HistoryVersion: Equatable, Sendable {

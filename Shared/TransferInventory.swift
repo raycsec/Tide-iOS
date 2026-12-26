@@ -171,6 +171,9 @@ enum TransferDisk {
         if let pending { await pending.value; return }
         let baseline = known
         let task = Task { @MainActor in
+            #if MAIN_APP && DEBUG && targetEnvironment(simulator)
+            EmptyLaunchProbe.willRead()
+            #endif
             let result = await load(baseline)
             let changed = edits
             edits.removeAll(keepingCapacity: false)

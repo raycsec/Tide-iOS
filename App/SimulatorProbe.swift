@@ -7,40 +7,54 @@ import CoreImage
 import WebKit
 
 /// An ordinary launch, before the fixture-driven screenshot sessions.
-/// Report lifecycle milestones separately from process startup and drawing.
+/// All milestones are relative to didFinishLaunching, not process creation.
+/// Observe the production display signal and disk scan without delaying either.
 @MainActor enum EmptyLaunchProbe {
-    private static var start: TimeInterval?
-    private static var appeared: Int?
-    private static var ready: Int?
-    private static var count: Int?
+    private static var start: UInt64?
+    private static var appeared: UInt64?
+    private static var frame: UInt64?
+    private static var firstRead: UInt64?
 
     static func begin() {
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-EmptyLaunchProbe") && !args.contains("-TideUITest") {
-            start = ProcessInfo.processInfo.systemUptime
+            start = DispatchTime.now().uptimeNanoseconds
         }
     }
 
     static func rootAppeared() {
         guard let start, appeared == nil else { return }
-        appeared = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-        report()
+        appeared = DispatchTime.now().uptimeNanoseconds - start
+    }
+
+    static func frameCommitted() {
+        guard let start, frame == nil else { return }
+        frame = DispatchTime.now().uptimeNanoseconds - start
+    }
+
+    static func willRead() {
+        guard let start, firstRead == nil else { return }
+        firstRead = DispatchTime.now().uptimeNanoseconds - start
     }
 
     static func activated(_ rows: Int) {
-        guard let start, ready == nil else { return }
-        ready = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-        count = rows
-        report()
-    }
-
-    private static func report() {
-        guard let appeared, let ready, let count else { return }
-        start = nil
+        guard let start else { return }
+        let ready = DispatchTime.now().uptimeNanoseconds - start
+        self.start = nil
+        let root = appeared, display = frame, scan = firstRead
         Task.detached(priority: .utility) {
-            let empty = (try? HistoryDatabase.hasInput()) == false && count == 0
-            let result = (empty ? "PASS" : "FAIL") +
-                ": empty launch, root appeared \(appeared) ms, foreground ready \(ready) ms, rows \(count), no history created \(empty)"
+            let noHistory = (try? HistoryDatabase.hasInput()) == false
+            let empty = noHistory && rows == 0 && root != nil
+            let appearedMS = root.map { String($0 / 1_000_000) } ?? "missing"
+            var result = (empty ? "PASS" : "FAIL") +
+                ": empty launch, root appeared \(appearedMS) ms, foreground ready \(ready / 1_000_000) ms, rows \(rows), no history created \(noHistory)"
+            if let root, let display, let scan {
+                let ordered = root <= display && display < scan && scan <= ready
+                result += "\n" + (ordered ? "PASS" : "FAIL") +
+                    ": first frame before queue scan, frame \(display) ns, first read \(scan) ns, ready \(ready) ns"
+            } else {
+                result += "\nFAIL: missing startup milestone, root \(root != nil), frame \(display != nil), first read \(scan != nil)"
+            }
             try? result.appending("\n").write(to: URL.documentsDirectory.appendingPathComponent("empty-launch.txt"),
                                                  atomically: true, encoding: .utf8)
         }

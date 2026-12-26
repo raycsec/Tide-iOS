@@ -3,6 +3,19 @@ import Photos
 import AVKit
 import ImageIO
 
+// Root can present a preview before the cold read finishes. Other entry
+// points, including Share, already wait for their own transfer inventory.
+private enum DownloadQueueReadyKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var downloadQueueReady: Bool {
+        get { self[DownloadQueueReadyKey.self] }
+        set { self[DownloadQueueReadyKey.self] = newValue }
+    }
+}
+
 struct Detail:View {
     private let original:Post
     private let input:URL?
@@ -38,6 +51,7 @@ struct Detail:View {
     var historyError=""
     var onRefresh:((Post)->Void)?
     @Environment(\.shareSubmission) private var shareSubmission
+    @Environment(\.downloadQueueReady) private var downloadQueueReady
     var onSubmit:([UUID])->Void
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -235,6 +249,13 @@ struct Detail:View {
             if history==nil && !post.images.isEmpty {
                 let missing=await PreviewIndex.shared.uncachedImages(post)
                 if !Task.isCancelled {await PhotoInspector.prewarm(missing,site:post.site)}
+            }
+        }
+        .onChange(of:downloadQueueReady) { _,ready in
+            // A previously opened confirmation cannot authorize a later read.
+            if !ready {
+                preparing?.cancel();preparing=nil;saving=false
+                pending=nil
             }
         }
         .onDisappear {
@@ -556,28 +577,36 @@ struct Detail:View {
         }
     }
     private func mediaActions(_ layout:AnyLayout)->some View {
-        let canCopy=withText && hasCaption
+        let count=selectionCount
+        let copyOnly=count==0 && withText && hasCaption
         return layout {
             Button {
+                guard downloadQueueReady else{return}
                 picked=Set(visiblePhotos.map(\.id))
                 if usesClipGroups {clipSelection.selected=imageSource==nil ? Set(post.clipGroups.map(\.id)):[]}
                 else {movie=current != nil && imageSource==nil}
                 submit()
             } label:{
-                Text(imageSource==nil ? (webScanning ? tr("下载当前"):tr("全部下载")):tr("下载此类")).frame(maxWidth:.infinity)
-            }.buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
-            Button {
-                if selectionCount==0 && canCopy {copy(post.caption)}
-                else {submit()}
-            } label:{
-                HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && canCopy ? "doc.on.doc":"arrow.down.to.line")}
-                    Text(selectionCount==0 ? (canCopy ? tr("复制文案"):tr("请选择内容")):fmt("下载 %ld 项",selectionCount)).bold()}
-                    .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
-            }.buttonStyle(.glassProminent).tint(.action).disabled(selectionCount==0 && !canCopy)
+                if downloadQueueReady {
+                    Text(imageSource==nil ? (webScanning ? tr("下载当前"):tr("全部下载")):tr("下载此类")).frame(maxWidth:.infinity)
+                } else {
+                    Label("正在核对下载项目…",systemImage:"clock").frame(maxWidth:.infinity)
+                }
+            }.buttonStyle(.glass).disabled(!downloadQueueReady || (post.images.isEmpty && current==nil))
+            if downloadQueueReady || copyOnly {
+                Button {
+                    if copyOnly {copy(post.caption)}
+                    else {submit()}
+                } label:{
+                    HStack{if saving{ProgressView()}else{Image(systemName:copyOnly ? "doc.on.doc":"arrow.down.to.line")}
+                        Text(copyOnly ? tr("复制文案"):(count==0 ? tr("请选择内容"):fmt("下载 %ld 项",count))).bold()}
+                        .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
+                }.buttonStyle(.glassProminent).tint(.action).disabled(count==0 && !copyOnly)
+            }
         }.controlSize(.large).disabled(saving || webBusy || captionExport != nil)
     }
     func submit(){
-        guard !saving,pending==nil,captionExport==nil,hasMedia else{return}
+        guard downloadQueueReady,!saving,pending==nil,captionExport==nil,hasMedia else{return}
         let assets=selected
         guard !assets.isEmpty else{return}
         let caption=withText && hasCaption ? post.caption:nil
@@ -634,6 +663,8 @@ struct Detail:View {
         }
     }
     private func commit(_ request:Submission,keepDuplicates:Bool) {
+        guard downloadQueueReady else{return}
+        guard center.inventoryCurrent else{notice=tr("暂时无法读取下载记录，请重试。");return}
         let assets=request.batch.selected(keepDuplicates:keepDuplicates)
         RequestTrace.action("download.confirm",trace:request.post.id,values:["keep_duplicates":String(keepDuplicates),"selected":String(assets.count)])
         guard !assets.isEmpty else{

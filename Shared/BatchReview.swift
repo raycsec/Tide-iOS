@@ -8,6 +8,7 @@ struct BatchReview:View {
     let center:Transfers
     let close:()->Void
     @Environment(\.shareSubmission) private var shareSubmission
+    @Environment(\.downloadQueueReady) private var downloadQueueReady
     let onSubmit:([UUID])->Void
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var detail:BatchLink?
@@ -64,6 +65,12 @@ struct BatchReview:View {
             }
             #endif
             .onChange(of:board.failed.isEmpty) {_,empty in if empty {onlyFailed=false}}
+            .onChange(of:downloadQueueReady) { _,ready in
+                if !ready {
+                    if !preparingCaptions {cancelPreparation()}
+                    confirmation=nil
+                }
+            }
             .onDisappear {
                 if detail==nil && captionExport==nil {cancelPreparation();session.stop()}
             }
@@ -286,11 +293,15 @@ struct BatchReview:View {
             layout {
                 if !textOnly {mediaPicker}
                 if let media,!textOnly {
-                    let count=chosen.reduce(0){$0+($1.result?.count(media) ?? 0)}
+                    let count=downloadQueueReady ? chosen.reduce(0){$0+($1.result?.count(media) ?? 0)}:0
                     Button {prepare()} label:{
-                        Label(count>0 ? fmt("下载 %ld 项",count):tr("请选择内容"),systemImage:"arrow.down")
-                            .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
-                    }.buttonStyle(.glassProminent).tint(.action).disabled(count==0 || session.running)
+                        if downloadQueueReady {
+                            Label(count>0 ? fmt("下载 %ld 项",count):tr("请选择内容"),systemImage:"arrow.down")
+                                .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
+                        } else {
+                            Label("正在核对下载项目…",systemImage:"clock").frame(maxWidth:.infinity)
+                        }
+                    }.buttonStyle(.glassProminent).tint(.action).disabled(!downloadQueueReady || count==0 || session.running)
                         .accessibilityIdentifier("batch.download")
                 } else {
                     Button {saveCaptions()} label:{
@@ -380,7 +391,7 @@ struct BatchReview:View {
     }
 
     private func prepare() {
-        guard !preparing,!session.running,captionExport==nil,let scope=media else{return}
+        guard downloadQueueReady,!preparing,!session.running,confirmation==nil,captionExport==nil,let scope=media else{return}
         let selection=board.chosen,batch=session.key
         let album=toAlbum,profile=videoLimit,preference=format,limit=retries
         guard selection.contains(where:{($0.result?.count(scope) ?? 0)>0}) else{return}
@@ -411,6 +422,8 @@ struct BatchReview:View {
         }
     }
     private func commit(_ plan:BatchDownload,keep:Bool) {
+        guard downloadQueueReady else{return}
+        guard center.inventoryCurrent else{message=tr("暂时无法读取下载记录，请重试。");return}
         let tasks=plan.confirmed(keep:keep,queue:center.rows)
         RequestTrace.action("batch.confirm",values:["batch_id":session.key,"keep_duplicates":String(keep),"selected":String(tasks.count)])
         guard !tasks.isEmpty else{
@@ -421,6 +434,7 @@ struct BatchReview:View {
         let title=indexes.count>1 ? fmt("%ld 个作品",indexes.count):tasks[0].title
         let lead=tasks[0].linkNumber.flatMap{n in board.rows.first{$0.id==n-1}?.post}
         let result=shareSubmission?(ShareSubmission(items:tasks,title:title,cover:lead)) ?? center.enqueuePrepared(tasks,title:title,coverPost:lead)
+        guard !result.isEmpty else{message=tr("任务已在下载列表中");return}
         session.submitted(indexes)
         finish(result)
     }

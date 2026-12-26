@@ -296,6 +296,97 @@ struct HistoryItem:Codable,Identifiable {
     private static let mutationLock = NSLock()
     private static var database: HistoryDatabase?
 
+    // data_version only compares reads on the same connection and excludes
+    // that connection's own writes. total_changes covers those as well.
+    private struct PageVersion: Equatable {
+        let external: Int64
+        let local: Int64
+        init(_ db: HistoryDatabase) throws {
+            external = try db.sql.int("PRAGMA data_version")
+            local = try db.sql.int("SELECT total_changes()")
+        }
+    }
+
+    private struct FirstPage {
+        weak var owner: HistoryDatabase?
+        let version: PageVersion
+        let rows: [HistoryItem]
+    }
+
+    // The main actor only reserves or revokes a ticket. Never acquire
+    // mutationLock, open SQLite or wait for a migrating worker on that actor.
+    private static let pageLock = NSLock()
+    private static var pageTicket: UUID?
+    private static var firstPage: FirstPage?
+    private static let firstWindow = 51 // 50 visible rows and one lookahead.
+
+    static func warmFirstPage(_ ticket: UUID) -> Task<Void, Never>? {
+        guard pageLock.withLock({
+            guard pageTicket == nil else { return false }
+            pageTicket = ticket
+            return true
+        }) else { return nil }
+        return Task.detached(priority: .utility) {
+            defer {
+                pageLock.withLock {
+                    if pageTicket == ticket && firstPage == nil { pageTicket = nil }
+                }
+            }
+            // A tap joins the regular serialized database access, including
+            // an ongoing first import. It never cancels the import to restart it.
+            guard !Task.isCancelled, pageLock.withLock({ pageTicket == ticket }) else { return }
+            try? withDatabase(whenEmpty: { () }) { db in
+                guard !Task.isCancelled, pageLock.withLock({ pageTicket == ticket }) else { return }
+                let version = try PageVersion(db)
+                let rows: [HistoryItem] = try db.sql.transaction(write: false) {
+                    // An old, valid history can have exceptionally large rows.
+                    // Size just this window in the same snapshot before decoding.
+                    let bytes = try db.sql.int("""
+                        SELECT coalesce(sum(n),0) FROM (
+                            SELECT length(payload) AS n FROM works
+                            ORDER BY updated DESC,key DESC LIMIT \(firstWindow))
+                        """)
+                    guard bytes > 0, bytes <= 1024 * 1024 else { return [] }
+                    return try db.page(before: nil, limit: firstWindow, favoritesOnly: false,
+                                       search: "", excluding: [])
+                }
+                // Check after ending the read transaction. A writer in the
+                // other process could have committed during the snapshot.
+                guard !rows.isEmpty, !Task.isCancelled, try PageVersion(db) == version else { return }
+                pageLock.withLock {
+                    if pageTicket == ticket { firstPage = FirstPage(owner: db, version: version, rows: rows) }
+                }
+            }
+        }
+    }
+
+    static func discardFirstPage(_ ticket: UUID) {
+        pageLock.withLock {
+            guard pageTicket == ticket else { return }
+            pageTicket = nil
+            firstPage = nil
+        }
+    }
+
+    private static func takeFirstPage(_ db: HistoryDatabase, excluding: Set<String>) throws -> [HistoryItem]? {
+        let seed = pageLock.withLock {
+            defer { pageTicket = nil; firstPage = nil }
+            return firstPage
+        }
+        guard let seed, seed.owner === db, (try? PageVersion(db)) == seed.version else { return nil }
+        var rows = seed.rows.filter { !excluding.contains(HistoryFavorites.key($0)) }
+        if rows.count < firstWindow, seed.rows.count == firstWindow {
+            // Resume at the last row *read*, even when the local download
+            // projection excludes that row from the plain history stream.
+            rows += try db.page(before: seed.rows.last, limit: firstWindow - rows.count,
+                                favoritesOnly: false, search: "", excluding: excluding)
+        }
+        try Task.checkCancellation()
+        guard (try? PageVersion(db)) == seed.version else { return nil }
+        try db.verifyFile()
+        return rows
+    }
+
     /// The lock covers only the store and queue ownership. Decoding galleries,
     /// rendering covers and waiting for UI never happen inside it.
     private static func withDatabase<T>(whenEmpty empty: (() -> T)? = nil,
@@ -334,9 +425,11 @@ struct HistoryItem:Codable,Identifiable {
                      search: String, excluding: Set<String>) throws -> [HistoryItem] {
         // A speculative read must not overwrite an unrelated write warning.
         // HistoryFeed presents and retries a failed user-requested page.
-        try withDatabase(whenEmpty: { [] }) {
-            try $0.page(before: before, limit: limit, favoritesOnly: favoritesOnly,
-                        search: search, excluding: excluding)
+        try withDatabase(whenEmpty: { [] }) { db in
+            if before == nil, limit == firstWindow, !favoritesOnly, search.isEmpty,
+               let rows = try takeFirstPage(db, excluding: excluding) { return rows }
+            return try db.page(before: before, limit: limit, favoritesOnly: favoritesOnly,
+                               search: search, excluding: excluding)
         }
     }
 

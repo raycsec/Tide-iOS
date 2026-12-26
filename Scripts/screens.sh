@@ -254,8 +254,19 @@ if [ "$mode" = "transport" ]; then
   xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -EmptyLaunchProbe -autoClip NO -AppleLanguages "(zh-Hans)"
   for t in $(seq 1 50); do if [ -s "$data/Documents/empty-launch.txt" ]; then break; fi; sleep 1; done
   cat "$data/Documents/empty-launch.txt" | tee -a out/Build.txt
-  grep -q '^PASS: empty launch' "$data/Documents/empty-launch.txt"
+  # Keep the same launch and its timings. The simulator can still return a
+  # status-bar-only PNG. Size is a retry hint, never a pass/fail criterion.
   xcrun simctl io "$PHONE" screenshot out/EmptyLaunch.png
+  for attempt in 1 2; do
+    bytes=$(stat -f%z out/EmptyLaunch.png)
+    if [ "$bytes" -ge 48000 ]; then break; fi
+    sleep 1
+    retry="build/EmptyLaunch-$attempt.png"
+    xcrun simctl io "$PHONE" screenshot "$retry" || break
+    if [ "$(stat -f%z "$retry")" -gt "$bytes" ]; then cp "$retry" out/EmptyLaunch.png; fi
+  done
+  grep -q '^PASS: empty launch' "$data/Documents/empty-launch.txt"
+  grep -q '^PASS: first frame before queue scan' "$data/Documents/empty-launch.txt"
 fi
 # Run in a fresh foreground app before any other task requests an activity.
 rm -f "$data/Documents/activity-test.txt" "$data/Documents"/Activity{Light,Dark,Island}.png

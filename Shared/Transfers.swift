@@ -371,7 +371,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     #if MAIN_APP
     private(set) lazy var liveDownloads = DownloadActivity(rows: { [weak self] ids in self?.transfers(matching:ids) ?? [] })
     #endif
-    private override init(){super.init();QueuedRecords.recover()}
+    private override init(){super.init()}
 
     /// Share one cold read between foreground, intents and background work.
     /// Install the transfer and callback indexes before attaching URLSession.
@@ -388,13 +388,26 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         guard inventoryCurrent else {throw Problem("暂时无法读取下载记录，请重试。")}
     }
 
+    // Constructing the home screen touches Transfers.shared. Defer the staging
+    // sweep until the first successful read, including a headless reconnect.
+    private static let recoverStaging: Void = QueuedRecords.recover()
+
     private func install(_ snapshot: TransferDisk.Snapshot, changed: Set<UUID>) {
-        guard let loaded = snapshot.applying(to:store,changed:changed,dirty:dirtyRecords) else{return}
-        store = loaded
-        previewSnapshot = nil
-        rebuildAdmission()
-        notices.restore(from:self)
-        events.send(.reset,activeCount:store.activeCount)
+        _ = Self.recoverStaging
+        if let loaded = snapshot.applying(to:store,changed:changed,dirty:dirtyRecords) {
+            store = loaded
+            previewSnapshot = nil
+            rebuildAdmission()
+            notices.restore(from:self)
+            events.send(.reset,activeCount:store.activeCount)
+        }
+        #if MAIN_APP && os(iOS)
+        // A system wake may never create a scene. Even an unchanged index
+        // can be the first wake after foreground activation was interrupted.
+        if UIApplication.shared.applicationState == .background {
+            BackgroundStatus.shared.start()
+        }
+        #endif
     }
 
     func session(_ name:String)->URLSession {
