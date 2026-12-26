@@ -4,7 +4,6 @@ import ActivityKit
 import UIKit
 #endif
 import Photos
-import Combine
 import ImageIO
 import UniformTypeIdentifiers
 import AVFoundation
@@ -100,9 +99,8 @@ struct Transfer:Identifiable,Codable {
     }
 }
 @MainActor
-final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownloadDelegate {
+final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     static let shared=Transfers()
-    let objectWillChange = ObservableObjectPublisher()
     let events = TransferEvents()
     let notices = DownloadNotifications()
     private var store = TransferStore()
@@ -209,7 +207,6 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let own=Dictionary(uniqueKeysWithValues:rows.filter{$0.session==Space.own && $0.active}.map{($0.id,$0)})
         let ids=Set(disk.map(\.id))
         previewSnapshot=nil
-        objectWillChange.send()
         store=TransferStore(disk.map{own[$0.id] ?? $0}+own.values.filter{!ids.contains($0.id)})
         notices.restore(from:self)
         events.send(.reset,activeCount:store.activeCount)
@@ -258,7 +255,6 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         else {
             if t.phase == .finished {previewSnapshot=nil}
         }
-        objectWillChange.send()
         let change=store.put(t)
         events.send(change,activeCount:store.activeCount)
         if persist {t.write()}
@@ -304,7 +300,6 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         #endif
         // A missing URL can fail synchronously on the first start().
         for i in new.indices {notices.prepare(&new[i])}
-        objectWillChange.send()
         let change=store.prepend(Array(new.reversed()))
         events.send(change,activeCount:store.activeCount)
         for item in new {
@@ -680,7 +675,6 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
         guard !removed.isEmpty else{return}
         previewSnapshot=nil
-        objectWillChange.send()
         let change=store.remove(removed)
         events.send(change,activeCount:store.activeCount)
     }

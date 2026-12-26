@@ -62,7 +62,13 @@ private enum ChannelResponse:Equatable {
     }
 }
 
-@MainActor final class YouTubeAccount:NSObject,ObservableObject,ASWebAuthenticationPresentationContextProviding {
+@MainActor private final class SignInPresentation: NSObject, ASWebAuthenticationPresentationContextProviding {
+    let anchor: UIWindow
+    init(_ anchor: UIWindow) { self.anchor = anchor }
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { anchor }
+}
+
+@MainActor final class YouTubeAccount:NSObject,ObservableObject {
     static let shared=YouTubeAccount()
     private enum GrantState {
         case none,checking,linked,noChannel,expired,unavailable
@@ -88,7 +94,7 @@ private enum ChannelResponse:Equatable {
     var channelTitle:String {state == .linked ? channel:""}
     var needsAttention:Bool {state == .expired || state == .unavailable}
     private var auth:ASWebAuthenticationSession?
-    private var window:UIWindow?
+    private var presentation:SignInPresentation?
     private var generation=UUID()
     private let network:URLSession = {
         let config=URLSessionConfiguration.ephemeral
@@ -101,9 +107,6 @@ private enum ChannelResponse:Equatable {
     }()
     var client:String {
         UserDefaults.standard.string(forKey:"youtube.client") ?? Bundle.main.object(forInfoDictionaryKey:"GIDClientID") as? String ?? ""
-    }
-    func presentationAnchor(for session:ASWebAuthenticationSession)->ASPresentationAnchor {
-        window ?? UIWindow(frame:.zero)
     }
     private func encode(_ data:Data)->String {
         data.base64EncodedString().replacingOccurrences(of:"+",with:"-").replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
@@ -130,12 +133,12 @@ private enum ChannelResponse:Equatable {
         var parts=URLComponents(string:"https://accounts.google.com/o/oauth2/v2/auth")!
         parts.queryItems=params.map{URLQueryItem(name:$0.key,value:$0.value)}
         guard let address=parts.url else{return}
-        status="";busy=true;window=anchor
+        status="";busy=true;presentation=SignInPresentation(anchor)
         let ticket=UUID();generation=ticket
         let session=ASWebAuthenticationSession(url:address,callbackURLScheme:scheme){[weak self] url,error in
             Task{@MainActor in
                 guard let self=self,self.generation==ticket else{return}
-                defer {if self.generation==ticket {self.busy=false;self.auth=nil;self.window=nil}}
+                defer {if self.generation==ticket {self.busy=false;self.auth=nil;self.presentation=nil}}
                 if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {return}
                 guard error==nil,let url=url,url.scheme==scheme,url.host==nil,url.path=="/oauthredirect",
                       let items=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems,
@@ -158,9 +161,9 @@ private enum ChannelResponse:Equatable {
                 }
             }
         }
-        session.presentationContextProvider=self
+        session.presentationContextProvider=presentation
         auth=session
-        if !session.start(){auth=nil;window=nil;busy=false;status=tr("无法开始授权。")}
+        if !session.start(){auth=nil;presentation=nil;busy=false;status=tr("无法开始授权。")}
     }
     private func exchange(_ id:String,_ params:[String:String],existing:String?)async throws->GoogleGrant{
         var request=URLRequest(url:URL(string:"https://oauth2.googleapis.com/token")!)
@@ -244,7 +247,7 @@ private enum ChannelResponse:Equatable {
     }
     func signOut(){
         generation=UUID()
-        auth?.cancel();auth=nil;window=nil
+        auth?.cancel();auth=nil;presentation=nil
         GoogleGrant.delete()
         state = .none;busy=false;status="";channel=""
     }

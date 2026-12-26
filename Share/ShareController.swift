@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -16,30 +17,40 @@ final class ShareController:UIViewController {
         view.addSubview(host.view);host.didMove(toParent:self)
     }
 }
+/// Keep the same action in the environment across progress, theme and status updates.
+@MainActor @Observable private final class ShareSubmissionTarget {
+    var request: ShareSubmission?
+    @ObservationIgnored private(set) lazy var submit: ShareSubmission.Handler = { [weak self] value in
+        guard let self, self.request == nil else { return [] }
+        self.request = value
+        return value.items.map(\.id)
+    }
+}
+
 struct ShareRoot:View {
     let sources:[NSItemProvider]
     let sharedText:[String]
     @State private var batch:LinkBatchSession?
     var done:()->Void
-    @ObservedObject var center=Transfers.shared
+    private let center=Transfers.shared
     @State private var post:Post?
     @State private var input:URL?
     @State private var status=""
     @State private var localIDs:[UUID]=[]
     @State private var loading=false
-    @State private var submission:ShareSubmission?
+    @State private var submission = ShareSubmissionTarget()
     @State private var sending=false
     @AppStorage("theme",store:Space.defaults) private var theme=0
 
     var body:some View {
         NavigationStack {
-            if let request=submission {
+            if let request=submission.request {
                 ProgressView("正在交接下载…")
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
                     .background(TideBackground()).interactiveDismissDisabled()
                     .task(id:request.items.first?.id){await send(request)}
             } else if !localIDs.isEmpty {
-                SharePanel(items:localIDs.compactMap{center.transfer($0)},center:center,close:done)
+                LocalSharePanel(ids:localIDs,center:center,close:done).id(localIDs)
             } else if let batch {
                 BatchReview(session:batch,center:center,close:done,onSubmit:submitted)
             } else if let p=post {
@@ -62,10 +73,7 @@ struct ShareRoot:View {
                 .toolbar{ToolbarItem(placement:.topBarTrailing){Button("关闭",systemImage:"xmark",action:done)}}
             }
         }
-        .environment(\.shareSubmission,{request in
-            submission=request
-            return request.items.map(\.id)
-        })
+        .environment(\.shareSubmission, submission.submit)
         .preferredColorScheme(theme==0 ? nil:theme==1 ? .light:.dark)
         .tint(.tide)
         .task{await load()}
@@ -80,14 +88,14 @@ struct ShareRoot:View {
         guard !sending else{return}
         sending=true
         defer{sending=false}
-        guard localIDs.isEmpty else{submission=nil;return}
+        guard localIDs.isEmpty else{submission.request=nil;return}
         let ids=center.enqueuePrepared(request.items,title:request.title,coverPost:request.cover)
         localIDs=ids
         // No App Group means the extension must keep ownership. Do not send a
         // start alert, or copy private media URLs into a notification payload.
         guard Space.shared != nil else{
             RequestTrace.action("share.handoff.local",values:["count":String(ids.count)])
-            submission=nil
+            submission.request=nil
             return
         }
         // Manifest reads and local assembly are not background URLSession
@@ -99,12 +107,12 @@ struct ShareRoot:View {
             let registered=await channel.allTasks
             guard !Task.isCancelled else{return}
             let current=center.transfers(matching:wanted)
-            guard let first=current.first,current.count==wanted.count else{submission=nil;return}
+            guard let first=current.first,current.count==wanted.count else{submission.request=nil;return}
             if !current.contains(where:\.active) {
                 await center.notices.waitForResult(of:first)
                 guard !Task.isCancelled else{return}
                 if current.allSatisfy({$0.phase == .finished && (!$0.album || $0.saved)}) {done()}
-                else {submission=nil}
+                else {submission.request=nil}
                 return
             }
             let local=current.contains { t in
@@ -121,21 +129,48 @@ struct ShareRoot:View {
                 done()
                 return
             }
-            if ProcessInfo.processInfo.systemUptime-start>12 {submission=nil;return}
+            if ProcessInfo.processInfo.systemUptime-start>12 {submission.request=nil;return}
             try? await Task.sleep(for:.milliseconds(110))
         }
     }
+    private static func read(_ provider: NSItemProvider, as type: UTType) async -> String? {
+        let text: String? = await withCheckedContinuation { reply in
+            if type == .url {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    reply.resume(returning: url?.absoluteString)
+                }
+            } else {
+                _ = provider.loadObject(ofClass: String.self) { value, _ in
+                    reply.resume(returning: value)
+                }
+            }
+        }
+        if let text { return text }
+        // Some hosts register only a raw UTF-8 representation for the advertised UTI.
+        guard !Task.isCancelled else { return nil }
+        return await withCheckedContinuation { reply in
+            _ = provider.loadDataRepresentation(for: type) { data, _ in
+                reply.resume(returning: data.flatMap { String(data: $0, encoding: .utf8) })
+            }
+        }
+    }
+
     func load() async {
         guard !loading,localIDs.isEmpty,post==nil,batch==nil else{return}
         loading=true
         defer{loading=false}
         var parts=[String]()
         for provider in sources {
-            for type in [UTType.plainText,UTType.url,UTType.text] where provider.hasItemConformingToTypeIdentifier(type.identifier){
-                let value=try? await provider.loadItem(forTypeIdentifier:type.identifier,options:nil)
-                guard !Task.isCancelled else{return}
-                let s=(value as? URL)?.absoluteString ?? (value as? String) ?? ((value as? Data).flatMap{String(data:$0,encoding:.utf8)} ?? "")
-                if ShareLinks(s).first != nil {parts.append(s);break}
+            guard !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { continue }
+            let types = [UTType.plainText, .url, .text].filter { provider.hasItemConformingToTypeIdentifier($0.identifier) }
+            for type in types {
+                guard !Task.isCancelled else { return }
+                guard let value = await Self.read(provider, as: type),
+                      value.drop(while: \.isWhitespace).prefix(5).lowercased() != "file:" else { continue }
+                // Only scan ahead when a different representation might be needed.
+                if type != types.last, await ShareLinks.scan([value]).first == nil { continue }
+                parts.append(value)
+                break
             }
         }
         // Hosts can provide text separately, or repeat it on the item and its attachment.
@@ -147,5 +182,21 @@ struct ShareRoot:View {
         input=url
         do {post=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,preview:true,origin:"share")}
         catch {status=error.localizedDescription}
+    }
+}
+
+private struct LocalSharePanel: View {
+    let center: Transfers
+    let close: () -> Void
+    @StateObject private var batch: ShareTransferBatch
+
+    init(ids: [UUID], center: Transfers, close: @escaping () -> Void) {
+        self.center = center
+        self.close = close
+        _batch = StateObject(wrappedValue: ShareTransferBatch(ids: ids, center: center))
+    }
+
+    var body: some View {
+        SharePanel(items: batch.items, center: center, close: close)
     }
 }

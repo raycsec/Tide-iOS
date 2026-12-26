@@ -96,10 +96,20 @@ struct ShareDelivery: Codable, Identifiable {
 
 /// Normal app previews and the share extension use the same reviewed selection.
 struct ShareSubmission {
+    typealias Handler = @MainActor (ShareSubmission) -> [UUID]
+
     let items: [Transfer]
     let title: String
     let cover: Post?
 }
+
+private enum ShareSubmissionKey: EnvironmentKey {
+    static let defaultValue: ShareSubmission.Handler? = nil
+}
+
 extension EnvironmentValues {
-    @Entry var shareSubmission: (@MainActor (ShareSubmission) -> [UUID])? = nil
+    var shareSubmission: ShareSubmission.Handler? {
+        get { self[ShareSubmissionKey.self] }
+        set { self[ShareSubmissionKey.self] = newValue }
+    }
 }

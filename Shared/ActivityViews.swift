@@ -219,6 +219,18 @@ struct IslandValue: View {
     }
 }
 
+// Opaque text stays independent of the surrounding success/error tint,
+// including the timestamp inside a colored result row.
+private struct ActivityDetailInk: ViewModifier {
+    @Environment(\.colorSchemeContrast) private var contrast
+    private static let standard = Color.adaptive(0x646972, 0x9DA5AE)
+    private static let strong = Color.adaptive(0x343B44, 0xD1D7DE)
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(contrast == .increased ? Self.strong : Self.standard)
+    }
+}
+
 // MARK: Expanded island
 
 struct IslandHeaderLeading: View {
@@ -245,7 +257,7 @@ struct IslandHeaderTrailing: View {
                 Text(verbatim: state.phase.label).font(.subheadline.weight(.semibold))
             } else {
                 if state.total > 1 {
-                    Text(verbatim: tr("总进度")).font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: tr("总进度")).font(.caption).modifier(ActivityDetailInk())
                 }
                 ActivityAmount(state: state).font(.title3).layoutPriority(1)
             }
@@ -287,7 +299,7 @@ struct IslandHeaderCenter: View {
                 Text(verbatim: state.detail)
             }
         }
-        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        .font(.caption.monospacedDigit()).modifier(ActivityDetailInk())
         .lineLimit(1).minimumScaleFactor(0.78)
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
@@ -331,7 +343,7 @@ struct DownloadActivityView: View {
             Text(verbatim: state.resultLabel).lineLimit(2).layoutPriority(1)
             Spacer(minLength: 1)
             if let date = state.finishedAt {
-                Text(date, style: .time).font(.caption2).foregroundStyle(.secondary)
+                Text(date, style: .time).font(.caption2).modifier(ActivityDetailInk())
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
         }
@@ -374,7 +386,7 @@ struct DownloadActivityView: View {
                 outcome
             } else {
                 currentDetail
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .font(.caption.monospacedDigit()).modifier(ActivityDetailInk())
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)

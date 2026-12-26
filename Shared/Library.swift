@@ -83,7 +83,6 @@ enum Library {
             try Task.checkCancellation()
             guard let hint=try await t.load(.formatDescriptions).first else {throw Problem("动态视频格式不兼容，原件已保留。")}
             let from=AVAssetReaderTrackOutput(track:t,outputSettings:nil)
-            from.alwaysCopiesSampleData=false
             let to=AVAssetWriterInput(mediaType:t.mediaType,outputSettings:nil,sourceFormatHint:hint)
             if t.mediaType == .video {to.transform=try await t.load(.preferredTransform)}
             guard reader.canAdd(from),writer.canAdd(to) else{throw Problem("动态视频格式不兼容，原件已保留。")}

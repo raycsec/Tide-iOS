@@ -425,7 +425,7 @@ extension ActivityTotals {
                     self?.release()
                 }
             }
-            Task { @MainActor in
+            Task { @MainActor [self] in
                 defer { release(); done() }
                 await prior?.value
                 guard let state, !discarded else {

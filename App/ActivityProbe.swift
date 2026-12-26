@@ -119,16 +119,10 @@ import UIKit
         return TerminalFixture(title:post.title,state:state.withThumbnail(result,attributes:attributes))
     }
 
-    private static func artwork() async throws -> ArtFixture {
-        var post = SimulatorProbe.mixedExample()
-        post.images = Array(post.images.prefix(5))
-        post.site = .red
-        post.title = "日落时分 · 海岸散步"
-        let selected = Resource(kind:.image, urls:[URL(string:"https://preview.invalid/lagoon.jpg")!])
-        post.images[4] = selected
+    private static func galleryPhoto() -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        let lagoon = UIGraphicsImageRenderer(size:CGSize(width:280,height:320),format:format).image { context in
+        return UIGraphicsImageRenderer(size:CGSize(width:280,height:320),format:format).image { context in
             let g = context.cgContext
             let stops = [UIColor.systemTeal.cgColor, UIColor.systemBlue.cgColor, UIColor.systemIndigo.cgColor]
             if let gradient = CGGradient(colorsSpace:CGColorSpaceCreateDeviceRGB(), colors:stops as CFArray,locations:[0,0.6,1]) {
@@ -139,6 +133,16 @@ import UIKit
             UIColor.black.withAlphaComponent(0.25).setFill()
             g.fill(CGRect(x:0,y:191,width:280,height:130))
         }
+    }
+
+    private static func artwork() async throws -> ArtFixture {
+        var post = SimulatorProbe.mixedExample()
+        post.images = Array(post.images.prefix(5))
+        post.site = .red
+        post.title = "日落时分 · 海岸散步"
+        let selected = Resource(kind:.image, urls:[URL(string:"https://preview.invalid/lagoon.jpg")!])
+        post.images[4] = selected
+        let lagoon = galleryPhoto()
         // The first and fifth photos have independent image data. Both are
         // cached, so choosing the post cover instead of the actual file would
         // produce a valid but incorrect thumbnail and fail this test.
@@ -260,9 +264,30 @@ import UIKit
                           complete: complete, partial: partial, failure: failure, info: info)
     }
 
-    static func systemFixture() async throws -> (TransferAttributes, TransferAttributes.ContentState) {
-        let fixture = try await artwork()
-        return (fixture.attributes, fixture.active)
+    /// SpringBoard runs in a new process. Reuse the exact bytes validated by
+    /// the component test, with a one-photo path for a clean UI-test install.
+    struct SystemFixture: Codable {
+        let attributes: TransferAttributes
+        let state: TransferAttributes.ContentState
+        static var file: URL { URL.documentsDirectory.appendingPathComponent("island-fixture.json") }
+    }
+
+    static func systemFixture() async throws -> SystemFixture {
+        if FileManager.default.fileExists(atPath: SystemFixture.file.path) {
+            return try JSONDecoder().decode(SystemFixture.self, from: Data(contentsOf: SystemFixture.file))
+        }
+        let item = Resource(kind: .image, urls: [])
+        let bytes = try await cover("current file", galleryPhoto(), for: item, site: .red)
+        let title = "日落时分 · 海岸散步"
+        let attributes = TransferAttributes(title: title, batchID: UUID())
+        var totals = ActivityTotals()
+        for _ in 0..<2 { totals.include(.complete, album: true, savedToPhotos: true, kind: .photo) }
+        totals.include(.running, progress: 0.375, received: 4_500_000, kind: .photo)
+        var state = totals.snapshot(at: Date(), minutes: 15)
+        state.current = .init(id: UUID(), name: title, index: 3, media: .photo, progress: 0.375,
+                              received: state.received, stage: tr("正在下载"))
+        state.overview = .init(platform: Site.red.label, contents: MediaText.photos(3))
+        return SystemFixture(attributes: attributes, state: state.withThumbnail(bytes, attributes: attributes))
     }
 
     // Each tile uses the widget's actual regions. Empty space in the header
@@ -432,6 +457,8 @@ import UIKit
                 return
             }
             lines.append("PASS: bounded ActivityKit thumbnail, attributes plus content " + String(cost) + " bytes")
+            let sample = SystemFixture(attributes: fixture.attributes, state: fixture.active)
+            try JSONEncoder().encode(sample).write(to: SystemFixture.file, options: .atomic)
             for dark in [true, false] {
                 let file = root.appendingPathComponent(dark ? "ActivityDark.png" : "ActivityLight.png")
                 try await render(gallery(fixture, dark: dark), in: parent, dark: dark, to: file)

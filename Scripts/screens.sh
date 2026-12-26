@@ -119,35 +119,48 @@ shot() {
 }
 # Run after network probes because XCUITest can reinstall the app.
 system_island() {
+  local rc=0 folder=""
   xcrun simctl terminate "$PHONE" "$bundle" || true
   xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug \
     -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator \
     ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" \
     -parallel-testing-enabled NO -only-testing:TideViewerTests/IslandControls \
-    -resultBundlePath build/Island.xcresult test > build/island.log 2>&1 || {
-      tail -120 build/island.log
-      return 1
-    }
-  xcrun xcresulttool get test-results summary --path build/Island.xcresult > build/island-summary.json
-  if python3 -c 'import json,sys; sys.exit(not json.load(open("build/island-summary.json")).get("skippedTests",0))'; then
-    echo "SKIP: simulator declined the Live Activity request" | tee -a out/Build.txt
-    return 0
+    -resultBundlePath build/Island.xcresult test > build/island.log 2>&1 || rc=$?
+  folder=$(xcrun simctl get_app_container "$PHONE" "$bundle" data || true)
+  if [ -n "$folder" ] && [ -f "$folder/Documents/island-system.txt" ]; then
+    cat "$folder/Documents/island-system.txt" | tee -a out/Build.txt
   fi
+  grep 'ISLAND-STATUS' build/island.log | tee -a out/Build.txt || true
+  if [ "$rc" -ne 0 ]; then
+    tail -260 build/island.log
+    xcrun simctl io "$PHONE" screenshot out/IslandRunnerFailure.png || true
+  fi
+  xcrun xcresulttool get test-results summary --path build/Island.xcresult > build/island-summary.json
   xcrun xcresulttool export attachments --path build/Island.xcresult --output-path build/island-captures
   python3 - <<'PY' | tee -a out/Build.txt
-import json, shutil
+import json, shutil, subprocess
 from pathlib import Path
 folder = Path("build/island-captures")
 for test in json.loads((folder/"manifest.json").read_text()):
     for entry in test.get("attachments", []):
-        for name in ("SystemCompact", "SystemExpanded"):
-            if entry.get("suggestedHumanReadableName", "").startswith(name):
-                shutil.copyfile(folder / entry["exportedFileName"], Path("out") / (name + ".png"))
-                print("Captured simulator screen:", name)
+        label = entry.get("suggestedHumanReadableName", "")
+        for name in ("SystemCompact", "SystemExpanded", "IslandFailure"):
+            if name not in label:
+                continue
+            source = folder / entry["exportedFileName"]
+            dest = Path("out") / (name + ".png")
+            if source.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                shutil.copyfile(source, dest)
+            else:
+                subprocess.run(["sips", "-s", "format", "png", str(source), "--out", str(dest)], check=True)
+            print("Captured simulator screen:", name)
+summary = json.loads(Path("build/island-summary.json").read_text())
+assert summary["passedTests"] == 1 and summary["failedTests"] == 0, summary
 for image in ("SystemCompact.png", "SystemExpanded.png"):
     assert (Path("out") / image).stat().st_size > 0
 print("PASS: ActivityKit update after Home press and SpringBoard screenshot capture")
 PY
+  return "$rc"
 }
 # Reuse the iPad job's simulator build. Keep UI automation separate from
 # the photo-library and transfer fixtures, which own their own app data.
@@ -350,13 +363,16 @@ if xcrun simctl ui "$PHONE" increase_contrast enabled; then
   xcrun simctl io "$PHONE" screenshot out/StorageContrast.png
   xcrun simctl ui "$PHONE" increase_contrast disabled
 fi
+# Launch XCTest outside the first-run Photos privacy alert. Its install
+# can change the container, so reacquire it before the next simctl launch.
+system_island
+data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true
 xcrun simctl privacy "$PHONE" reset photos "$bundle"
 xcrun simctl privacy "$PHONE" reset photos-add "$bundle"
 shot "$PHONE" zh-Hans light -LaunchProbe FirstLaunch
 if test -f "$data/Documents/launch.txt"; then cat "$data/Documents/launch.txt" | tee -a out/Build.txt; fi
-system_island
 xcrun simctl shutdown "$PHONE" || true
 boot "$DUO"
 install "$DUO"

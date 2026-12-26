@@ -48,3 +48,25 @@ extension Transfers {
             .eraseToAnyPublisher()
     }
 }
+
+#if !MAIN_APP
+/// Only the foreground fallback panel needs byte updates in the extension.
+/// Snapshot and subscribe on the same actor, preserving submission order even
+/// when a transfer finishes before the panel appears. A nil ID means a reset
+/// or a membership change, so removed items must be looked up again too.
+@MainActor final class ShareTransferBatch: ObservableObject {
+    @Published private(set) var items: [Transfer]
+    private var observation: AnyCancellable?
+
+    init(ids: [UUID], center: Transfers) {
+        let selected = Set(ids)
+        items = ids.compactMap { center.transfer($0) }
+        observation = center.events.updates
+            .filter { change in change.id.map(selected.contains) ?? true }
+            .throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _ in
+                self?.items = ids.compactMap { center.transfer($0) }
+            }
+    }
+}
+#endif

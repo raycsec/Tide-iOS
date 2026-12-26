@@ -92,7 +92,7 @@ enum StreamFiles {
     }
 
     /// Returns the extension of the complete result. Exports do not transcode.
-    static func assemble(_ plan:StreamPlan,folder:URL,to destination:URL,key:KeyProvider=WebNetwork.identity)async throws->String {
+    static func assemble(_ plan:StreamPlan,folder:URL,to destination:URL,key:KeyProvider={ url in try await WebNetwork.identity(url) })async throws->String {
         let fm=FileManager.default
         let temporary=folder.appendingPathComponent("assembly",isDirectory:true)
         if fm.fileExists(atPath:temporary.path){try fm.removeItem(at:temporary)}
