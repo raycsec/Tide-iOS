@@ -82,6 +82,57 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         print("PASS: completed outputs required before abandoned staging cleanup")
         print("PASS: thumbnail age, count, size, replacements, originals, paused parts and account isolation")
     }
+    static func thumbnailFormats() throws {
+        typealias Cache = StorageMaintenance
+        let root = try folder(Space.folder, "Poster formats"), task = try folder(root)
+        let video = try file(task, "video.mp4", age: 60)
+        let png = try file(task, "thumbnail.png", age: 30)
+        let jpg = task.appendingPathComponent("thumbnail.jpg")
+        let unrelated = try file(task, "cover.jpg")
+        let inside = try file(folder(task), "thumbnail.jpg")
+        let state = try file(task, "task.json")
+        let original = try Data(contentsOf: video)
+        guard let (source, stamp) = Cache.thumbnailSource([task.appendingPathComponent("absent.mov"), video])
+        else { preconditionFailure("Missing movie") }
+        func candidates() -> [URL] { Cache.thumbnailCandidates(for: source, stamp: stamp) }
+        precondition(candidates() == [png] && source == video)
+        let encoded = Data(repeating: 1, count: 192)
+        precondition(!Cache.writeThumbnail(Data(), as: .jpeg, for: video, stamp: stamp))
+        precondition(!Cache.writeThumbnail(Data(count: Cache.Thumbnail.limit + 1), as: .jpeg, for: video, stamp: stamp))
+        try fm.createDirectory(at: jpg, withIntermediateDirectories: false)
+        precondition(!Cache.writeThumbnail(encoded, as: .jpeg, for: video, stamp: stamp) && exists(png))
+        try fm.removeItem(at: jpg)
+        precondition(Cache.writeThumbnail(encoded, as: .jpeg, for: video, stamp: stamp))
+        precondition(!exists(png) && candidates() == [jpg])
+        _ = try file(task, "thumbnail.png", age: 5)
+        precondition(candidates() == [jpg, png])
+        Cache.trimThumbnails(in: root, all: false, maxCount: 1)
+        precondition(exists(jpg) && !exists(png), "Both formats must count toward the same limit")
+        precondition(Cache.writeThumbnail(encoded, as: .png, for: video, stamp: stamp))
+        precondition(!exists(jpg) && candidates() == [png])
+        _ = try file(task, "thumbnail.jpg", size: Cache.Thumbnail.limit + 1)
+        precondition(candidates() == [png])
+        Cache.trimThumbnails(in: root, all: false)
+        precondition(!exists(jpg) && exists(png))
+        _ = try file(task, "thumbnail.jpg", age: 15 * 86400)
+        precondition(candidates() == [png])
+        Cache.trimThumbnails(in: root, all: false, now: now)
+        precondition(!exists(jpg), "Expired JPEG was not reclaimed")
+        _ = try file(task, "thumbnail.jpg", age: 20)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(10)], ofItemAtPath: video.path)
+        let newer = Cache.Stamp(video)!
+        precondition(Cache.thumbnailCandidates(for: video, stamp: newer).isEmpty)
+        precondition(!Cache.writeThumbnail(encoded, as: .jpeg, for: video, stamp: stamp))
+        precondition(exists(jpg) && exists(png), "Obsolete writer must leave both files alone")
+        Cache.trimThumbnails(in: root, all: true, keeping: [UUID(uuidString: task.lastPathComponent)!])
+        precondition(exists(jpg) && exists(png))
+        Cache.trimThumbnails(in: root, all: true)
+        precondition(!exists(jpg) && !exists(png))
+        let preserved = try Data(contentsOf: video)
+        precondition(preserved == original && [inside, unrelated, state].allSatisfy(exists))
+        print("PASS: JPEG and PNG publication, fallback, replacement, limits, expiry and protected cleanup")
+    }
+
     static func adaptiveThumbnails() throws {
         typealias Budget = StorageMaintenance.ThumbnailBudget
         let mib: Int64 = 1 << 20
@@ -104,7 +155,8 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         let pending = [UUID(), UUID()]
         let live = try pending.map { try file(folder(root, $0.uuidString), "thumbnail.png", age: 20 * 86400) }
         let videos = try live.map { try file($0.deletingLastPathComponent(), "video.mp4") }
-        let photos = try (1...8).map { try file(folder(root), "thumbnail.png", size: 262144, age: Double($0)) }
+        let photos = try (1...8).map { try file(folder(root), $0.isMultiple(of: 2) ? "thumbnail.jpg" : "thumbnail.png",
+                                               size: 262144, age: Double($0)) }
         let allocated = try photos[0].resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize
         let cap = Int64(max(262144, allocated ?? 0)) * 8
         func trim(_ bytes: Int64, count: Int = 256, all: Bool = false) {
@@ -122,7 +174,8 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         precondition(exists(next) && photos.prefix(5).allSatisfy(exists), "Unnecessary repeated eviction")
         trim(0, count: 0)
         precondition(!exists(next) && !exists(newest) && !photos.contains(where: exists))
-        let many = try (1...170).map { try file(folder(root), "thumbnail.png", age: Double($0)) }
+        let many = try (1...170).map { try file(folder(root), $0.isMultiple(of: 2) ? "thumbnail.jpg" : "thumbnail.png",
+                                                age: Double($0)) }
         trim(.max, count: 8)
         precondition(many.prefix(6).allSatisfy(exists) && !many.dropFirst(6).contains(where: exists))
         trim(0, count: 0, all: true)
@@ -396,6 +449,7 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         try fm.createDirectory(at: Space.folder, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: Space.folder) }
         try thumbnails()
+        try thumbnailFormats()
         try adaptiveThumbnails()
         try publication()
         try history()

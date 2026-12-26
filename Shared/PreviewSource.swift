@@ -87,6 +87,7 @@ struct PreviewDownloads {
 
 extension Transfers {
     func previewFiles() async -> PreviewDownloads {
+        await prepare()
         if let previewSnapshot { return await previewSnapshot.value }
         let snapshot = rows
         let lookup = Task.detached(priority: .userInitiated) { PreviewDownloads(rows: snapshot) }
@@ -162,7 +163,7 @@ actor PreviewIndex {
     // known saved photos. A visible card will check actual access separately.
     func uncachedImages(_ post: Post) async -> [Resource] {
         guard post.site != .web, !Task.isCancelled else { return [] }
-        let photos = post.images.filter { $0.photoSource == nil && $0.urls.count > 1 }
+        let photos = post.images.prefix(PhotoInspector.warmLimit).filter { $0.photoSource == nil && $0.urls.count > 1 }
         guard !photos.isEmpty else { return [] }
         refresh()
         var downloads: PreviewDownloads?

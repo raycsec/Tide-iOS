@@ -5,6 +5,7 @@ extension Transfers {
     /// A restored, deliberately queued row is never an orphaned URLSession task.
     func rebuildAdmission() {
         admission = TransferAdmission()
+        guard activeCount > 0 else {return}
         for item in rows.reversed() where item.active {
             admission.add(item.id, in: item.session, waiting: item.pendingAdmission)
         }

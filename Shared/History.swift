@@ -210,7 +210,7 @@ struct HistoryItem:Codable,Identifiable {
         let job=Task.detached(priority:.userInitiated){ ()->Post? in
             let site=Site.detect(input)
             let id=Self.identity(site:site,url:input,title:"")
-            let match=try? Self.withDatabase { try $0.lookup(input:input,site:site,id:id) }
+            let match=try? Self.withDatabase(whenEmpty: { nil }) { try $0.lookup(input:input,site:site,id:id) }
             guard !Task.isCancelled,let match,let post=match.readSnapshot(),!post.images.isEmpty || !post.videos.isEmpty,
                   HistoryFavorites.key(HistoryItem(post))==HistoryFavorites.key(match) else{return nil}
             return post
@@ -247,12 +247,17 @@ struct HistoryItem:Codable,Identifiable {
 
     /// The lock covers only the store and queue ownership. Decoding galleries,
     /// rendering covers and waiting for UI never happen inside it.
-    private static func withDatabase<T>(_ body: (HistoryDatabase) throws -> T) throws -> T {
+    private static func withDatabase<T>(whenEmpty empty: (() -> T)? = nil,
+                                        _ body: (HistoryDatabase) throws -> T) throws -> T {
         try mutationLock.withLock {
-            if database == nil { database = try HistoryDatabase() }
-            guard let database else { throw HistorySQLite.Failure.invalid }
-            try database.verifyFile()
-            return try body(database)
+            if let database {
+                try database.verifyFile()
+                return try body(database)
+            }
+            if let empty, try !HistoryDatabase.hasInput() { return empty() }
+            let opened = try HistoryDatabase()
+            database = opened
+            return try body(opened)
         }
     }
 
@@ -267,7 +272,7 @@ struct HistoryItem:Codable,Identifiable {
     }
 
     static func favoriteKeys() -> Set<String> {
-        do { return try withDatabase { try $0.favorites() } }
+        do { return try withDatabase(whenEmpty: HistoryFavorites.legacy) { try $0.favorites() } }
         catch {
             report(error, fallback: .unreadable)
             return HistoryFavorites.legacy()
@@ -276,26 +281,23 @@ struct HistoryItem:Codable,Identifiable {
 
     static func page(before: HistoryItem?, limit: Int, favoritesOnly: Bool,
                      search: String, excluding: Set<String>) throws -> [HistoryItem] {
-        do {
-            return try withDatabase {
-                try $0.page(before: before, limit: limit, favoritesOnly: favoritesOnly,
-                            search: search, excluding: excluding)
-            }
-        } catch {
-            report(error, fallback: .unreadable)
-            throw error
+        // A speculative read must not overwrite an unrelated write warning.
+        // HistoryFeed presents and retries a failed user-requested page.
+        try withDatabase(whenEmpty: { [] }) {
+            try $0.page(before: before, limit: limit, favoritesOnly: favoritesOnly,
+                        search: search, excluding: excluding)
         }
     }
 
     static func records(for keys: Set<String>) throws -> [HistoryItem] {
         guard !keys.isEmpty else { return [] }
-        return try withDatabase { try $0.records(keys) }
+        return try withDatabase(whenEmpty: { [] }) { try $0.records(keys) }
     }
 
     static func hiddenDates(for items: [HistoryItem]) throws -> [String: Date] {
         guard !items.isEmpty else { return [:] }
         let keys = Set(items.map(HistoryFavorites.key))
-        var dates = try withDatabase { try $0.hiddenDates(keys) }
+        var dates = try withDatabase(whenEmpty: { [:] }) { try $0.hiddenDates(keys) }
         for item in items {
             let key = HistoryFavorites.key(item)
             if dates[key] == nil { dates[key] = item.legacyHidden }
@@ -306,7 +308,11 @@ struct HistoryItem:Codable,Identifiable {
     /// Full reads are only used by the isolated simulator checks. App screens
     /// use cursor paging, and clipboard previews use the three lookup indexes.
     static func load() -> [HistoryItem] {
-        (try? page(before: nil, limit: .max, favoritesOnly: false, search: "", excluding: [])) ?? []
+        do { return try page(before: nil, limit: .max, favoritesOnly: false, search: "", excluding: []) }
+        catch {
+            report(error, fallback: .unreadable)
+            return []
+        }
     }
 
     static func retained(_ items: [HistoryItem], favorites: Set<String>) -> [HistoryItem] {
@@ -320,22 +326,34 @@ struct HistoryItem:Codable,Identifiable {
         }
     }
 
+    private static let maintenanceLock = NSLock()
+
     /// First gather names using the covering indexes. A WAL commit need not
     /// change the main file's time or size. Recheck every candidate under a
     /// writer transaction before unlinking, including cross-process writers.
     static func maintainSnapshots() {
+        guard maintenanceLock.try() else { return }
+        defer { maintenanceLock.unlock() }
         do {
             try Task.checkCancellation()
-            try withDatabase { try $0.maintain() }
+            // Use a short-lived, independently verified connection so the
+            // backup scan cannot hold the UI's connection or mutation lock.
+            guard mutationLock.try() else { return }
+            let owner = database
+            mutationLock.unlock()
+            let store = try HistoryDatabase(maintenanceOnly: true)
+            if let owner, !store.sameStore(as: owner) { return }
+            try store.maintain()
             try StorageMaintenance.inspectSnapshots(in: details) { candidates in
+                try store.verifyFile()
                 let names = candidates.compactMap { $0.pending ? nil : $0.name }
-                let used = try withDatabase { try $0.references(names) }
+                let used = try store.references(names)
                 for candidate in candidates where !used.contains(candidate.name) {
                     try Task.checkCancellation()
                     if candidate.pending {
                         StorageMaintenance.remove(candidate.file, ifUnchanged: candidate.stamp)
                     } else {
-                        try unlink(candidate.file, name: candidate.name, stamp: candidate.stamp)
+                        try unlink(candidate.file, name: candidate.name, stamp: candidate.stamp, using: store)
                     }
                 }
             }
@@ -345,13 +363,17 @@ struct HistoryItem:Codable,Identifiable {
         }
     }
 
-    private static func unlink(_ file: URL, name: String, stamp: StorageMaintenance.Stamp) throws {
-        try withDatabase { db in
+    private static func unlink(_ file: URL, name: String, stamp: StorageMaintenance.Stamp,
+                               using store: HistoryDatabase? = nil) throws {
+        func remove(_ db: HistoryDatabase) throws {
             try db.sql.transaction {
+                try db.verifyFile()
                 guard try !db.referenced(name) else { return }
                 StorageMaintenance.remove(file, ifUnchanged: stamp)
             }
         }
+        if let store { try remove(store) }
+        else { try withDatabase(remove) }
     }
 
     /// Estimate retained Swift objects without allocating another encoded copy.

@@ -21,12 +21,15 @@ struct BatchDownload {
                         active:[Transfer],album:Bool,allowed:Bool,videoLimit:Int,format:String,retries:Int)async throws->Self {
         let begin=RequestTrace.now
         let useful=rows.filter{$0.selectable && ($0.result?.count(media) ?? 0)>0}
+        // One allowance for optional format probes across the entire selection.
+        // Never put an actual transfer or the album check on this deadline.
+        let deadline=PhotoInspector.downloadDeadline()
         let prepared:[[Transfer]]=try await WebConcurrency.ordered(useful,workers:min(3,WebConcurrency.workers)){ row in
             guard let post=row.post else{return []}
             let choices=ShortcutMedia.select(post,kind:media.rawValue,videoLimit:videoLimit)
             let total=post.historyKeys.count
             let options=await RequestTrace.$current.withValue(post.id) {
-                await PhotoInspector.prepared(choices,site:post.site,preference:format)
+                await PhotoInspector.prepared(choices,site:post.site,preference:format,until:deadline)
             }
             try Task.checkCancellation()
             let fields=["batch_id":batch,"batch_index":String(row.id+1),"media":media.rawValue,"photo_preference":format,"video_limit":String(videoLimit)]

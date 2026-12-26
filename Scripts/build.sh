@@ -35,6 +35,8 @@ check_model build/check-history-archive
 swiftc -parse-as-library -swift-version 5 Shared/DownloadBudget.swift Shared/Ranges.swift Shared/MediaAssembly.swift Tests/MediaAssemblyTest.swift -o build/check-media
 check_model build/check-media
 for target in APP SHARE; do
+  swiftc -parse-as-library -swift-version 6 -D "MAIN_$target" -D TIDE_SCHEDULE_TEST Shared/StorageMaintenance.swift Shared/TransferStore.swift Shared/TransferInventory.swift App/StorageSchedule.swift Tests/StartupTest.swift -o build/check-startup
+  check_model build/check-startup
   swiftc -parse-as-library -swift-version 5 -D "MAIN_$target" Shared/TransferAdmission.swift Tests/TransferAdmissionTest.swift -o build/check-admission
   check_model build/check-admission
   swiftc -parse-as-library -swift-version 5 -D "MAIN_$target" Shared/StorageMaintenance.swift Shared/PreviewLimits.swift Tests/PreviewLimitsTest.swift -o build/check-preview

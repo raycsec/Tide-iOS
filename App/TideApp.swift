@@ -10,16 +10,21 @@ final class Lifecycle:NSObject,UIApplicationDelegate {
         UNUserNotificationCenter.current().delegate=ShareReceiver.shared
         ProcessingWindow.shared.register()
         ContinuedDownloads.shared.register()
-        Transfers.shared.warmForegroundSession()
-        BackgroundStatus.shared.start()
+        Task { @MainActor in
+            let center=Transfers.shared
+            await center.prepare()
+            guard center.inventoryCurrent else{return}
+            BackgroundStatus.shared.start()
+            center.warmForegroundSession()
+        }
         SystemDiagnostics.start()
-        WebSessions.shared.begin()
         return true
     }
     func applicationDidReceiveMemoryWarning(_ application:UIApplication) {
-        DiagnosticLog.record(.memoryWarning,count:Transfers.shared.rows.filter(\.active).count,
+        DiagnosticLog.record(.memoryWarning,count:Transfers.shared.activeCount,
                              fields:["state":String(application.applicationState.rawValue)])
         Task {
+            await ImagePipeline.shared.trimMemory()
             AlbumPreview.purge()
             ActivityArtwork.purge()
             await HistoryCoverStore.shared.purge()
@@ -56,9 +61,93 @@ struct TideApp:App {
 }
 @MainActor final class Incoming:ObservableObject {
     static let shared=Incoming()
-    @Published var shareRequests=[ShareRequest]()
-    @Published var links:ShareLinks?
+
+    enum Destination {
+        case preview(ShareLinks,origin:String)
+        case text(String)
+        case downloads(URL)
+        case delivery(ShareRequest)
+    }
+
+    struct Change:Equatable {
+        let id=UUID()
+        let automatic:Bool
+    }
+
+    @Published private(set) var change=Change(automatic:false)
     @Published var recentBatch:LinkBatchSession?
+    private(set) var pending:Destination?
+    private var deliveries=[ShareRequest]()
+
+    // The most recent explicit action owns navigation. Pending handoffs still
+    // need to enqueue their transfers even when a later preview wins.
+    private func stage(_ destination:Destination?,automatic:Bool=true) {
+        pending=destination
+        change=Change(automatic:automatic)
+    }
+
+    // Keep the Intent entry point independent of SwiftUI subscription timing.
+    var links:ShareLinks? {
+        get {
+            if case .preview(let input,_)?=pending {return input}
+            return nil
+        }
+        set {
+            if let input=newValue {stage(.preview(input,origin:"intent"))}
+            else if case .preview?=pending {takeControl()}
+        }
+    }
+    func receive(_ request:ShareRequest) {
+        deliveries.append(request)
+        stage(.delivery(request))
+    }
+    func receive(_ url:URL) {
+        guard url.scheme?.lowercased()=="tide" else {stage(.text(url.absoluteString));return}
+        switch url.host?.lowercased() {
+        case "downloads":stage(.downloads(url))
+        case "download":
+            let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
+            if let text=args.first(where:{$0.name=="url" || $0.name=="text"})?.value,!text.isEmpty {
+                stage(.text(text))
+            }
+        default:break
+        }
+    }
+    func deferPreview(_ input:ShareLinks,origin:String) {
+        guard pending==nil else{return}
+        stage(.preview(input,origin:origin),automatic:false)
+    }
+    func takeControl() {
+        guard pending != nil else{return}
+        stage(nil,automatic:!deliveries.isEmpty)
+    }
+    func needsFreshQueue(in scene:String?)->Bool {
+        if case .downloads?=pending {return true}
+        return hasDelivery(in:scene)
+    }
+    func hasDelivery(in scene:String?)->Bool {
+        deliveries.contains{$0.scene==nil || $0.scene==scene}
+    }
+
+    /// No state is consumed before the inventory and permissions are ready.
+    func take(in scene:String?)->(packets:[ShareRequest],destination:Destination?) {
+        let ready=deliveries.filter{$0.scene==nil || $0.scene==scene}
+        deliveries.removeAll{$0.scene==nil || $0.scene==scene}
+        if case .delivery(let request)?=pending,!ready.contains(where:{$0.id==request.id}) {
+            return (ready,nil)
+        }
+        defer {pending=nil}
+        return (ready,pending)
+    }
+}
+
+private struct RootPreview:Identifiable {
+    enum Content {
+        case post(Post,URL?)
+        case batch(LinkBatchSession)
+    }
+    let id=UUID()
+    let content:Content
 }
 
 // Keep the system's page height, but let a wide window display both media
@@ -95,78 +184,109 @@ struct Root:View {
     @State private var hint=""
     @State private var parsedInput=ShareLinks()
     @State private var clipboardInput=ShareLinks()
-    @State private var review:LinkBatchSession?
-    @State private var deferredInput:ShareLinks?
+    @State private var preview:RootPreview?
     @State private var card:Post?
     @State private var link:URL?
-    @State private var selected:Post?
-    @State private var selectedInput:URL?
     @State private var busy=false
     @State private var lastChange = -1
     @State private var lookup:Task<Void,Never>?
     @State private var clipTask:Task<Void,Never>?
     @State private var permissionsReady=false
+    @State private var queueReady=false
+    @State private var queueFailed=false
+    @State private var foreground:Task<Void,Never>?
     @State private var requestingAccess=false
-    @State private var deferredLink:URL?
+    @State private var sceneActive=false
     @State private var shareSceneID:String?
     @State private var downloadDestination:DownloadDestination?
     @FocusState private var focused:Bool
-    var body:some View {
-        TabView(selection:$tab) {
-            Tab("提取",systemImage:"link",value:0){home.tabRoot(selected==nil && review==nil)}
+    private var tabs:some View {
+        TabView(selection:Binding(get:{tab},set:{next in
+            guard next != tab else{return}
+            // Switching to the retry placeholder must not discard its input.
+            if !queueFailed {incoming.takeControl()}
+            tab=next
+        })) {
+            Tab("提取",systemImage:"link",value:0){home.tabRoot(preview==nil)}
             Tab("下载",systemImage:"arrow.down.circle",value:1){
-                QueueView(center:center,windowWidth:windowWidth,destination:$downloadDestination)
+                if queueReady { QueueView(center:center,windowWidth:windowWidth,destination:$downloadDestination) }
+                else { queuePlaceholder }
             }
                 .badge(center.events.summary.activeCount)
             Tab("历史",systemImage:"clock",value:2){
-                Timeline(revision:historyRevision,center:center){
-                    historyRevision &+= 1;tab=1
-                }
+                if queueReady {
+                    Timeline(revision:historyRevision,center:center){
+                        historyRevision &+= 1;tab=1
+                    }
+                } else { queuePlaceholder }
             }
             Tab("设置",systemImage:"gearshape",value:3){Settings()}
         }
         .tabViewStyle(.sidebarAdaptable)
+    }
+
+    private var queueWarning:some View {
+        HStack(spacing:8){
+            Label("暂时无法读取下载记录，请重试。",systemImage:"exclamationmark.triangle")
+                .font(.footnote).fixedSize(horizontal:false,vertical:true)
+            Spacer(minLength:0)
+            Button("重试"){resumeForeground()}.frame(minHeight:44)
+        }.padding(.horizontal).background(.regularMaterial)
+    }
+
+    var body:some View {
+        tabs
+        .safeAreaInset(edge:.top,spacing:0){
+            if queueFailed && preview == nil && (queueReady || tab==0 || tab==3) {queueWarning}
+        }
         .background { ShareSceneReader(identifier:$shareSceneID).frame(width:0,height:0) }
         .onGeometryChange(for:CGFloat.self){$0.size.width} action:{width in windowWidth=width}
         .disabled(!permissionsReady)
-        .sheet(item:$selected,onDismiss:{historyRevision &+= 1}){post in
+        .sheet(item:$preview,onDismiss:{historyRevision &+= 1}){shown in
             NavigationStack {
-                Detail(post:post,center:center,input:selectedInput){ _ in selected=nil;tab=1 }
-            }.mediaPage(in:windowWidth)
-        }
-        .sheet(item:$review,onDismiss:{historyRevision &+= 1}){batch in
-            NavigationStack {
-                BatchReview(session:batch,center:center,close:{review=nil}){_ in review=nil;tab=1}
-            }.mediaPage(in:windowWidth)
+                switch shown.content {
+                case .post(let post,let input):
+                    Detail(post:post,center:center,input:input){_ in close(shown,submitted:true)}
+                case .batch(let batch):
+                    BatchReview(session:batch,center:center,close:{close(shown)}){_ in close(shown,submitted:true)}
+                }
+            }
+            .safeAreaInset(edge:.top,spacing:0){
+                if queueFailed {queueWarning}
+            }
+            .mediaPage(in:windowWidth)
         }
         .onReceive(NotificationCenter.default.publisher(for:LinkBatchSession.historyUpdated)){_ in
             historyRevision &+= 1
         }
-        .onOpenURL {url in
-            if permissionsReady {route(url)} else {deferredLink=url}
-        }
-        .onChange(of:incoming.shareRequests.map(\.id)){_,_ in
-            if permissionsReady && phase == .active {_=acceptShareRequests()}
+        .onOpenURL {incoming.receive($0)}
+        .onChange(of:incoming.change){_,change in
+            guard change.automatic else{return}
+            if incoming.pending != nil {lookup?.cancel();busy=false}
+            if permissionsReady && sceneActive {resumeForeground()}
         }
         .onChange(of:shareSceneID){_,_ in
-            if permissionsReady && phase == .active {_=acceptShareRequests()}
+            if permissionsReady && sceneActive && incoming.hasDelivery(in:shareSceneID) {resumeForeground()}
         }
-        .onReceive(incoming.$links){input in
-            guard let input else{return}
-            incoming.links=nil;selected=nil
-            if permissionsReady {openLinks(input,origin:"intent")} else {deferredInput=input}
+        .task {
+            await center.prepare()
+            guard !Task.isCancelled else{return}
+            guard center.inventoryCurrent else{queueUnavailable();return}
+            queueReady=true
+            BackgroundStatus.shared.start()
+            center.warmForegroundSession()
         }
-        .task{await LocalStorage.maintain()}
-        .task(id:phase){
-            guard phase == .active else{return}
-            // A long foreground session can span the retention boundary too.
-            while !Task.isCancelled {
-                do {try await Task.sleep(for:.seconds(86400))} catch {return}
-                await LocalStorage.maintain()
-            }
+        .task(id:phase == .active && queueReady && !queueFailed){
+            guard phase == .active,queueReady,!queueFailed else{return}
+            await LocalStorage.scheduleMaintenance()
         }
         .onChange(of:phase,initial:true){_,now in
+            sceneActive=now == .active
             if now == .active {activate()}
+            if now == .background {
+                foreground?.cancel()
+                center.requireRefreshOnActivation()
+            }
         }
         .onChange(of:tab){_,current in
             if current != 1 {downloadDestination=nil}
@@ -179,75 +299,96 @@ struct Root:View {
         .onChange(of:showActivity){_,enabled in center.activityPreferenceChanged(enabled)}
         .onChange(of:showActivityCover){_,_ in center.liveDownloads.coverPreferenceChanged(rows:center.rows)}
         #if DEBUG && targetEnvironment(simulator)
-        .task {
-            let args=ProcessInfo.processInfo.arguments
-            guard args.contains("-TideUITest") else{return}
-            if args.contains("-BackgroundProbe"){await BackgroundProbe.run();return}
-            if args.contains("-ActivityProbe"){await ActivityProbe.run();return}
-            if args.contains("-WebTransferProbe"){selected=await WebProbe.run();return}
-            var sample=SimulatorProbe.example()
-            card=sample;link=sample.source
-            if args.contains("-LinkBatchProbe") || args.contains("-ClipboardBatchProbe") {
-                clipboardInput=BatchProbe.sample
-                card=nil;link=nil
-                if args.contains("-LinkBatchProbe") {
-                    let session=BatchProbe.session()
-                    incoming.recentBatch=session;review=session
-                }
-                return
-            }
-            if args.contains("-PadHistoryProbe"){
-                let work=SimulatorProbe.mixedExample()
-                HistoryItem.record(work)
-                historyRevision &+= 1
-                tab=2
-                return
-            }
-            if args.contains("-GalleryProbe"){selected=sample}
-            else if args.contains("-CheckVersions"){selected=SimulatorProbe.photoExample()}
-            else if args.contains("-CheckPaging") || args.contains("-GalleryPagesProbe"){
-                var pages=sample
-                let black=SimulatorProbe.blackPhoto().images
-                pages.images=args.contains("-GalleryPagesProbe") ? black+sample.images:sample.images+black
-                selected=pages
-            }
-            else if args.contains("-GalleryDarkProbe") || args.contains("-CheckAlbumLink"){
-                do {selected=try await SimulatorProbe.blackAlbumPhoto()}
-                catch {hint=error.localizedDescription}
-            }
-            else if args.contains("-PhotoProbe"){selected=SimulatorProbe.photoExample()}
-            else if args.contains("-DuplicateProbe"){selected=SimulatorProbe.duplicateExample()}
-            else if args.contains("-MixedProbe"){selected=SimulatorProbe.mixedExample()}
-            else if args.contains("-PreviewProbe"){selected=sample}
-            else if args.contains("-FormatsProbe"){
-                let cover=sample.cover
-                let specs:[(Int,Int,Double)]=[(15360,8640,50),(3840,2160,60000.0/1001),(3840,2160,50),(1920,1080,30000.0/1001),(1920,1080,24000.0/1001),(1080,1920,25)]
-                sample.videos=specs.enumerated().map{index,spec in
-                    let url=URL(string:"https://media.example.org/debug-\(index).mp4")!
-                    let rate=[88000000,26600000,22500000,9900000,7200000,5200000][index]
-                    SizeHeader.record(url,metadata:["contentLength":rate*10])
-                    return Resource(kind:.video,urls:[url],preview:cover,w:spec.0,h:spec.1,rate:rate,fps:spec.2,codec:"HEVC")
-                }
-                selected=sample
-            }
-            else if args.contains("-FavoritesProbe"){
-                let record=SimulatorProbe.historyExample()
-                HistoryItem.record(record)
-                HistoryItem.setFavorite(HistoryItem(record),favorite:true)
-                historyRevision &+= 1
-                tab=2
-            }
-            else if args.contains("-HistoryProbe") || args.contains("-LongHistoryProbe"){tab=2}
-            else if ["-LogsProbe","-LogDetailProbe","-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe","-LicenseProbe"].contains(where:args.contains){tab=3}
-            else if args.contains("-YouTubeProbe"){tab=3}
-            else if args.contains("-StorageProbe"){tab=3}
-            else if args.contains("-DownloadProbe") || args.contains("-BatchProbe") || args.contains("-QueueFilterProbe"){tab=1}
-            else if args.contains("-QueuePauseProbe") || args.contains("-TaskLogProbe"){tab=1}
-            else if args.contains("-DetailProbe"){tab=2}
-            else if args.contains("-URLProbe"){await SimulatorProbe.run()}
-        }
+        .task {await runSimulatorProbe()}
         #endif
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private func runSimulatorProbe() async {
+        let args=ProcessInfo.processInfo.arguments
+        guard args.contains("-TideUITest") else{return}
+        await center.prepare()
+        queueReady=true
+        if args.contains("-BackgroundProbe"){await BackgroundProbe.run();return}
+        if args.contains("-ActivityProbe"){await ActivityProbe.run();return}
+        if args.contains("-WebTransferProbe"){present(await WebProbe.run());return}
+        var sample=SimulatorProbe.example()
+        card=sample;link=sample.source
+        if args.contains("-LinkBatchProbe") || args.contains("-ClipboardBatchProbe") {
+            clipboardInput=BatchProbe.sample
+            card=nil;link=nil
+            if args.contains("-LinkBatchProbe") {
+                let session=BatchProbe.session()
+                incoming.recentBatch=session;present(session)
+            }
+            return
+        }
+        if args.contains("-PadHistoryProbe"){
+            let work=SimulatorProbe.mixedExample()
+            HistoryItem.record(work)
+            historyRevision &+= 1
+            tab=2
+            return
+        }
+        if args.contains("-GalleryProbe"){present(sample)}
+        else if args.contains("-CheckVersions"){present(SimulatorProbe.photoExample())}
+        else if args.contains("-CheckPaging") || args.contains("-GalleryPagesProbe"){
+            var pages=sample
+            let black=SimulatorProbe.blackPhoto().images
+            pages.images=args.contains("-GalleryPagesProbe") ? black+sample.images:sample.images+black
+            present(pages)
+        }
+        else if args.contains("-GalleryDarkProbe") || args.contains("-CheckAlbumLink"){
+            do {present(try await SimulatorProbe.blackAlbumPhoto())}
+            catch {hint=error.localizedDescription}
+        }
+        else if args.contains("-PhotoProbe"){present(SimulatorProbe.photoExample())}
+        else if args.contains("-DuplicateProbe"){present(SimulatorProbe.duplicateExample())}
+        else if args.contains("-MixedProbe"){present(SimulatorProbe.mixedExample())}
+        else if args.contains("-PreviewProbe"){present(sample)}
+        else if args.contains("-FormatsProbe"){
+            let cover=sample.cover
+            let specs:[(Int,Int,Double)]=[(15360,8640,50),(3840,2160,60000.0/1001),(3840,2160,50),(1920,1080,30000.0/1001),(1920,1080,24000.0/1001),(1080,1920,25)]
+            sample.videos=specs.enumerated().map{index,spec in
+                let url=URL(string:"https://media.example.org/debug-\(index).mp4")!
+                let rate=[88000000,26600000,22500000,9900000,7200000,5200000][index]
+                SizeHeader.record(url,metadata:["contentLength":rate*10])
+                return Resource(kind:.video,urls:[url],preview:cover,w:spec.0,h:spec.1,rate:rate,fps:spec.2,codec:"HEVC")
+            }
+            present(sample)
+        }
+        else if args.contains("-FavoritesProbe"){
+            let record=SimulatorProbe.historyExample()
+            HistoryItem.record(record)
+            HistoryItem.setFavorite(HistoryItem(record),favorite:true)
+            historyRevision &+= 1
+            tab=2
+        }
+        else if args.contains("-HistoryProbe") || args.contains("-LongHistoryProbe"){tab=2}
+        else if ["-LogsProbe","-LogDetailProbe","-ConfigProbe","-GuideProbe","-AboutProbe","-PrefsProbe","-AccountProbe","-AccessProbe","-LicenseProbe"].contains(where:args.contains){tab=3}
+        else if args.contains("-YouTubeProbe"){tab=3}
+        else if args.contains("-StorageProbe"){tab=3}
+        else if args.contains("-DownloadProbe") || args.contains("-BatchProbe") || args.contains("-QueueFilterProbe"){tab=1}
+        else if args.contains("-QueuePauseProbe") || args.contains("-TaskLogProbe"){tab=1}
+        else if args.contains("-DetailProbe"){tab=2}
+        else if args.contains("-URLProbe"){await SimulatorProbe.run()}
+    }
+    #endif
+
+    private func queueUnavailable(){
+        queueFailed=true
+    }
+
+    @ViewBuilder private var queuePlaceholder:some View {
+        if queueFailed {
+            ContentUnavailableView {
+                Label("暂时无法读取下载记录，请重试。",systemImage:"exclamationmark.triangle")
+            } actions:{
+                Button("重试") {resumeForeground()}
+            }
+        } else {ProgressView()}
+    }
+
     var home:some View {
         NavigationStack {
             GeometryReader{geo in
@@ -274,7 +415,7 @@ struct Root:View {
                     if let recentBatch=incoming.recentBatch {
                         ToolbarItem(placement:.topBarTrailing){
                             Button("最近批量预览",systemImage:"clock.arrow.circlepath"){
-                                focused=false;review=recentBatch
+                                incoming.takeControl();focused=false;present(recentBatch)
                             }.disabled(busy).accessibilityIdentifier("home.recentBatch")
                         }
                     }
@@ -295,7 +436,7 @@ struct Root:View {
                     if input.repeats>0 {Text(MediaText.repeats(input.repeats)).font(.caption).foregroundStyle(.secondary)}
                 }
             }
-            Button {openLinks(input,origin:"clipboard")} label:{
+            Button {incoming.takeControl();openLinks(input,origin:"clipboard")} label:{
                 Label("批量预览",systemImage:"eye").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
             }.buttonStyle(.glassProminent).controlSize(.large).tint(.action).disabled(busy)
                 .accessibilityIdentifier("home.clipboardBatch")
@@ -313,7 +454,7 @@ struct Root:View {
                 Color.clear.frame(width:compact ? 64:86,height:compact ? 76:96)
                     .overlay{
                         if let post=card,let item=post.images.first ?? post.videos.first {
-                            MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source),postCover:true)
+                            MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source),postCover:true,thumbnailPixels:280)
                         }else{SiteBadge(site:Site.detect(u))}
                     }.clipShape(.rect(cornerRadius:15))
                 VStack(alignment:.leading,spacing:6){
@@ -324,7 +465,8 @@ struct Root:View {
                 Spacer(minLength:0)
             }.padding(.bottom,6)
             Button {
-                if let post=card {selectedInput=u;selected=post} else {open(u.absoluteString)}
+                incoming.takeControl()
+                if let post=card {present(post,input:u)} else {open(u.absoluteString)}
             } label:{Label("直接预览",systemImage:"eye").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
             .buttonStyle(.glassProminent).controlSize(.large).tint(.action).disabled(busy)
         }.panel()
@@ -376,6 +518,7 @@ struct Root:View {
                 } label:{Label("粘贴",systemImage:"doc.on.clipboard").frame(maxWidth:.infinity)}
                 .buttonStyle(.glass).controlSize(.large)
                 Button {
+                    incoming.takeControl()
                     if busy {lookup?.cancel();busy=false} else {open(value)}
                 } label:{
                     if busy {Label("取消解析",systemImage:"xmark").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
@@ -385,16 +528,41 @@ struct Root:View {
             }
         }.panel()
     }
-    func route(_ url:URL){
-        guard url.scheme?.lowercased()=="tide" else{return}
-        if url.host?.lowercased()=="downloads" {
-            center.reload()
+    private func closePreview() {
+        if case .batch(let active)?=preview?.content {active.stop()}
+        preview=nil
+    }
+    private func close(_ original:RootPreview,submitted:Bool=false) {
+        guard preview?.id==original.id else{return}
+        closePreview()
+        if submitted {tab=1}
+    }
+    private func present(_ post:Post?,input:URL?=nil) {
+        closePreview()
+        if let post {preview=RootPreview(content:.post(post,input))}
+    }
+    private func present(_ session:LinkBatchSession) {
+        if case .batch(let active)?=preview?.content,active === session {return}
+        closePreview()
+        preview=RootPreview(content:.batch(session))
+    }
+    private func route(_ destination:Incoming.Destination) {
+        switch destination {
+        case .preview(let input,let origin):
+            openLinks(input,origin:origin)
+        case .text(let text):
+            closePreview()
+            tab=0
+            open(text)
+        case .downloads(let url):
             showDownloads(.activity(url,in:center))
-            return
+        case .delivery(let request):
+            if let batch=request.resultBatch {showDownloads(.result(batch,in:center))}
+            else {
+                let ids=request.packet.selection.map(\.id)
+                showDownloads(.init(ids:ids.isEmpty ? nil:ids))
+            }
         }
-        let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
-        guard url.scheme=="tide",url.host=="download" else{return}
-        if let text=args.first(where:{$0.name=="url" || $0.name=="text"})?.value {open(text)}
     }
     func open(_ text:String){
         lookup?.cancel();focused=false;busy=true
@@ -406,39 +574,54 @@ struct Root:View {
         }
     }
     private func openLinks(_ input:ShareLinks,origin:String){
+        if !queueReady || queueFailed {
+            lookup?.cancel();busy=true
+            lookup=Task {
+                await center.prepare()
+                guard !Task.isCancelled else{return}
+                busy=false
+                guard center.inventoryCurrent else{
+                    incoming.deferPreview(input,origin:origin)
+                    queueUnavailable()
+                    return
+                }
+                queueReady=true;queueFailed=false
+                openLinks(input,origin:origin)
+            }
+            return
+        }
         guard let url=input.first else{DiagnosticLog.record(.resolveFailed,fields:["reason":"input.no_url"]);hint=tr("没有识别到有效链接");return}
         if input.multiple {
             lookup?.cancel();busy=false;focused=false;tab=0;hint=""
-            if let recentBatch=incoming.recentBatch,recentBatch.input.urls==input.urls {review=recentBatch;return}
-            review?.stop()
+            if let recentBatch=incoming.recentBatch,recentBatch.input.urls==input.urls {present(recentBatch);return}
             let session=LinkBatchSession(input,origin:origin)
-            incoming.recentBatch=session;review=session
+            incoming.recentBatch=session;present(session)
             return
         }
-        review?.stop();review=nil
+        closePreview()
         lookup?.cancel();focused=false;busy=true;tab=0;hint=""
         lookup=Task {
             defer{if !Task.isCancelled {busy=false}}
             if url==link,card==nil,let clipTask {
                 await clipTask.value
                 guard !Task.isCancelled else{return}
-                if url==link,let card {selectedInput=url;selected=card;return}
+                if url==link,let card {present(card,input:url);return}
             }
             do {
                 let post=try await Resolver.resolve(url,retries:retries,preview:true)
-                if !Task.isCancelled {selectedInput=url;selected=post}
+                if !Task.isCancelled {present(post,input:url)}
             } catch {
                 if !Task.isCancelled {
                     if let last=await HistoryItem.preview(for:url),!Task.isCancelled {
                         RequestTrace.action("parse.snapshot_fallback",trace:last.id,values:TracePrivacy.endpoint(url))
-                        selectedInput=url;selected=last
+                        present(last,input:url)
                     }else if !Task.isCancelled {hint=error.localizedDescription}
                 }
             }
         }
     }
     private func activate(){
-        center.warmForegroundSession()
+        if queueReady {center.warmForegroundSession()}
         guard !requestingAccess else{return}
         if permissionsReady {resumeForeground();return}
         requestingAccess=true
@@ -447,51 +630,41 @@ struct Root:View {
             permissionsReady=true
             requestingAccess=false
             // The system prompt can return before the scene becomes active again.
-            if phase == .active && UIApplication.shared.applicationState == .active {resumeForeground()}
+            if sceneActive && UIApplication.shared.applicationState == .active {resumeForeground()}
         }
     }
     private func showDownloads(_ destination:DownloadDestination) {
         clipTask?.cancel();lookup?.cancel();busy=false
-        selected=nil;review?.stop();review=nil;focused=false
+        closePreview();focused=false
         downloadDestination=destination
         tab=1
     }
-    private func acceptShareRequests()->Bool {
-        guard !incoming.shareRequests.isEmpty else{return false}
-        let requests=incoming.shareRequests.filter{$0.scene==nil || $0.scene==shareSceneID}
-        guard let latest=requests.last else{return false}
-        incoming.shareRequests.removeAll{$0.scene==nil || $0.scene==shareSceneID}
-        center.reload()
-        for request in requests where !request.packet.selection.isEmpty {
-            Self.acceptShare(request.packet,center:center)
-        }
-        if let batch=latest.resultBatch {
-            showDownloads(.result(batch,in:center))
-        } else {
-            let ids=latest.packet.selection.map(\.id)
-            showDownloads(.init(ids:ids.isEmpty ? nil : ids))
-        }
-        historyRevision &+= 1
-        return true
-    }
     private func resumeForeground(){
-        WebSessions.shared.begin()
-        Task{await DiagnosticLog.maintain()}
-        if acceptShareRequests(){return}
-        historyRevision &+= 1
-        if let url=deferredLink,url.scheme?.lowercased()=="tide",url.host?.lowercased()=="downloads" {
-            deferredLink=nil
-            route(url)
-            return
+        guard permissionsReady && sceneActive else{return}
+        foreground?.cancel()
+        let requested=incoming.change.id
+        foreground=Task { @MainActor in
+            guard !Task.isCancelled,sceneActive,incoming.change.id==requested else{return}
+            let fresh=incoming.needsFreshQueue(in:shareSceneID)
+            if fresh {await center.reload(requireFresh:true)}
+            else {await center.activateQueue()}
+            guard !Task.isCancelled,sceneActive,incoming.change.id==requested else{return}
+            // didMoveToWindow can reveal the destination scene during the
+            // first inventory scan. A handoff always needs a fresh inventory.
+            if !fresh && incoming.hasDelivery(in:shareSceneID) {resumeForeground();return}
+            guard center.inventoryCurrent else{queueUnavailable();return}
+            queueReady=true;queueFailed=false
+            BackgroundStatus.shared.start()
+            center.warmForegroundSession()
+            WebSessions.shared.begin()
+            let next=incoming.take(in:shareSceneID)
+            for request in next.packets where !request.packet.selection.isEmpty {
+                Self.acceptShare(request.packet,center:center)
+            }
+            historyRevision &+= 1
+            if let destination=next.destination {route(destination)}
+            else if next.packets.isEmpty && incoming.pending==nil {readPasteboard()}
         }
-        center.reload()
-        if let input=deferredInput {
-            deferredInput=nil
-            openLinks(input,origin:"intent")
-        } else if let url=deferredLink {
-            deferredLink=nil
-            if url.scheme=="tide" {route(url)} else {open(url.absoluteString)}
-        } else {readPasteboard()}
     }
     static func clipboardParts()->[String] {
         let board=UIPasteboard.general
@@ -507,7 +680,7 @@ struct Root:View {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-TideUITest") || ProcessInfo.processInfo.arguments.contains("-GalleryProbe"){return}
         #endif
-        guard permissionsReady,autoClip,tab==0,selected==nil,review==nil,!busy else{return}
+        guard permissionsReady,sceneActive,incoming.pending==nil,autoClip,tab==0,preview==nil,!busy else{return}
         let pb=UIPasteboard.general
         guard lastChange != pb.changeCount else{return}
         lastChange=pb.changeCount

@@ -255,7 +255,12 @@ enum ActivityArtwork {
         // in-flight gallery request if the transfer already has local media.
         var files = sources.filter(\.isFileURL)
         if let row {
-            let paths = item.kind == .video ? [row.file("thumbnail.png")] : [row.primary, row.resultURL]
+            let paths: [URL]
+            if item.kind == .video {
+                if let (movie, stamp) = StorageMaintenance.thumbnailSource([row.resultURL, row.primary]) {
+                    paths = StorageMaintenance.thumbnailCandidates(for: movie, stamp: stamp)
+                } else { paths = [] }
+            } else { paths = [row.primary, row.resultURL] }
             files += paths.filter { seen.insert($0).inserted && FileManager.default.isReadableFile(atPath: $0.path) }
         }
         let join = files.isEmpty && row?.active == true && row?.phase != .processing

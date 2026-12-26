@@ -38,18 +38,37 @@ final class HistoryDatabase {
 
     /// Missing, unavailable and malformed files have different meanings.
     /// Never create a second empty library over unreadable data.
-    private static func checkedFile(_ file: URL) throws -> Stamp? {
-        if let stamp = Stamp(file) { return stamp }
-        do { _ = try FileManager.default.attributesOfItem(atPath: file.path); throw Failure.invalid }
-        catch CocoaError.fileReadNoSuchFile { return nil }
-        catch CocoaError.fileNoSuchFile { return nil }
+    private static func exists(_ file: URL) throws -> Bool {
+        do { _ = try FileManager.default.attributesOfItem(atPath: file.path); return true }
+        catch CocoaError.fileReadNoSuchFile { return false }
+        catch CocoaError.fileNoSuchFile { return false }
     }
 
-    init() throws {
+    private static func checkedFile(_ file: URL) throws -> Stamp? {
+        if let stamp = Stamp(file) { return stamp }
+        guard try !exists(file) else { throw Failure.invalid }
+        return nil
+    }
+
+    /// Pure reads must not create a library or claim a migration slot on
+    /// first run. Treat only confirmed absence as empty, never an I/O error.
+    static func hasInput() throws -> Bool {
+        guard StorageMaintenance.directory(Space.root) else { throw Failure.invalid }
+        for file in [HistoryItem.path, HistoryItem.legacyPath, marker, journal,
+                     Space.root.appendingPathComponent("history.sqlite-shm")] {
+            if try exists(file) { return true }
+        }
+        return false
+    }
+
+    init(maintenanceOnly: Bool = false) throws {
         guard StorageMaintenance.directory(Space.root) else { throw Failure.invalid }
         let file = HistoryItem.path
         let stamp = try Self.checkedFile(file)
         let marker = try Self.checkedFile(Self.marker)
+        // Housekeeping can use only a verified, fully installed library.
+        // It must never initialize an empty store or import legacy history.
+        if maintenanceOnly, marker == nil || stamp == nil { throw Failure.invalid }
         if marker != nil && (stamp?.bytes ?? 0) < 512 { throw Failure.invalid }
         if stamp == nil {
             guard DownloadBudget.permitsWrite(256 * 1024, at: Space.root),
@@ -67,7 +86,8 @@ final class HistoryDatabase {
                     db.int("PRAGMA user_version") == 1 else { throw Failure.invalid }
             try db.configureVacuum(importProgress: progress)
         }
-        guard try db.first("PRAGMA journal_mode=WAL") == "wal" else { throw Failure.invalid }
+        let journalMode = maintenanceOnly ? "PRAGMA journal_mode" : "PRAGMA journal_mode=WAL"
+        guard try db.first(journalMode) == "wal" else { throw Failure.invalid }
         try db.execute("""
             PRAGMA synchronous=FULL;
             PRAGMA journal_size_limit=2097152;
@@ -85,14 +105,20 @@ final class HistoryDatabase {
         guard try db.int("PRAGMA user_version") == 1,
               let id = try db.first("SELECT id FROM meta"), UUID(uuidString: id) != nil,
               let installed = Stamp(file) else { throw Failure.invalid }
+        if maintenanceOnly, installed.fileNumber != stamp?.fileNumber { throw Failure.invalid }
         if try Self.checkedFile(Self.marker) == nil {
+            guard !maintenanceOnly else { throw Failure.invalid }
             guard try db.first("PRAGMA quick_check(1)") == "ok" else { throw Failure.invalid }
             try Data(id.utf8).write(to: Self.marker, options: .atomic)
         }
-        guard StorageMaintenance.read(Self.marker, limit: 64) == Data(id.utf8) else { throw Failure.invalid }
         sql = db
         fileNumber = installed.fileNumber
         identifier = id
+        try verifyFile()
+    }
+
+    func sameStore(as other: HistoryDatabase) -> Bool {
+        identifier == other.identifier && fileNumber == other.fileNumber
     }
 
     func verifyFile() throws {
@@ -293,7 +319,8 @@ final class HistoryDatabase {
     func page(before: HistoryItem?, limit: Int, favoritesOnly: Bool,
               search: String, excluding: Set<String>) throws -> [HistoryItem] {
         guard limit > 0 else { return [] }
-        let matchingSites = Set(Site.allCases.filter { $0.label.localizedCaseInsensitiveContains(search) }.map(\.rawValue))
+        let matchingSites = search.isEmpty ? Set<String>() :
+            Set(Site.allCases.filter { $0.label.localizedCaseInsensitiveContains(search) }.map(\.rawValue))
         var values: [Value] = [], filters = [String]()
         if let before {
             filters.append("(updated,key) < (?,?)")
@@ -435,10 +462,26 @@ final class HistoryDatabase {
         let revision = try sql.int("PRAGMA data_version")
         guard try sql.first("PRAGMA quick_check(1)") == "ok",
               try sql.first("PRAGMA foreign_key_check") == nil else { return }
-        try sql.rows(Self.select) { row in
+        // Release the WAL read snapshot between batches. A peer write
+        // invalidates the entire proof, including the preceding integrity
+        // checks. Retry on a later pass instead of pinning more WAL frames.
+        let batch = try sql.prepare("""
+            SELECT key,snapshot,payload,rowid FROM works
+            WHERE rowid>=? ORDER BY rowid LIMIT 128
+            """)
+        var cursor = Int64.min
+        while true {
             try Task.checkCancellation()
-            _ = try Self.decode(row)
-            return true
+            guard try sql.int("PRAGMA data_version") == revision else { return }
+            var last: Int64?
+            try batch.rows([.number(cursor)]) { row in
+                try Task.checkCancellation()
+                _ = try Self.decode(row)
+                last = try row.int(3)
+                return true
+            }
+            guard let last, last < Int64.max else { break }
+            cursor = last + 1
         }
         try sql.transaction {
             try Task.checkCancellation()

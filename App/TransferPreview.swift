@@ -1,5 +1,44 @@
 import SwiftUI
 
+/// Only 300 px local movie frames enter this encoder. Album and network
+/// previews never become persistent copies in a transfer folder.
+enum RecordThumbnail {
+    typealias Encoded = (data: Data, type: StorageMaintenance.Thumbnail)
+
+    static func encode(_ frame: UIImage) -> Encoded? {
+        guard !Task.isCancelled, let bitmap = frame.cgImage,
+              (1...300).contains(bitmap.width), (1...300).contains(bitmap.height) else { return nil }
+        if bitmap.width * bitmap.height > 4096, opaque(bitmap),
+           let data = frame.jpegData(compressionQuality: 0.82), !data.isEmpty,
+           data.count <= StorageMaintenance.Thumbnail.limit { return (data, .jpeg) }
+        guard let data = frame.pngData(), !data.isEmpty,
+              data.count <= StorageMaintenance.Thumbnail.limit else { return nil }
+        return (data, .png)
+    }
+
+    // AVAssetImageGenerator can return uniformly opaque BGRA. Alpha support
+    // alone does not mean the frame contains transparent pixels.
+    private static func opaque(_ bitmap: CGImage) -> Bool {
+        switch bitmap.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return true
+        case .alphaOnly: return false
+        default: break
+        }
+        let width = bitmap.width, height = bitmap.height
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return false }
+        context.setBlendMode(.copy)
+        context.draw(bitmap, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return withExtendedLifetime(context) {
+            let bytes = data.assumingMemoryBound(to: UInt8.self)
+            for offset in stride(from: 3, to: width * height * 4, by: 4) where bytes[offset] != 255 { return false }
+            return true
+        }
+    }
+}
+
 /// Thumbnails are separate from original assets. No image is ever written to an original URL.
 actor RecordCoverStore {
     static let shared=RecordCoverStore()
@@ -7,6 +46,7 @@ actor RecordCoverStore {
         let id:UUID
         let generation:UUID
         let completed:Bool
+        let album:Bool
     }
     private var work=[Key:Task<UIImage?,Never>]()
     private var epoch=UUID()
@@ -24,9 +64,15 @@ actor RecordCoverStore {
     }
     // Commit on this actor so purge() fences off all previous writers. Check
     // the disk budget during long sessions as well as on the next launch.
-    private func store(_ data:Data,for item:Transfer,ticket:UUID) async {
-        guard ticket==epoch,!Task.isCancelled,!data.isEmpty,data.count<=1024*1024 else{return}
-        let promised=await MainActor.run {Transfers.shared.monitor.reserved}
+    private func store(_ encoded:RecordThumbnail.Encoded, for item:Transfer, ticket:UUID,
+                       movie:URL, stamp:StorageMaintenance.Stamp) async {
+        guard ticket==epoch,!Task.isCancelled else{return}
+        let id=item.id, generation=item.generation
+        guard let promised=await MainActor.run(body:{ () -> Int64? in
+            let center=Transfers.shared
+            guard center.transfer(id,generation:generation) != nil else{return nil}
+            return center.monitor.reserved
+        }) else{return}
         guard ticket==epoch,!Task.isCancelled else{return}
         let budget=LocalStorage.thumbnailBudget(promised:promised)
         guard budget.writable else {
@@ -36,9 +82,8 @@ actor RecordCoverStore {
             return
         }
         lowSpace=false
-        guard StorageMaintenance.directory(Space.root),StorageMaintenance.directory(item.folder) else{return}
-        do {try data.write(to:item.file("thumbnail.png"),options:.atomic)} catch {return}
-        addedBytes+=data.count
+        guard StorageMaintenance.writeThumbnail(encoded.data,as:encoded.type,for:movie,stamp:stamp) else{return}
+        addedBytes+=encoded.data.count
         addedCount+=1
         scheduleTrim()
     }
@@ -60,11 +105,10 @@ actor RecordCoverStore {
         let cacheKey:NSString? = !album && item.phase == .finished
             ? (item.id.uuidString+item.generation.uuidString) as NSString : nil
         if let cacheKey,let image=memory.object(forKey:cacheKey){return image}
-        let key=Key(id:item.id,generation:item.generation,completed:item.phase == .finished)
+        let key=Key(id:item.id,generation:item.generation,completed:item.phase == .finished,album:album)
         if let current=work[key] {return await current.value}
         let ticket=epoch
         let task=Task.detached(priority:.userInitiated){ () -> UIImage? in
-            let disk=item.file("thumbnail.png")
             let fm=FileManager.default
             func still(_ url:URL)async->UIImage? {
                 guard fm.fileExists(atPath:url.path) else{return nil}
@@ -77,16 +121,23 @@ actor RecordCoverStore {
                 if let image=await still(item.primary){return image}
                 if item.asset.kind == .live,let image=await still(item.resultURL){return image}
             }
-            if let stamp=StorageMaintenance.Stamp(disk),stamp.bytes<=1024*1024,let saved=await still(disk){return saved}
             let videos=item.asset.kind == .video ? [item.resultURL,item.primary] : item.asset.kind == .live ? [item.secondary]:[]
-            let available=videos.first{fm.fileExists(atPath:$0.path)}
+            let available=StorageMaintenance.thumbnailSource(videos)
+            if let (movie, stamp)=available {
+                for file in StorageMaintenance.thumbnailCandidates(for:movie,stamp:stamp) {
+                    if let saved=await still(file), StorageMaintenance.Stamp(movie)==stamp {return saved}
+                }
+            }
             let poster=item.asset.preview
             if let poster,let cached=await ImagePipeline.shared.existingPreview([poster],site:item.site) {
                 return cached
             }
-            if let url=available {
-                if let image=await PreviewPoster.frame(url,pixels:300), !Task.isCancelled {
-                    if let data=image.pngData() {await self.store(data,for:item,ticket:ticket)}
+            if let (url, stamp)=available {
+                if let image=await PreviewPoster.frame(url,pixels:300), !Task.isCancelled,
+                   StorageMaintenance.Stamp(url)==stamp {
+                    if let encoded=RecordThumbnail.encode(image) {
+                        await self.store(encoded,for:item,ticket:ticket,movie:url,stamp:stamp)
+                    }
                     return image
                 }
             }

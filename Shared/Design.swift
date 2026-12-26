@@ -59,19 +59,28 @@ actor ImagePipeline {
     private let cache = NSCache<NSString, UIImage>()
     private enum Result {
         case ready(UIImage), unavailable, retry
+        // The lease stays alive only while this transfer's readers need it.
+        case input(@Sendable (Int) async -> UIImage?)
+    }
+    private struct Reader {
+        let pixels: Int
+        let reply: CheckedContinuation<Result, Never>
     }
     private struct Flight {
         let ticket: UUID
+        let cacheVersion: UUID
+        let source: String
         let url: URL
         let site: Site
-        let pixels: Int
         var task: Task<Void, Never>?
-        var subscribers: [UUID: CheckedContinuation<Result, Never>]
+        var subscribers: [UUID: Reader]
+        var pixels: Int { subscribers.values.reduce(0) { max($0, $1.pixels) } }
     }
     private var flights = [String: Flight]()
     private var waiting = [String]()
     private var running = [UUID: Int]()
     private var generation = UUID()
+    private var cacheVersion = UUID()
     private let network: URLSession
 
     init(network: URLSession? = nil) {
@@ -84,24 +93,38 @@ actor ImagePipeline {
         self.network = network ?? PreviewLimits.session(seconds: 24)
     }
 
+    // Memory pressure must not cancel the image a visible row is waiting for.
+    func trimMemory() {
+        cacheVersion = UUID()
+        cache.removeAllObjects()
+    }
+
     func purge() {
         generation = UUID()
-        cache.removeAllObjects()
+        trimMemory()
         let pending = flights
         flights.removeAll()
         waiting.removeAll()
         for job in pending.values {
             job.task?.cancel()
-            for waiter in job.subscribers.values { waiter.resume(returning: .unavailable) }
+            for reader in job.subscribers.values { reader.reply.resume(returning: .unavailable) }
         }
     }
 
-    private func cacheKey(_ url: URL, pixels: Int) -> String {
-        url.absoluteString + "#" + String(pixels)
+    private func sourceKey(_ url: URL) -> String {
+        guard url.isFileURL, let stamp = StorageMaintenance.Stamp(url) else { return url.absoluteString }
+        // A retry can replace a file at exactly the same path.
+        return url.absoluteString + "@\(stamp.fileNumber ?? 0):\(stamp.bytes):\(stamp.modified.timeIntervalSinceReferenceDate.bitPattern)"
+    }
+
+    private func cached(_ source: String, pixels: Int) -> UIImage? {
+        if let hit = cache.object(forKey: (source + "#\(pixels)") as NSString) { return hit }
+        // Never promote a row cover to a gallery or a full-size rendition.
+        return pixels == 280 ? cache.object(forKey: (source + "#640") as NSString) : nil
     }
 
     func cached(_ url: URL, pixels: Int) -> UIImage? {
-        cache.object(forKey: cacheKey(url, pixels: pixels) as NSString)
+        cached(sourceKey(url), pixels: pixels)
     }
 
     /// Prefer an already visible mirror to waiting for the first CDN. If a
@@ -111,10 +134,11 @@ actor ImagePipeline {
         var pending: (URL, Int)?
         for url in urls {
             guard !Task.isCancelled else { return nil }
+            let source = sourceKey(url)
             for pixels in [640, 280, 2880] {
-                let key = cacheKey(url, pixels: pixels)
+                let key = source + "#\(pixels)"
                 if let image = cache.object(forKey: key as NSString) { return image }
-                if join, pending == nil, pixels <= 640, flights[key] != nil { pending = (url, pixels) }
+                if join, pending == nil, pixels == 640, let job = flights[key] { pending = (url, job.pixels) }
             }
         }
         guard let (url, pixels) = pending,
@@ -128,24 +152,27 @@ actor ImagePipeline {
         return nil
     }
 
-    // One underlying request per size. A disappearing cell leaves immediately.
+    // Row and grid thumbnails have the same input byte ceiling. Use one
+    // request for both while keeping full-size and avatar budgets separate.
     // Stop the transfer only when the last consumer leaves the screen.
     private func read(_ url: URL, site: Site, pixels: Int, startIfMissing: Bool = true) async -> Result {
         guard !Task.isCancelled else { return .unavailable }
-        if let image = cached(url, pixels: pixels) { return .ready(image) }
-        let key = cacheKey(url, pixels: pixels)
+        let source = sourceKey(url)
+        if let image = cached(source, pixels: pixels) { return .ready(image) }
+        let key = source + "#\(pixels == 280 ? 640 : pixels)"
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { waiter in
                 guard !Task.isCancelled else { waiter.resume(returning: .unavailable); return }
+                let reader = Reader(pixels: pixels, reply: waiter)
                 if flights[key] != nil {
-                    flights[key]?.subscribers[id] = waiter
+                    flights[key]?.subscribers[id] = reader
                     return
                 }
                 guard startIfMissing, pixels > 0, flights.count < 128
                 else { waiter.resume(returning: .unavailable); return }
-                flights[key] = Flight(ticket: UUID(), url: url, site: site, pixels: pixels,
-                                      subscribers: [id: waiter])
+                flights[key] = Flight(ticket: UUID(), cacheVersion: cacheVersion, source: source, url: url, site: site,
+                                      subscribers: [id: reader])
                 if pixels > 640 { waiting.insert(key, at: 0) } else { waiting.append(key) }
                 schedule()
             }
@@ -172,10 +199,35 @@ actor ImagePipeline {
             let ticket = job.ticket, pixels = job.pixels, url = job.url, site = job.site, connection = network
             running[ticket] = pixels
             flights[key]?.task = Task.detached(priority: pixels > 640 || url.isFileURL ? .userInitiated : .utility) {
-                let result = await Self.decode(url, site: site, pixels: pixels, connection: connection)
-                await self.complete(key: key, ticket: ticket, result: result)
+                await self.process(key: key, ticket: ticket, url: url, site: site, pixels: pixels, connection: connection)
+                await self.released(ticket)
             }
         }
+    }
+
+    // Keep the slot until the renderer and its input lease have left scope.
+    // Resuming the readers alone does not release the scratch directory.
+    private nonisolated func process(key: String, ticket: UUID, url: URL, site: Site, pixels: Int,
+                                     connection: URLSession) async {
+        let result = await Self.decode(url, site: site, pixels: pixels, connection: connection)
+        if case let .input(render) = result {
+            let side = await self.requested(key: key, ticket: ticket)
+            let image = side > 0 ? await render(side) : nil
+            if await self.complete(key: key, ticket: ticket, result: image.map(Result.ready) ?? .unavailable,
+                                   rendered: side, canUpgrade: true) { return }
+            // A grid reader arrived during the 280px ImageIO call.
+            // Resample the same local input once, without another GET.
+            let larger = await render(640)
+            _ = await self.complete(key: key, ticket: ticket, result: larger.map(Result.ready) ?? .unavailable,
+                                    rendered: 640)
+        } else {
+            _ = await self.complete(key: key, ticket: ticket, result: result, rendered: pixels)
+        }
+    }
+
+    private func released(_ ticket: UUID) {
+        running[ticket] = nil
+        schedule()
     }
 
     private func leave(key: String, id: UUID) {
@@ -184,18 +236,28 @@ actor ImagePipeline {
             if let task = flights.removeValue(forKey: key)?.task { task.cancel() }
             else { waiting.removeAll { $0 == key } }
         }
-        subscriber.resume(returning: .unavailable)
+        subscriber.reply.resume(returning: .unavailable)
     }
 
-    private func complete(key: String, ticket: UUID, result: Result) {
-        running[ticket] = nil
-        defer { schedule() }
-        guard flights[key]?.ticket == ticket, let job = flights.removeValue(forKey: key) else { return }
-        if case let .ready(image) = result, let cg = image.cgImage {
+    private func requested(key: String, ticket: UUID) -> Int {
+        guard let job = flights[key], job.ticket == ticket else { return 0 }
+        return job.pixels
+    }
+
+    // Check the final demand and retire the flight in a single actor turn.
+    private func complete(key: String, ticket: UUID, result: Result, rendered: Int, canUpgrade: Bool = false) -> Bool {
+        if canUpgrade, case .ready = result, rendered == 280, let job = flights[key],
+           job.ticket == ticket, job.pixels == 640 { return false }
+        guard flights[key]?.ticket == ticket, let job = flights.removeValue(forKey: key) else { return true }
+        let latest = job.url.isFileURL && sourceKey(job.url) != job.source ? Result.unavailable : result
+        if cacheVersion == job.cacheVersion, case let .ready(image) = latest, let cg = image.cgImage {
             let cost = cg.bytesPerRow * cg.height
-            if cost <= cache.totalCostLimit { cache.setObject(image, forKey: key as NSString, cost: cost) }
+            if cost <= cache.totalCostLimit {
+                cache.setObject(image, forKey: (job.source + "#\(rendered)") as NSString, cost: cost)
+            }
         }
-        for waiter in job.subscribers.values { waiter.resume(returning: result) }
+        for reader in job.subscribers.values { reader.reply.resume(returning: latest) }
+        return true
     }
 
     private static func decode(_ url: URL, site: Site, pixels: Int, connection: URLSession) async -> Result {
@@ -216,22 +278,25 @@ actor ImagePipeline {
                 length = try await PreviewLimits.fetch(request, session: connection, to: file,
                     limit: PreviewLimits.picture(pixels), quota: scratch.quota)
             }
-            defer { withExtendedLifetime(area) {} }
             try Task.checkCancellation()
-            let input = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(file as CFURL, input),
-                  let version = PhotoInspector.details(source, for: url, bytes: length),
-                  PreviewLimits.validCanvas(width: version.w, height: version.h) else { return .unavailable }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: min(pixels, PreviewLimits.displaySide)
-            ]
-            guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-                  !Task.isCancelled else { return .unavailable }
-            if !url.isFileURL { await PhotoInspector.shared.remember(version) }
-            return Task.isCancelled ? .unavailable : .ready(UIImage(cgImage: thumb))
+            return .input { [area, length] side in
+                defer { withExtendedLifetime(area) {} }
+                guard !Task.isCancelled else { return nil }
+                let input = [kCGImageSourceShouldCache: false] as CFDictionary
+                guard let source = CGImageSourceCreateWithURL(file as CFURL, input),
+                      let version = PhotoInspector.details(source, for: url, bytes: length),
+                      PreviewLimits.validCanvas(width: version.w, height: version.h) else { return nil }
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: min(side, PreviewLimits.displaySide)
+                ]
+                guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+                      !Task.isCancelled else { return nil }
+                if !url.isFileURL { await PhotoInspector.shared.remember(version) }
+                return Task.isCancelled ? nil : UIImage(cgImage: thumb)
+            }
         } catch PreviewLimits.Issue.temporaryServer { return .retry }
         catch is URLError {
             return Task.isCancelled || url.isFileURL ? .unavailable : .retry
@@ -240,13 +305,19 @@ actor ImagePipeline {
         }
     }
 
-    func fetch(_ urls: [URL], site: Site, full: Bool) async -> UIImage? {
+    func fetch(_ urls: [URL], site: Site, full: Bool, thumbnailPixels: Int = 640) async -> UIImage? {
         let purge = generation
         var budget = PreviewLimits.PictureAttempts()
         var seen = Set<URL>()
         var candidates = urls.filter { seen.insert($0).inserted }
         let limit = RetryPolicy.count(Space.defaults.object(forKey: "retries") as? Int ?? 2)
-        let pixels = full ? 2880 : 640
+        let pixels = full ? 2880 : (thumbnailPixels == 280 ? 280 : 640)
+        if !full, candidates.count > 1 {
+            for url in candidates {
+                guard !Task.isCancelled else { return nil }
+                if let image = cached(url, pixels: pixels) { return image }
+            }
+        }
         for round in 0...limit {
             var retry = [URL]()
             for url in candidates {
@@ -256,7 +327,7 @@ actor ImagePipeline {
                 switch await read(url, site: site, pixels: pixels) {
                 case .ready(let image): return Task.isCancelled ? nil : image
                 case .retry: retry.append(url)
-                case .unavailable: break
+                case .unavailable, .input: break
                 }
             }
             // Prefer a working mirror over sleeping on a failed or expired URL.
@@ -284,7 +355,7 @@ struct Thumb:View {
             else {PreviewWait()}
         }.clipped().task(id:url) {
             image=nil;failed=false
-            let img=await ImagePipeline.shared.fetch([url,fallback].compactMap{$0},site:site,full:false)
+            let img=await ImagePipeline.shared.fetch([url,fallback].compactMap{$0},site:site,full:false,thumbnailPixels:280)
             guard !Task.isCancelled else{return}
             image=img;failed=img==nil
         }

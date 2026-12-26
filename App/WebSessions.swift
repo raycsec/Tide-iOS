@@ -5,7 +5,7 @@ import WebKit
 /// hasn't finished writing, or because a status endpoint timed out.
 @MainActor final class WebSessions:NSObject,WKHTTPCookieStoreObserver {
     static let shared=WebSessions()
-    private let web=WKWebsiteDataStore.default().httpCookieStore
+    private lazy var web=WKWebsiteDataStore.default().httpCookieStore
     private let native=HTTPCookieStorage.shared
     private let preferences=UserDefaults.standard
     private var paused=Set<Site>()
@@ -64,10 +64,14 @@ import WebKit
         guard let origin=URL(string:"https://"+name) else{return false}
         return Site.detect(origin)==site
     }
-    func begin(){
-        if !observing {web.add(self);observing=true}
-        schedule()
+    // A clean install and a background wake need no WebKit data store.
+    // Observe only once a session is in use, including a manual login.
+    private func observe() {
+        guard !observing else{return}
+        web.add(self)
+        observing=true
     }
+    func begin(){ schedule() }
     nonisolated func cookiesDidChange(in cookieStore:WKHTTPCookieStore){
         Task{@MainActor in WebSessions.shared.schedule()}
     }
@@ -79,10 +83,14 @@ import WebKit
         }
     }
     func pause(_ site:Site){paused.insert(site)}
-    func resume(_ site:Site){paused.remove(site)}
+    func resume(_ site:Site){
+        paused.remove(site)
+        if enabled(site) {observe();schedule()}
+    }
     func synchronize(_ filter:Site?=nil)async{
         let candidates=AccountCheck.sites.filter{(filter==nil || filter==$0) && enabled($0) && !paused.contains($0)}
-        guard !candidates.isEmpty else{return}
+        guard !Task.isCancelled,!candidates.isEmpty else{return}
+        observe()
         let version=revisions
         let all=await web.allCookies()
         guard !Task.isCancelled else{return}

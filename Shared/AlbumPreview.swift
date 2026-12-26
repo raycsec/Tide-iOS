@@ -72,7 +72,9 @@ enum AlbumPreview {
         let version = asset.modificationDate?.timeIntervalSinceReferenceDate ?? 0
         let key = (asset.localIdentifier + "#" + String(version)) as NSString
         if let cached = thumbs.object(forKey: key) {
-            if pixels <= 640, let cg = cached.cgImage, max(cg.width, cg.height) >= pixels { return cached }
+            let original = max(asset.pixelWidth, asset.pixelHeight)
+            let needed = original > 0 ? min(pixels, original) : pixels
+            if pixels <= 640, let cg = cached.cgImage, max(cg.width, cg.height) >= needed { return cached }
             if let interim { await interim(cached) }
         }
         let options = PHImageRequestOptions()
@@ -92,6 +94,9 @@ enum AlbumPreview {
             lock.withLock {
                 let cost = cg.bytesPerRow * cg.height
                 if generation == ticket, cost <= thumbs.totalCostLimit {
+                    // A late list callback must not replace a sharper gallery cover.
+                    if let better = thumbs.object(forKey: key)?.cgImage,
+                       max(better.width, better.height) > max(cg.width, cg.height) { return }
                     thumbs.setObject(result, forKey: key, cost: cost)
                 }
             }
@@ -165,26 +170,31 @@ extension PreviewSource {
         return nil
     }
 
-    func picture(full: Bool, interim: @escaping @MainActor (UIImage) -> Void) async -> Frame? {
-        let pixels = full ? 2880 : 640
+    func picture(full: Bool, thumbnailPixels: Int = 640, interim: @escaping @MainActor (UIImage) -> Void) async -> Frame? {
+        let pixels = full ? 2880 : (thumbnailPixels == 280 ? 280 : 640)
         if let local = await localFrame(pixels: pixels, interim: interim) { return local }
         guard !Task.isCancelled else { return nil }
         let pipeline = ImagePipeline.shared
         if !full {
             let urls = [item.preview].compactMap { $0 } + remoteImages
-            guard let image = await pipeline.fetch(urls, site: site, full: false) else { return nil }
+            guard let image = await pipeline.fetch(urls, site: site, full: false, thumbnailPixels: pixels) else { return nil }
             return Frame(image: image, origin: .source)
         }
         // A cached thumbnail must never hold up a ready full-size image.
-        for url in [item.preview, remoteImages.first].compactMap({ $0 }) {
-            if let cached = await pipeline.cached(url, pixels: 640) {
-                await interim(cached)
-                break
+        var warm = false
+        for side in [640, 280] {
+            for url in [item.preview, remoteImages.first].compactMap({ $0 }) {
+                if let cached = await pipeline.cached(url, pixels: side) {
+                    await interim(cached)
+                    warm = true
+                    break
+                }
             }
+            if warm { break }
         }
         guard !Task.isCancelled else { return nil }
-        let small = Task {
-            if let url = item.preview, !remoteImages.contains(url),
+        let small = Task { [warm] in
+            if !warm, let url = item.preview, !remoteImages.contains(url),
                let image = await pipeline.load(url, site: site, pixels: 640), !Task.isCancelled {
                 await interim(image)
             }
@@ -233,6 +243,7 @@ struct PreviewPicture<Content: View>: View {
     var full = false
     var showsProgress = true
     var trace: UUID? = nil
+    var thumbnailPixels = 640
     @ViewBuilder let content: (UIImage) -> Content
     @State private var bitmap: UIImage?
     @State private var displayed: UUID?
@@ -243,6 +254,7 @@ struct PreviewPicture<Content: View>: View {
     private struct Request: Equatable {
         let source: PreviewSource
         let full: Bool
+        let thumbnailPixels: Int
         let revision: Int
     }
 
@@ -257,14 +269,14 @@ struct PreviewPicture<Content: View>: View {
                 } else { SiteBadge(site: source.site) }
             } else if showsProgress { PreviewWait() }
         }
-        .task(id: Request(source: source, full: full, revision: revision)) {
+        .task(id: Request(source: source, full: full, thumbnailPixels: thumbnailPixels, revision: revision)) {
             let started = RequestTrace.now
             let ticket = UUID()
             generation = ticket
             failed = false
             if displayed != source.item.id { bitmap = nil; renderedURL = nil }
             let requestedURL = source.remoteImages.first
-            let frame = await source.picture(full: full) { preview in
+            let frame = await source.picture(full: full, thumbnailPixels: thumbnailPixels) { preview in
                 guard !Task.isCancelled, ticket == generation, bitmap == nil || renderedURL != requestedURL else { return }
                 displayed = source.item.id
                 renderedURL = requestedURL
@@ -299,9 +311,10 @@ struct MediaThumbnail: View {
     let source: PreviewSource
     var showsProgress = true
     var postCover = false
+    var thumbnailPixels = 640
     var body: some View {
         Color.well.overlay {
-            PreviewPicture(source: source, showsProgress: showsProgress) { image in
+            PreviewPicture(source: source, showsProgress: showsProgress, thumbnailPixels: thumbnailPixels) { image in
                 Image(uiImage: image).resizable().scaledToFill()
                     #if MAIN_APP
                     .onChange(of:ObjectIdentifier(image),initial:true) {_,_ in

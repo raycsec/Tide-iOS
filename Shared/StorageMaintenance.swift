@@ -79,6 +79,61 @@ enum StorageMaintenance {
         }
     }
 
+    enum Thumbnail: String, CaseIterable, Sendable {
+        case jpeg = "thumbnail.jpg", png = "thumbnail.png"
+        static let limit = 1 << 20
+        var alternate: Self { self == .jpeg ? .png : .jpeg }
+    }
+
+    /// A poster may outlive a retry of the same transfer. Only consult it
+    /// while the local movie is readable and no newer than the poster.
+    static func thumbnailSource(_ movies: [URL]) -> (URL, Stamp)? {
+        for movie in movies {
+            let folder = movie.deletingLastPathComponent()
+            guard let stamp = Stamp(movie), stamp.bytes > 0,
+                  directory(folder), directory(folder.deletingLastPathComponent()),
+                  fm.isReadableFile(atPath: movie.path) else { continue }
+            return (movie, stamp)
+        }
+        return nil
+    }
+
+    static func thumbnailCandidates(for movie: URL, stamp: Stamp) -> [URL] {
+        let folder = movie.deletingLastPathComponent()
+        var files = [(URL, Date)]()
+        for type in Thumbnail.allCases {
+            let file = folder.appendingPathComponent(type.rawValue)
+            guard let version = Stamp(file), version.bytes > 0, version.bytes <= Thumbnail.limit,
+                  version.modified >= stamp.modified else { continue }
+            files.append((file, version.modified))
+        }
+        return files.sorted { $0.1 > $1.1 }.map(\.0)
+    }
+
+    /// Publish before retiring the other format. A replacement written by a
+    /// concurrent worker must survive the cleanup of the previously seen file.
+    static func writeThumbnail(_ data: Data, as type: Thumbnail, for movie: URL, stamp: Stamp) -> Bool {
+        let folder = movie.deletingLastPathComponent()
+        guard !Task.isCancelled, !data.isEmpty, data.count <= Thumbnail.limit, stamp.bytes > 0,
+              Thumbnail(rawValue: movie.lastPathComponent) == nil,
+              UUID(uuidString: folder.lastPathComponent) != nil, directory(folder),
+              directory(folder.deletingLastPathComponent()), Stamp(movie) == stamp else { return false }
+        let destination = folder.appendingPathComponent(type.rawValue)
+        let other = folder.appendingPathComponent(type.alternate.rawValue)
+        let previous = Stamp(other)
+        guard !fm.fileExists(atPath: destination.path) || Stamp(destination) != nil else { return false }
+        do {
+            #if os(iOS)
+            try data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try data.write(to: destination, options: .atomic)
+            #endif
+        } catch { return false }
+        guard Stamp(movie) == stamp, Stamp(destination)?.bytes == Int64(data.count) else { return false }
+        if let previous { remove(other, ifUnchanged: previous) }
+        return true
+    }
+
     static func trimThumbnails(in root: URL, all: Bool, now: Date = Date(),
                                maxBytes: Int64 = 48 * 1024 * 1024, maxCount: Int = 1_024,
                                keeping protected: Set<UUID> = []) {
@@ -94,28 +149,30 @@ enum StorageMaintenance {
             if Task.isCancelled { return }
             guard let id = UUID(uuidString: folder.lastPathComponent), !protected.contains(id),
                   directory(folder) else { continue }
-            let file = folder.appendingPathComponent("thumbnail.png")
-            guard let stamp = Stamp(file) else { continue }
-            let age = now.timeIntervalSince(stamp.modified)
-            if all || maxCount == 0 || stamp.bytes == 0 || stamp.bytes > maxBytes ||
-                age > 14 * 86400 || age < -86400 {
-                remove(file, ifUnchanged: stamp)
-                continue
-            }
-            let allocated = (try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
-            let cost = max(stamp.bytes, Int64(allocated))
-            if cost > remaining { overBytes = true } else { remaining -= cost }
-            candidates.append((file, stamp, cost))
-            // Bound the sort buffer even when recovering a legacy cache with
-            // many more files than the current limit. Keep the newest entries.
-            if candidates.count > maxCount, candidates.count - maxCount >= max(maxCount, 128) {
-                overCount = true
-                candidates.sort { $0.1.modified > $1.1.modified }
-                for (old, version, _) in candidates.dropFirst(countTarget) {
-                    if Task.isCancelled { return }
-                    remove(old, ifUnchanged: version)
+            for type in Thumbnail.allCases {
+                let file = folder.appendingPathComponent(type.rawValue)
+                guard let stamp = Stamp(file) else { continue }
+                let age = now.timeIntervalSince(stamp.modified)
+                if all || maxCount == 0 || stamp.bytes == 0 || stamp.bytes > min(maxBytes, Int64(Thumbnail.limit)) ||
+                    age > 14 * 86400 || age < -86400 {
+                    remove(file, ifUnchanged: stamp)
+                    continue
                 }
-                candidates.removeLast(candidates.count - countTarget)
+                let allocated = (try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
+                let cost = max(stamp.bytes, Int64(allocated))
+                if cost > remaining { overBytes = true } else { remaining -= cost }
+                candidates.append((file, stamp, cost))
+                // Bound the sort buffer even when recovering a legacy cache with
+                // many more files than the current limit. Keep the newest entries.
+                if candidates.count > maxCount, candidates.count - maxCount >= max(maxCount, 128) {
+                    overCount = true
+                    candidates.sort { $0.1.modified > $1.1.modified }
+                    for (old, version, _) in candidates.dropFirst(countTarget) {
+                        if Task.isCancelled { return }
+                        remove(old, ifUnchanged: version)
+                    }
+                    candidates.removeLast(candidates.count - countTarget)
+                }
             }
         }
         overCount = overCount || candidates.count > maxCount
@@ -240,7 +297,7 @@ enum StorageMaintenance {
     /// A preview or export can outlive the originating view. Kernel locks
     /// on the private staging directory expire automatically on a crash.
     final class ExportLease: @unchecked Sendable {
-        private static let lock = NSLock()
+        private let releaseLock = NSLock()
         // The stable identity is the private scratch namespace plus the UUID.
         // Path spellings can change between launch, enumeration and release.
         private struct Key: Hashable {
@@ -254,7 +311,14 @@ enum StorageMaintenance {
                 self.id = id
             }
         }
-        private static var held = Set<Key>()
+        private final class Registry: @unchecked Sendable {
+            private let lock = NSLock()
+            private var held = Set<Key>()
+            func claim(_ key: Key) -> Bool { lock.withLock { held.insert(key).inserted } }
+            func release(_ key: Key) { lock.withLock { _ = held.remove(key) } }
+            func active(_ key: Key) -> Bool { lock.withLock { held.contains(key) } }
+        }
+        private static let registry = Registry()
         private let folder: URL
         private let key: Key
         private var released = true
@@ -269,7 +333,7 @@ enum StorageMaintenance {
             let root = folder.deletingLastPathComponent()
             // Reserve without holding the registry lock across filesystem
             // calls. A failed second claimant must not release the first.
-            guard Self.lock.withLock({ Self.held.insert(key).inserted }) else {
+            guard Self.registry.claim(key) else {
                 throw CocoaError(.fileWriteFileExists)
             }
             #if canImport(Darwin)
@@ -283,7 +347,7 @@ enum StorageMaintenance {
                     // claimed. rmdir succeeds only while still empty.
                     if created { _ = rmdir(folder.path) }
                     #endif
-                    Self.lock.withLock { _ = Self.held.remove(key) }
+                    Self.registry.release(key)
                 }
             }
             if create {
@@ -311,11 +375,11 @@ enum StorageMaintenance {
 
         static func active(_ folder: URL) -> Bool {
             guard let key = Key(folder) else { return false }
-            return lock.withLock { held.contains(key) }
+            return registry.active(key)
         }
 
         fileprivate func remove() throws {
-            let shouldRemove = Self.lock.withLock {
+            let shouldRemove = releaseLock.withLock {
                 if released { return false }
                 released = true
                 return true
@@ -325,7 +389,7 @@ enum StorageMaintenance {
                 #if canImport(Darwin)
                 if descriptor >= 0 { close(descriptor) }
                 #endif
-                Self.lock.withLock { _ = Self.held.remove(key) }
+                Self.registry.release(key)
             }
             guard directory(folder.deletingLastPathComponent()), directory(folder) else {
                 throw CocoaError(.fileWriteNoPermission)

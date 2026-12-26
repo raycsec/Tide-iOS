@@ -181,10 +181,23 @@ struct ShareRoot:View {
         parts.append(contentsOf:sharedText.filter{!parts.contains($0)})
         let links=await ShareLinks.scan(parts)
         guard !Task.isCancelled else{return}
-        if links.multiple {batch=LinkBatchSession(links,origin:"share");return}
+        if links.multiple {
+            await center.prepare()
+            guard !Task.isCancelled else{return}
+            guard center.inventoryCurrent else{status=tr("暂时无法读取下载记录，请重试。");return}
+            batch=LinkBatchSession(links,origin:"share")
+            return
+        }
         guard let url=links.first else{status=tr("分享内容里没有可识别的链接。");return}
         input=url
-        do {post=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,preview:true,origin:"share")}
+        do {
+            async let ready:Void = center.prepare()
+            let resolved=try await Resolver.resolve(url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,preview:true,origin:"share")
+            await ready
+            guard !Task.isCancelled else{return}
+            guard center.inventoryCurrent else{status=tr("暂时无法读取下载记录，请重试。");return}
+            post=resolved
+        }
         catch {status=error.localizedDescription}
     }
 }

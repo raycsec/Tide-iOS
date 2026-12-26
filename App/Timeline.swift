@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import QuickLook
 
@@ -10,6 +11,7 @@ struct Timeline:View {
     @State private var search=""
     @State private var depth=ListDepth()
     @Environment(\.locale) private var locale
+    @Environment(\.scenePhase) private var scenePhase
     private var selection:HistoryEntry.ID? {
         get {feed.selection}
         nonmutating set {feed.selection=newValue}
@@ -85,6 +87,12 @@ struct Timeline:View {
         .tabRoot(selection==nil)
         .onAppear{show()}
         .onDisappear{feed.hide()}
+        .onChange(of:scenePhase){_,phase in
+            if phase == .background {feed.discardPrefetch()}
+        }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)){_ in
+            feed.discardPrefetch()
+        }
         .onChange(of:query){_,next in feed.update(next)}
         .onChange(of:selection){_,id in if id==nil {columns = .all}}
         #if DEBUG && targetEnvironment(simulator)
@@ -129,6 +137,7 @@ struct Timeline:View {
     }
     private var sidebar:some View {
         let entries=feed.entries
+        let tail=entries.last?.id
         let chosen=Binding<HistoryEntry.ID?>(get:{selection},set:{selection=$0})
         return List(selection:split ? chosen:nil) {
             if filter.active {Section{activeFilter}}
@@ -153,12 +162,22 @@ struct Timeline:View {
                 }
             }
             if feed.hasMore && !feed.failed {
-                ProgressView().frame(maxWidth:.infinity)
-                    .id(entries.last?.id)
-                    .onAppear{feed.more()}
+                Button {
+                    feed.scroll(.reached,after:tail)
+                } label:{
+                    HStack {
+                        if feed.loading {ProgressView().controlSize(.small)}
+                        Text("加载更多")
+                    }.frame(maxWidth:.infinity,minHeight:44).contentShape(.rect)
+                }.accessibilityIdentifier("history.loadMore")
             }
         }
-        .jumpToTop(depth,first:entries.first?.id,last:entries.last?.id,count:entries.count)
+        .onScrollGeometryChange(for:HistoryPageEdge.self){geometry in
+            HistoryPageEdge(visible:geometry.visibleRect,contentHeight:geometry.contentSize.height)
+        } action:{_,edge in
+            if scenePhase == .active {feed.scroll(edge,after:tail)}
+        }
+        .jumpToTop(depth,first:entries.first?.id,last:tail,count:entries.count)
         .listStyle(.insetGrouped).listSectionSpacing(12).navigationTitle("历史")
         .toolbar{ToolbarItem(placement:.topBarTrailing){filterMenu}}
         .searchable(text:$search,prompt:"搜索标题或平台")
@@ -248,7 +267,7 @@ private struct HistoryRow:View {
                 if let t=entry.files.first {
                     TransferPreview(item:t)
                     if t.asset.kind == .live {LiveLayer(source:PreviewSource(t))}
-                } else if let first {PhotoTile(source:first,postCover:true)}
+                } else if let first {PhotoTile(source:first,postCover:true,thumbnailPixels:280)}
                 else if checked {Thumb(url:entry.record.thumb,site:entry.record.site)}
                 else {Color.well.overlay{PreviewWait()}}
             }

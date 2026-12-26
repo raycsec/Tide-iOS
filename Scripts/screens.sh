@@ -395,6 +395,8 @@ xcrun simctl shutdown "$DUO" || true
 grep -q 'PASS: WebKit mainland account checks' out/Build.txt
 grep -q 'PASS: partial 2/3, complete 3/3' out/Build.txt
 grep -q 'PASS: ImageIO native versions' out/Build.txt
+grep -q 'PASS: JPEG and transparent PNG thumbnail round trips' out/Build.txt
+grep -q 'PASS: queue inventory, 256 records' out/Build.txt
 grep -q 'PASS: partially inspected versions' out/Build.txt
 grep -q 'PASS: PhotoKit batch 2 duplicates' out/Build.txt
 grep -q 'PASS: album-only still' out/Build.txt

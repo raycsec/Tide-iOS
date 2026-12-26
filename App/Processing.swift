@@ -38,6 +38,12 @@ private final class FinalizationJob:@unchecked Sendable {
 
     init(_ task:BGProcessingTask) {self.task=task}
 
+    var isActive:Bool {
+        lock.lock()
+        defer {lock.unlock()}
+        return task != nil
+    }
+
     @discardableResult
     func complete(success:Bool)->Bool {
         lock.lock()
@@ -57,6 +63,9 @@ private final class FinalizationJob:@unchecked Sendable {
     private var workload=ProcessingWorkload()
     private var assertion:(generation:UUID,token:UIBackgroundTaskIdentifier)?
     private var jobs=[UUID:FinalizationJob]()
+    // A previous export can release its last hold while a new job is still
+    // discovering persisted work. That scan also owns the processing window.
+    private var restoring=Set<UUID>()
     private var registeredID:String?
     private var attemptedRegistration=false
     private var requestID:UUID?
@@ -118,6 +127,7 @@ private final class FinalizationJob:@unchecked Sendable {
         let generation=UUID()
         let job=FinalizationJob(task)
         jobs[generation]=job
+        restoring.insert(generation)
         task.expirationHandler={ @Sendable [weak self,weak job] in
             guard let job,job.complete(success:false) else{return}
             Task { @MainActor in self?.expired(generation) }
@@ -125,12 +135,32 @@ private final class FinalizationJob:@unchecked Sendable {
         stopAssertion()
         // Re-enter the persisted .processing stages through the same guards
         // used by URLSession restoration. Do not create a second export.
-        Transfers.shared.reload()
-        if workload.isEmpty {finish()} else {schedule()}
+        Task { @MainActor in
+            guard job.isActive else {expired(generation);return}
+            let center=Transfers.shared
+            var accepted=false
+            await center.reload(requireFresh:true,ifCurrent:{
+                // Expiration can claim the job off the main actor before the
+                // queued expired() call removes it from the dictionary.
+                guard self.jobs[generation] === job,job.isActive,
+                      center.inventoryReady,center.inventoryCurrent else {return false}
+                accepted=true
+                return true
+            })
+            guard restoring.remove(generation) != nil else {return}
+            guard accepted,job.isActive else {
+                job.complete(success:false)
+                expired(generation)
+                return
+            }
+            if workload.isEmpty {finish()} else {schedule()}
+        }
     }
 
     private func expired(_ generation:UUID){
-        guard jobs.removeValue(forKey:generation) != nil,!workload.isEmpty else{return}
+        guard jobs.removeValue(forKey:generation) != nil else{return}
+        restoring.remove(generation)
+        if workload.isEmpty {finish();return}
         if UIApplication.shared.applicationState == .active {protectLocalWork()}
         schedule()
     }
@@ -155,7 +185,7 @@ private final class FinalizationJob:@unchecked Sendable {
                 if self.requestID==generation {
                     // Retry a rejected request on the next real transition.
                     if !accepted {self.requestID=nil}
-                }else if accepted && self.workload.isEmpty && self.requestID==nil {
+                }else if accepted && self.workload.isEmpty && self.restoring.isEmpty && self.requestID==nil {
                     // An asynchronous submission can land after finish().
                     BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:id)
                 }
@@ -164,6 +194,7 @@ private final class FinalizationJob:@unchecked Sendable {
     }
 
     private func finish(){
+        guard workload.isEmpty,restoring.isEmpty else{return}
         stopAssertion()
         let active=jobs
         jobs.removeAll()

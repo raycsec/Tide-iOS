@@ -90,7 +90,7 @@ final class ShareReceiver: NSObject, UNUserNotificationCenterDelegate {
         Task { @MainActor in
             let scene = response.targetScene?.session.persistentIdentifier
             let batch = DownloadResults.Notice.batchID(in: request)
-            Incoming.shared.shareRequests.append(ShareRequest(packet: packet, scene: scene, resultBatch: batch))
+            Incoming.shared.receive(ShareRequest(packet: packet, scene: scene, resultBatch: batch))
             completionHandler()
         }
     }

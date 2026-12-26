@@ -1,6 +1,21 @@
 import Foundation
 import Observation
 
+/// Convert continuous scroll updates into three boundaries. Ignore initial
+/// layout and top overscroll, even with a large iPad window or a short list.
+enum HistoryPageEdge: Equatable, Sendable {
+    case away, near, reached
+
+    init(visible: CGRect, contentHeight: CGFloat) {
+        guard visible.height > 0, visible.minY > min(128, visible.height / 4),
+              contentHeight > visible.height else { self = .away; return }
+        let remaining = contentHeight - visible.maxY
+        if remaining <= min(96, visible.height / 5) { self = .reached }
+        else if remaining <= min(1280, visible.height * 1.25) { self = .near }
+        else { self = .away }
+    }
+}
+
 /// Main-actor state for one visible timeline. Store reads, queue checks and row
 /// merging run off the main actor. A cancelled worker never publishes its page.
 @MainActor @Observable final class HistoryFeed {
@@ -21,6 +36,8 @@ import Observation
     @ObservationIgnored private var cache: (version: HistoryVersion, source: HistorySource)?
     @ObservationIgnored private var cursor: HistoryCursor?
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var preparing = false
+    @ObservationIgnored private var prepared: (next: HistoryCursor, rows: [HistoryListing])?
 
     var selection: HistoryEntry.ID? {
         get { selected?.id }
@@ -47,6 +64,8 @@ import Observation
         center = nil
         cache = nil
         cursor = nil
+        preparing = false
+        prepared = nil
         loading = false
         hasMore = false
     }
@@ -71,9 +90,46 @@ import Observation
         else { reload() }
     }
 
+    /// Only speculative work is disposable. A promoted or manual page load
+    /// owns the cursor and must survive memory warnings and scene changes.
+    func discardPrefetch() {
+        prepared = nil
+        guard preparing else { return }
+        task?.cancel()
+        task = nil
+        preparing = false
+        loading = false
+    }
+
+    /// A row identifier ties every event to the window that produced it.
+    /// Repeated layout events cannot consume a second page after an append.
+    func scroll(_ edge: HistoryPageEdge, after tail: HistoryEntry.ID?) {
+        guard let tail, tail == entries.last?.id, hasMore, !failed else { return }
+        switch edge {
+        case .away:
+            discardPrefetch()
+        case .near:
+            guard !loading, prepared == nil else { return }
+            begin(append: true, prepare: true)
+        case .reached:
+            more()
+        }
+    }
+
     func more() {
-        guard hasMore, !loading, !failed else { return }
-        begin(append: true)
+        guard hasMore, !failed else { return }
+        // Demand can arrive while the speculative operation is still running.
+        // Promote that same read instead of cancelling or issuing a second one.
+        if preparing { preparing = false; return }
+        guard !loading else { return }
+        if let page = prepared {
+            prepared = nil
+            entries.append(contentsOf: page.rows)
+            cursor = page.next
+            hasMore = page.next.hasMore
+        } else {
+            begin(append: true)
+        }
     }
 
     private func reload() {
@@ -81,13 +137,15 @@ import Observation
         begin()
     }
 
-    private func begin(append: Bool = false, debounce: Bool = false) {
+    private func begin(append: Bool = false, debounce: Bool = false, prepare: Bool = false) {
         guard let center, let query else { return }
         let continuation = append ? cursor : nil
         if append && continuation == nil { return }
         let sameFilter = displayed?.filter == query.filter && displayed?.search == query.search
         let target = max(fixture?.count ?? 0, !append && sameFilter ? entries.count : 0)
         task?.cancel()
+        prepared = nil
+        preparing = prepare
         if !append {
             cursor = nil
             hasMore = false
@@ -98,6 +156,7 @@ import Observation
         task = Task {
             defer {
                 if !Task.isCancelled {
+                    preparing = false
                     loading = false
                     task = nil
                 }
@@ -118,7 +177,7 @@ import Observation
                     cache = (query.version, source)
                 }
                 let chosen = selection
-                let worker = Task.detached(priority: .userInitiated) {
+                let worker = Task.detached(priority: prepare ? .utility : .userInitiated) {
                     var next = try continuation ?? source.cursor(for: query)
                     var rows = try next.next()
                     while rows.count < target && next.hasMore {
@@ -138,6 +197,12 @@ import Observation
                     try await worker.value
                 } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
+                if preparing {
+                    // Keep one local page out of the view tree. Its thumbnail
+                    // tasks and the live cursor must wait for actual demand.
+                    prepared = (next, rows)
+                    return
+                }
                 if append {
                     entries.append(contentsOf: rows)
                 } else {
@@ -157,7 +222,7 @@ import Observation
                 hasMore = next.hasMore
                 loaded = true
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !preparing else { return }
                 failed = true
             }
         }

@@ -262,7 +262,7 @@ struct BatchReview:View {
         Color.well.frame(width:58,height:68)
             .overlay{
                 if let post=row.post,let item=post.images.first ?? post.videos.first {
-                    MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source),postCover:true)
+                    MediaThumbnail(source:PreviewSource(item,site:post.site,source:post.source),postCover:true,thumbnailPixels:280)
                 } else if row.failed {
                     Image(systemName:"exclamationmark.triangle").foregroundStyle(.orange)
                 } else {SiteBadge(site:Site.detect(row.url))}

@@ -189,6 +189,62 @@ enum VideoProfile {
         return pool.min{higher(list[$0],list[$1])}
     }
 }
+#if MAIN_APP
+/// Only share an in-progress initial document read. Parsing and UUID creation
+/// stay per caller. No response or identifier survives the final waiter.
+private actor LandingReads {
+    static let shared = LandingReads()
+    private struct Key: Hashable { let url: URL; let site: Site }
+    private struct Read {
+        let generation: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<Resolver.Page, Error>]
+    }
+    private var active: [Key: Read] = [:]
+
+    func page(_ url: URL, site: Site) async throws -> Resolver.Page {
+        try Task.checkCancellation()
+        let key = Key(url: url, site: site), id = UUID()
+        if let read = active[key] {
+            guard read.waiters.count < 32 else { return try await Resolver.document(url, site: site) }
+        } else if active.count >= WebConcurrency.maximum {
+            return try await Resolver.document(url, site: site)
+        }
+        let page: Resolver.Page = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { waiter in
+                if Task.isCancelled { waiter.resume(throwing: CancellationError()); return }
+                if active[key] != nil {
+                    active[key]?.waiters[id] = waiter
+                    return
+                }
+                let task = Task {
+                    do {
+                        try Task.checkCancellation()
+                        let page = try await Resolver.document(url, site: site)
+                        finish(key, generation: id, result: .success(page))
+                    } catch { finish(key, generation: id, result: .failure(error)) }
+                }
+                active[key] = Read(generation: id, task: task, waiters: [id: waiter])
+            }
+        } onCancel: { Task { await self.leave(key, id: id) } }
+        try Task.checkCancellation()
+        return page
+    }
+
+    private func leave(_ key: Key, id: UUID) {
+        guard let waiter = active[key]?.waiters.removeValue(forKey: id) else { return }
+        if active[key]?.waiters.isEmpty == true { active.removeValue(forKey: key)?.task.cancel() }
+        waiter.resume(throwing: CancellationError())
+    }
+
+    private func finish(_ key: Key, generation: UUID, result: Result<Resolver.Page, Error>) {
+        guard active[key]?.generation == generation, let read = active.removeValue(forKey: key) else { return }
+        for waiter in read.waiters.values { waiter.resume(with: result) }
+    }
+}
+#endif
+
+
 enum Resolver {
     static let mobile="Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     static let desktop="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
@@ -202,7 +258,7 @@ enum Resolver {
         } else if let ref=site.ref {r.setValue(ref,forHTTPHeaderField:"Referer")}
         return r
     }
-    struct Page {
+    struct Page: Sendable {
         var url:URL
         var body:String
         var mime:String=""
@@ -237,6 +293,21 @@ enum Resolver {
             return Page(url: final, body: WebNetwork.decode(data, encoding: response.textEncodingName), mime: mime)
         }
     }
+    fileprivate static func document(_ url: URL, site: Site) async throws -> Page {
+        if site == .web { return try await WebNetwork.read(url, limit: WebConcurrency.documentBytes, timeout: 15) }
+        return try await fetch(url, site: site)
+    }
+    static func landing(_ url: URL, site: Site, coalesce: Bool) async throws -> Page {
+        #if MAIN_APP
+        // Platform redirects may enter a signed-in host. Do not share those
+        // reads if the shared cookie jar contains any site state.
+        if coalesce, WebLink.stream(url) == nil,
+           site == .web || HTTPCookieStorage.shared.cookies?.isEmpty != false {
+            return try await LandingReads.shared.page(url, site: site)
+        }
+        #endif
+        return try await document(url, site: site)
+    }
     static func resolve(_ u:URL,retries:Int=2,preview:Bool=false,origin:String="manual") async throws -> Post {
         guard WebLink.isPublic(u) else { throw Problem("无法解析此链接。") }
         #if MAIN_APP
@@ -244,7 +315,12 @@ enum Resolver {
         if [.red,.bili,.douyin,.weibo].contains(site){await WebSessions.shared.synchronize(site)}
         #endif
         return try await RequestTrace.resolve(u,from:origin,retries:RetryPolicy.count(retries),preview:preview) {
-            var post=try await load(u,preview:preview)
+            #if MAIN_APP
+            let firstRead = RequestTrace.attempt == 1 && (origin == "manual" || origin == "clipboard")
+            #else
+            let firstRead = false
+            #endif
+            var post=try await load(u,preview:preview,coalesce:firstRead)
             try Task.checkCancellation()
             post.title = PageText.limit(post.title, bytes: 4096)
             post.replaceCaption(.init(post.text, limited: post.captionLimited == true))
@@ -261,17 +337,16 @@ enum Resolver {
             return post
         }
     }
-    static func load(_ u:URL,preview:Bool=false) async throws -> Post {
+    static func load(_ u:URL,preview:Bool=false,coalesce:Bool=false) async throws -> Post {
         guard WebLink.isPublic(u) else { throw Problem("无法解析此链接。") }
         let site=Site.detect(u)
         let suffix=WebLink.suffix(u)
         if WebLink.movies.contains(suffix) {return Post(source:u,site:site,title:u.lastPathComponent,videos:[Resource(kind:.video,urls:[u],tag:suffix.uppercased())],generatedTitle:true)}
         if WebLink.photos.contains(suffix) {return Post(source:u,site:site,title:u.lastPathComponent,images:[Resource(kind:.image,urls:[u])],generatedTitle:true)}
-        if site == .youtube {return try await YouTubeSource.resolve(u)}
+        if site == .youtube {return try await YouTubeSource.resolve(u,coalesce:coalesce)}
         let page:Page
         do {
-            if site == .web {page=try await WebNetwork.read(u,limit:WebConcurrency.documentBytes,timeout:15)}
-            else {page=try await fetch(u,site:site)}
+            page=try await landing(u,site:site,coalesce:coalesce)
         }
         catch {
             try Task.checkCancellation()

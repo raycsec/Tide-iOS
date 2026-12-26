@@ -142,6 +142,59 @@ import WebKit
               after[0]==before[0],after[2]==before[1] else{return detail+"\nFAIL: partial metadata recovery"}
         return detail+"\nPASS: ImageIO native versions, AUTO, preferred format, fallback, batch and manual selection\nPASS: partially inspected versions restored a late PNG without losing the other choices"
     }
+    private static func thumbnailProbe() -> Bool {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        func frame(_ width: Int, clearEdge: Bool) -> UIImage {
+            let size = CGSize(width: width, height: 80)
+            return UIGraphicsImageRenderer(size: size, format: format).image { context in
+                UIColor.systemBlue.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: width - (clearEdge ? 1 : 0), height: 80))
+            }
+        }
+        guard let jpeg = RecordThumbnail.encode(frame(300, clearEdge: false)), jpeg.type == .jpeg,
+              jpeg.data.starts(with: [0xff, 0xd8, 0xff]), let image = UIImage(data: jpeg.data)?.cgImage,
+              image.width == 300, image.height == 80,
+              let png = RecordThumbnail.encode(frame(300, clearEdge: true)), png.type == .png,
+              png.data.starts(with: [0x89, 0x50, 0x4e, 0x47]), let alpha = UIImage(data: png.data)?.cgImage,
+              alpha.width == 300, alpha.height == 80,
+              RecordThumbnail.encode(frame(40, clearEdge: false))?.type == .png,
+              RecordThumbnail.encode(frame(301, clearEdge: false)) == nil else { return false }
+        return true
+    }
+
+    /// Timings cover a queue read and index build, not process launch.
+    /// Use a private fixture tree, never the installed transfer directory.
+    nonisolated private static func inventoryFixture() async throws -> String {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        let fm=FileManager.default
+        try fm.createDirectory(at:root,withIntermediateDirectories:false)
+        defer { try? fm.removeItem(at:root) }
+        let address=URL(string:"https://example.org/sample.mp4")!
+        let encoder=JSONEncoder()
+        var selected:Transfer?
+        for index in 0..<256 {
+            try Task.checkCancellation()
+            var row=Transfer(title:"Fixture \(index)",site:.web,asset:Resource(kind:.video,urls:[address]),album:false,retries:0)
+            row.phase = index == 0 ? .running : .finished
+            let folder=root.appendingPathComponent(row.id.uuidString,isDirectory:true)
+            try fm.createDirectory(at:folder,withIntermediateDirectories:false)
+            try encoder.encode(row).write(to:folder.appendingPathComponent("task.json"),options:.atomic)
+            if index==0 {selected=row}
+        }
+        let start=ProcessInfo.processInfo.systemUptime
+        guard let selected,let cold=await TransferDisk.read(known:[:],in:root),
+              cold.fresh.rows.count==256,cold.fresh.activeCount==1,
+              cold.fresh.callback(generation:selected.generation)?.id==selected.id else{throw Problem("cold inventory")}
+        let split=ProcessInfo.processInfo.systemUptime
+        guard let warm=await TransferDisk.read(known:cold.stamps,in:root),
+              warm.kept.count==cold.stamps.count,warm.kept.count+warm.fresh.rows.count==256,
+              warm.fresh.callback(generation:selected.generation)?.id==selected.id else{throw Problem("warm inventory")}
+        let stop=ProcessInfo.processInfo.systemUptime
+        return "PASS: queue inventory, 256 records, cold \(Int((split-start)*1000)) ms, warm \(Int((stop-split)*1000)) ms, reused \(warm.kept.count)"
+    }
+
     static func run() async {
         let remote=URL(string:"https://raw.githubusercontent.com/github/explore/main/topics/swift/swift.png")!
         let request=Resource(kind:.image,urls:[remote])
@@ -153,6 +206,8 @@ import WebKit
         var diagnosticFiles:(Transfer,Transfer)?
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
         var lines=[String]()
+        do {lines.append(try await inventoryFixture())}
+        catch {lines.append("FAIL: transfer inventory "+String(describing:error))}
         do {lines.append(try await BatchProbe.run())}
         catch {lines.append("Batch resolution test failed: "+String(describing:error))}
         let post=example()
@@ -243,6 +298,8 @@ import WebKit
             var movieRecord=Transfer(title:"视频预览测试",site:.web,asset:Resource(kind:.video,urls:[address],w:640,h:480,fps:30),album:false,retries:0,source:address)
             movieRecord.phase = .finished;movieRecord.message=tr("已保存在下载中");movieRecord.write()
             try FileManager.default.copyItem(at:item.secondary,to:movieRecord.primary)
+            queue.put(movieRecord,persist:false)
+            lines.append(thumbnailProbe() ? "PASS: JPEG and transparent PNG thumbnail round trips" : "FAIL: thumbnail codec")
             if await RecordCoverStore.shared.image(for:movieRecord) != nil {lines.append("Local video thumbnail ready")}
             do {lines.append(try await AlbumPreviewProbe.run(still:second,live:item,movie:movieRecord))}
             catch {lines.append("FAIL: Photos preview "+error.localizedDescription)}
@@ -303,10 +360,10 @@ import WebKit
             if !simulated.works.isEmpty && simulated==restoredIndex
                 && FileManager.default.fileExists(atPath:item.primary.path)
                 && FileManager.default.fileExists(atPath:movieRecord.primary.path)
-                && !FileManager.default.fileExists(atPath:movieRecord.file("thumbnail.png").path){
+                && StorageMaintenance.Thumbnail.allCases.allSatisfy({ !FileManager.default.fileExists(atPath:movieRecord.file($0.rawValue).path) }){
                 lines.append("PASS: clear cache kept history, JPEG and movie")
             }
-            queue.reload()
+            await queue.reload(requireFresh:true)
             if cleanProbe {diagnosticFiles=(item,movieRecord)}
         } catch {lines.append("Pair error "+String(describing:error))}
         for _ in 0..<40 {

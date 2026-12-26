@@ -40,9 +40,9 @@ enum YouTubeSource {
         guard let id=id,id.range(of:#"^[a-zA-Z0-9_-]{11}$"#,options:.regularExpression) != nil else{return nil}
         return URL(string:"https://www.youtube.com/watch?v="+id)
     }
-    static func resolve(_ u:URL) async throws -> Post {
+    static func resolve(_ u:URL,coalesce:Bool=false) async throws -> Post {
         guard let link=canonical(u) else{throw Problem("请分享单条 YouTube 视频或 Shorts 链接。")}
-        return try extract(await Resolver.fetch(link,site:.youtube))
+        return try extract(await Resolver.landing(link,site:.youtube,coalesce:coalesce))
     }
     static func extract(_ page:Resolver.Page)throws->Post {
         var data=Resolver.state(page.body,"ytInitialPlayerResponse =")

@@ -279,7 +279,7 @@ struct QueueView:View {
             .id(destination?.id)
             .jumpToTop(depth,first:running.first?.id ?? paused.first?.id ?? results.first?.id,
                        last:results.last?.id ?? paused.last?.id ?? running.last?.id,count:running.count+paused.count+results.count)
-            .refreshable{center.reload();center.reconcileStalled()}
+            .refreshable{await center.reload(requireFresh:true);center.reconcileStalled()}
             .overlay {
                 if let ids=destination?.ids, !ids.contains(where:{center.transfer($0) != nil}) {
                     ContentUnavailableView {

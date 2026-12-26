@@ -231,27 +231,18 @@ struct Transfer:Identifiable,Codable {
             StorageMaintenance.remove(old.file, ifUnchanged: old.stamp)
         }
     }
-    static func readAll()->[Transfer] {
-        guard StorageMaintenance.directory(Space.root),
-              let dirs=try? FileManager.default.contentsOfDirectory(at:Space.root,includingPropertiesForKeys:nil) else{return []}
-        let decoder=JSONDecoder()
-        return dirs.compactMap { u -> Transfer? in
-            guard let id=UUID(uuidString:u.lastPathComponent),u.lastPathComponent==id.uuidString else{return nil}
-            if let data = StorageMaintenance.read(u.appendingPathComponent("task.json"), limit: DownloadBudget.maximumRecordBytes) {
-                guard let item = try? decoder.decode(Transfer.self, from: data), item.id == id, item.safeRecord else { return nil }
-                return item
-            }
-            guard let (record, original) = Self.recover(u, id: id) else { return nil }
-            var item = original
-            if let live = record.live, let result = record.result {
-                item.liveBatch = live
-                item.resultBatchID = result
-            }
-            item.phase = .failed; item.taskIDs = nil; item.companion = nil; item.pendingStart = nil
-            item.responseIssueCode = URLError.Code.cannotWriteToFile.rawValue
-            item.message = tr("写入失败，请检查剩余空间。")
-            return item
-        }.sorted{$0.created>$1.created}
+    static func readAll()->[Transfer] { TransferDisk.records() }
+    static func recovered(_ folder:URL,id:UUID)->Transfer? {
+        guard let (record, original) = Self.recover(folder, id: id) else { return nil }
+        var item = original
+        if let live = record.live, let result = record.result {
+            item.liveBatch = live
+            item.resultBatchID = result
+        }
+        item.phase = .failed; item.taskIDs = nil; item.companion = nil; item.pendingStart = nil
+        item.responseIssueCode = URLError.Code.cannotWriteToFile.rawValue
+        item.message = tr("写入失败，请检查剩余空间。")
+        return item
     }
 }
 @MainActor
@@ -260,6 +251,10 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     let events = TransferEvents()
     let notices = DownloadNotifications()
     private var store = TransferStore()
+    private let inventory = TransferInventory()
+    var inventoryReady: Bool { inventory.ready }
+    var inventoryCurrent: Bool { inventory.current }
+    private var activated = false
     var rows: [Transfer] { store.rows }
     var activeCount: Int { store.activeCount }
     func transfer(_ id: UUID) -> Transfer? { store.transfer(id) }
@@ -279,6 +274,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     let requestTraces=NSMapTable<URLSessionTask,TransferTrace>(keyOptions:[.weakMemory,.objectPointerPersonality],valueOptions:.strongMemory)
     var sessions:[String:URLSession]=[:]
     var callbacks=[String:[()->Void]]()
+    private var attaching = [String:Int]()
     var processing=Set<UUID>()
     var joining=Set<UUID>()
     var streamWork=[UUID:StreamWork]()
@@ -303,13 +299,32 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     #if MAIN_APP
     private(set) lazy var liveDownloads = DownloadActivity(rows: { [weak self] ids in self?.transfers(matching:ids) ?? [] })
     #endif
-    private override init(){
-        super.init()
-        store=TransferStore(Transfer.readAll())
-        rebuildAdmission()
-        events.summary.update(.reset,activeCount:store.activeCount)
-        notices.restore(from:self)
+    private override init(){super.init()}
+
+    /// Share one cold read between foreground, intents and background work.
+    /// Install the transfer and callback indexes before attaching URLSession.
+    func prepare() async {
+        await inventory.read(initialOnly:true) { [self] in install($0,changed:$1) }
     }
+
+    /// A long-lived intent process may predate a new share-extension batch.
+    /// Querying status must not itself start paused or pending work.
+    func prepareForIntent() async throws {
+        if inventoryReady && Space.shared != nil {await refreshInventory(requireFresh:true)}
+        else {await prepare()}
+        try Task.checkCancellation()
+        guard inventoryCurrent else {throw Problem("暂时无法读取下载记录，请重试。")}
+    }
+
+    private func install(_ snapshot: TransferDisk.Snapshot, changed: Set<UUID>) {
+        guard let loaded = snapshot.applying(to:store,changed:changed,dirty:dirtyRecords) else{return}
+        store = loaded
+        previewSnapshot = nil
+        rebuildAdmission()
+        notices.restore(from:self)
+        events.send(.reset,activeCount:store.activeCount)
+    }
+
     func session(_ name:String)->URLSession {
         if let s=sessions[name]{return s}
         let config:URLSessionConfiguration
@@ -337,7 +352,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     #if MAIN_APP
     private weak var warmed:URLSession?
     func warmForegroundSession(){
-        guard UIApplication.shared.applicationState != .background,callbacks[Space.own]==nil else{return}
+        guard inventoryCurrent,UIApplication.shared.applicationState != .background,callbacks[Space.own]==nil else{return}
         let channel=session(Space.own)
         guard warmed !== channel else{return}
         warmed=channel
@@ -369,34 +384,93 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         guard name==Space.own || (name==Space.shareID && Space.shared != nil) else{completion();return}
         // UIKit can deliver a second completion while local work is in flight.
         // Register it before creating the session that starts delegate delivery.
+        if sessions[name] == nil {flushed.remove(name)}
         callbacks[name,default:[]].append(completion)
-        _=session(name)
-        reload()
-        if flushed.contains(name) {checkTransfers(in:name);release(name)}
+        attaching[name,default:0] += 1
+        let key = UUID()
+        pendingValidation[key] = name
+        Task { @MainActor in
+            // The extension may just have written a new task while an earlier
+            // scan was running. Inventory must precede delegate delivery.
+            await refreshInventory(requireFresh:true)
+            if !inventoryCurrent {
+                try? await Task.sleep(for:.milliseconds(180))
+                await refreshInventory(requireFresh:true)
+            }
+            // The last overlapping reconnect owns registration and flush.
+            if let count=attaching[name],count>1 {
+                attaching[name]=count-1
+                pendingValidation[key]=nil
+                return
+            }
+            attaching[name]=nil
+            guard inventoryCurrent else {
+                // Never attach a new session to an empty or stale index. If a
+                // session was already attached, let its real flush release it.
+                pendingValidation[key]=nil
+                if sessions[name]==nil {flushed.insert(name)}
+                release(name)
+                return
+            }
+            _=session(name)
+            recoverWork()
+            pendingValidation[key] = nil
+            if flushed.contains(name) {checkTransfers(in:name);release(name)}
+        }
     }
-    func reload(){
-        // A previous write may have failed on a full volume. Never revive
-        // a stale running record over its newer in-memory terminal state.
+
+    private func refreshInventory(requireFresh: Bool) async {
+        // A previous write may have failed on a full volume. A newer in-memory
+        // terminal state must take precedence over a stale running record.
         for id in Array(dirtyRecords) {
             guard let item=transfer(id) else{dirtyRecords.remove(id);continue}
-            if item.write() {dirtyRecords.remove(id)}
+            if item.write() {dirtyRecords.remove(id);inventory.changed(id)}
         }
-        let disk=Transfer.readAll()
-        let own=Dictionary(uniqueKeysWithValues:rows.filter{
-            ($0.session==Space.own && $0.active) || dirtyRecords.contains($0.id)
-        }.map{($0.id,$0)})
-        let ids=Set(disk.map(\.id))
-        previewSnapshot=nil
-        store=TransferStore(disk.map{own[$0.id] ?? $0}+rows.filter{!ids.contains($0.id) && own[$0.id] != nil})
-        rebuildAdmission()
-        notices.restore(from:self)
-        drain(Space.own)
-        for name in callbacks.keys where name != Space.own {drain(name)}
-        events.send(.reset,activeCount:store.activeCount)
-        for name in Set(rows.filter{$0.canResume && $0.plan==nil && ($0.session==Space.own || callbacks[$0.session] != nil)}.map(\.session)) {
+        await inventory.read(initialOnly:false, requireFresh:requireFresh) { [self] in install($0,changed:$1) }
+    }
+
+    func reload(requireFresh: Bool = false, ifCurrent: @MainActor () -> Bool = {true}) async {
+        await refreshInventory(requireFresh:requireFresh)
+        guard ifCurrent() else { return }
+        recoverWork()
+    }
+
+    // On normal first activation there has been no background transition.
+    // Reuse the initial scan. Explicit handoffs always request a fresh view.
+    func requireRefreshOnActivation() { activated=true }
+
+    func activateQueue() async {
+        if !activated, !needsSharedRefresh {
+            activated = true
+            await prepare()
+            if inventoryCurrent && !needsSharedRefresh {
+                if Space.shared == nil {recoverWork();return}
+                if !(await TransferDisk.rootChanged(since:inventory.rootVersion)) {recoverWork();return}
+            }
+        }
+        activated = true
+        // An in-flight read may have started before the app was suspended.
+        // Extension handoffs made while suspended require a newer snapshot.
+        await reload(requireFresh: Space.shared != nil)
+    }
+
+    private var needsSharedRefresh: Bool {
+        Space.shared != nil && rows.contains { $0.active && $0.session == Space.shareID }
+    }
+
+    private func recoverWork() {
+        guard inventoryCurrent else{return}
+        // A pending callback is a promise to reconnect, not an attached
+        // session. An older foreground read must wait for its newer index.
+        func ready(_ name:String)->Bool {
+            attaching[name] == nil && (name == Space.own || callbacks[name] != nil)
+        }
+        if ready(Space.own) {drain(Space.own)}
+        for name in callbacks.keys where name != Space.own && ready(name) {drain(name)}
+        for name in Set(rows.filter{$0.canResume && $0.plan==nil && ready($0.session)}.map(\.session)) {
             suspendPausedTasks(in:name)
         }
-        for item in rows where item.phase == .processing && !processing.contains(item.id) && !joining.contains(item.id) && (item.session==Space.own || callbacks[item.session] != nil) {
+        for item in rows where item.phase == .processing && !processing.contains(item.id) && !joining.contains(item.id) && ready(item.session) {
             if item.isStream {recoverStream(item)}
             else if item.plan != nil {recoverAssembly(item)} else {finish(item)}
         }
@@ -455,6 +529,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         else {
             if t.phase == .finished {previewSnapshot=nil}
         }
+        inventory.changed(t.id)
         let change=store.put(t)
         settleAdmission(t,previous:before)
         if !t.active {
@@ -512,6 +587,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
                 new[i].pendingStart = .start
             }
         }
+        for item in new {inventory.changed(item.id)}
         let change=store.prepend(Array(new.reversed()))
         events.send(change,activeCount:store.activeCount)
         for item in new where !item.pendingAdmission {
@@ -934,6 +1010,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         guard !removed.isEmpty else{return}
         previewSnapshot=nil
         dirtyRecords.subtract(removed)
+        for id in removed {inventory.changed(id)}
         let change=store.remove(removed)
         events.send(change,activeCount:store.activeCount)
     }

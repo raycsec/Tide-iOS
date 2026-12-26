@@ -73,6 +73,7 @@ actor PhotoInspector {
         let urls:[URL]
         let site:Site
         let purpose:Purpose
+        let deadline:ContinuousClock.Instant
         let signal:AsyncStream<Void>.Continuation
     }
     private enum Purpose:Int {
@@ -89,6 +90,9 @@ actor PhotoInspector {
     private var results=[URL:PhotoVersion]()
     private var unavailable=[URL:ContinuousClock.Instant]()
     private var flights=[URL:Flight]()
+    // A cancelled ImageIO or URLSession read can still own resources.
+    // Purging or detaching its last waiter does not release its slot yet.
+    private var running=Set<UUID>()
     private var waiting=[UUID:Lookup]()
     private var epoch=UUID()
     private let session:URLSession
@@ -115,25 +119,35 @@ actor PhotoInspector {
     }
     // Inspect originals across the batch before spending time on every mirror
     // of a single image. Duplicate URLs share both probes and metadata.
-    private static func candidates(_ items:[Resource])->[URL] {
+    private static func candidates(_ items:[Resource],limit:Int=1024)->[URL] {
         let sources=items.filter(eligible).map(\.urls)
         var seen=Set<URL>(), urls=[URL]()
         for column in 0..<(sources.map(\.count).max() ?? 0) {
             for row in sources where row.indices.contains(column) && seen.insert(row[column]).inserted {
                 urls.append(row[column])
-                if urls.count == 1024 { return urls }
+                if urls.count == limit { return urls }
             }
         }
         return urls
     }
+    // Bound speculative work before building the URL list. Visible cells,
+    // the format picker and explicit downloads retain their own budgets.
+    static let warmLimit=12
     static func prewarm(_ items:[Resource],site:Site) async {
-        // Web galleries can be very large. Visible cards enqueue their own
-        // probes so opening a page never requests every image in advance.
-        guard site != .web else{return}
-        await shared.collect(Array(candidates(items).prefix(128)),site:site,purpose:.warm)
+        guard site != .web,!Task.isCancelled else{return}
+        let urls=candidates(Array(items.prefix(warmLimit)),limit:warmLimit)
+        await shared.collect(urls,site:site,purpose:.warm)
     }
-    static func prepared(_ items:[Resource],site:Site,preference:String)async->[Resource] {
-        await shared.collect(candidates(items),site:site,purpose:.download)
+    static func downloadDeadline()->ContinuousClock.Instant {
+        ContinuousClock.now.advanced(by:Purpose.download.budget)
+    }
+    static func prepared(_ items:[Resource],site:Site,preference:String,
+                         until deadline:ContinuousClock.Instant = downloadDeadline())async->[Resource] {
+        guard !Task.isCancelled else{return items}
+        if ContinuousClock.now < deadline {
+            await shared.collect(candidates(items),site:site,purpose:.download,until:deadline)
+        }
+        guard !Task.isCancelled else{return items}
         return await cachedSelection(items,preference:preference)
     }
     static func cachedSelection(_ items:[Resource],preference:String)async->[Resource] {
@@ -194,10 +208,12 @@ actor PhotoInspector {
         }
     }
     #endif
-    private func collect(_ urls:[URL],site:Site,purpose:Purpose,retryUnavailable:Bool=false) async {
+    private func collect(_ urls:[URL],site:Site,purpose:Purpose,retryUnavailable:Bool=false,
+                         until stop:ContinuousClock.Instant?=nil) async {
         guard !Task.isCancelled,!urls.isEmpty else{return}
         let ticket=epoch
         let now=ContinuousClock.now
+        if let stop, stop<=now {return}
         unavailable=unavailable.filter{$0.value>now}
         if retryUnavailable {for url in urls {unavailable[url]=nil}}
         let missing=Array(urls.lazy.filter{self.results[$0]==nil && self.unavailable[$0]==nil}.prefix(1024))
@@ -216,13 +232,13 @@ actor PhotoInspector {
         // File reads have no network round trip. A cold ImageIO start may
         // be delayed by system load. Keep the short download budget intact.
         let localRead = purpose == .visible && missing.allSatisfy(\.isFileURL)
-        let deadline=now.advanced(by:localRead ? .seconds(8):purpose.budget)
+        let deadline=stop ?? now.advanced(by:localRead ? .seconds(8):purpose.budget)
         guard deadline>ContinuousClock.now else{return}
         let timer=Task {
             do {try await Task.sleep(until:deadline,clock:.continuous)}catch{return}
             signal.finish()
         }
-        waiting[id]=Lookup(urls:missing,site:site,purpose:purpose,signal:signal)
+        waiting[id]=Lookup(urls:missing,site:site,purpose:purpose,deadline:deadline,signal:signal)
         pump()
         // Waiting on an unstructured network task's value would outlive the
         // timeout. Only the completion signal is awaited by the caller.
@@ -235,18 +251,33 @@ actor PhotoInspector {
     }
     private func pump(){
         for (id,request) in waiting.sorted(by:{$0.value.purpose.rawValue<$1.value.purpose.rawValue}) {
+            guard request.deadline>ContinuousClock.now else {
+                waiting[id]=nil
+                request.signal.finish()
+                continue
+            }
             var complete=true
             for url in request.urls where results[url]==nil && unavailable[url]==nil {
                 complete=false
                 let concurrent=request.site == .web ? WebConcurrency.workers:(request.purpose == .warm ? 4:6)
-                guard flights.count<concurrent else{break}
+                guard running.count<concurrent else{break}
                 if flights[url] != nil {continue}
-                let ticket=UUID(),network=session
+                let ticket=UUID(),network=session,site=request.site,deadline=request.deadline
                 let priority:TaskPriority = request.purpose == .warm ? .utility:.userInitiated
+                running.insert(ticket)
                 let task=Task.detached(priority:priority){[weak self] in
-                    let value=await Self.read(url,site:request.site,network:network)
-                    guard !Task.isCancelled else{return}
-                    await self?.finished(url,ticket:ticket,value:value)
+                    // The resignation notification can end multiple streams
+                    // before their independent cleanup callbacks run.
+                    var active = true
+                    #if MAIN_APP
+                    if !url.isFileURL, !Task.isCancelled {
+                        active = await MainActor.run { UIApplication.shared.applicationState == .active }
+                    }
+                    #endif
+                    let start = active && !Task.isCancelled && ContinuousClock.now < deadline
+                    let value = start ? await Self.read(url,site:site,network:network) : nil
+                    await self?.finished(url,ticket:ticket,value:value,skipped:!start || Task.isCancelled,
+                                         inactiveOwner:active ? nil : id)
                 }
                 flights[url]=Flight(id:ticket,task:task)
             }
@@ -256,15 +287,20 @@ actor PhotoInspector {
             }
         }
     }
-    private func finished(_ url:URL,ticket:UUID,value:PhotoVersion?){
+    private func finished(_ url:URL,ticket:UUID,value:PhotoVersion?,skipped:Bool,inactiveOwner:UUID?){
+        running.remove(ticket)
+        defer {pump()}
         guard flights[url]?.id==ticket else{return}
         flights[url]=nil
+        // A delayed resignation notification must not requeue this lookup.
+        // A newer foreground waiter for the same URL still owns its own lookup.
+        if let id=inactiveOwner {waiting.removeValue(forKey:id)?.signal.finish()}
+        guard !skipped else{return}
         if let value {store(value)}
         else{
             if unavailable.count>=1024,let old=unavailable.keys.first { unavailable[old]=nil }
             unavailable[url]=ContinuousClock.now.advanced(by:.seconds(15))
         }
-        pump()
     }
     private static func read(_ url:URL,site:Site,network:URLSession) async ->PhotoVersion? {
         guard !Task.isCancelled else{return nil}

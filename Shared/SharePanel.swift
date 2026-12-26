@@ -197,7 +197,7 @@ struct SharePanel: View {
     private func cover(_ item: Transfer) -> some View {
         let source = item.phase == .finished ? PreviewSource(item) :
             PreviewSource(item.asset, site: item.site, source: item.source)
-        return MediaThumbnail(source: source)
+        return MediaThumbnail(source: source, thumbnailPixels: single ? 640 : 280)
             .accessibilityHidden(true)
     }
 

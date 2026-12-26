@@ -112,7 +112,7 @@ enum LocalStorage {
             }
             if parts.count>depth+1 && parts[depth]=="Details" {r.details+=n;return}
             guard parts.count>depth+1,let id=UUID(uuidString:parts[depth]) else{r.other+=n;return}
-            if parts.count==depth+2 && url.lastPathComponent=="thumbnail.png" {
+            if parts.count==depth+2 && StorageMaintenance.Thumbnail(rawValue:url.lastPathComponent) != nil {
                 if protected.contains(id) {r.other+=n} else {r.previews+=n}
             }
             else if url.lastPathComponent=="task.json" || url.lastPathComponent=="plan.json" {r.other+=n}
@@ -122,9 +122,11 @@ enum LocalStorage {
         return r
     }
     static func trim(all:Bool,context:ThumbnailContext=ThumbnailContext()) {
+        guard !Task.isCancelled else{return}
         StreamRetirement.sweep(in:Space.root)
         trimThumbnails(all:all,context:context)
         for name in scratch {
+            guard !Task.isCancelled else{return}
             let root=URL.temporaryDirectory.appendingPathComponent(name,isDirectory:true)
             StorageMaintenance.trimScratch(in:root) { folder in
                 name=="TideExports" ? StorageMaintenance.ExportLease.active(folder):MovieFolders.active(folder)
@@ -168,7 +170,14 @@ enum LocalStorage {
         let complete=await withTaskCancellationHandler {await worker.value} onCancel:{worker.cancel()}
         if complete {Space.defaults.set(now,forKey:key)}
     }
-    static func clear() async {
+    @discardableResult static func clear() async -> Bool {
+        await Transfers.shared.prepare()
+        guard await Transfers.shared.inventoryCurrent else {return false}
+        await StorageSchedule.shared.clear { await clearNow() }
+        return true
+    }
+
+    private static func clearNow() async {
         _=await DiagnosticLog.clear()
         await ImagePipeline.shared.purge()
         AlbumPreview.purge()
@@ -181,17 +190,25 @@ enum LocalStorage {
         await PhotoInspector.shared.purge()
         await recoverScratch(force:true)
         let context=await thumbnailContext()
-        await Task.detached(priority:.utility){
-            URLCache.shared.removeAllCachedResponses()
-            trim(all:true,context:context)
-        }.value
+        URLCache.shared.removeAllCachedResponses()
+        trim(all:true,context:context)
     }
-    static func maintain() async {
+    static func scheduleMaintenance() async {
+        await StorageSchedule.shared.followForeground {
+            guard !Task.isCancelled else{return}
+            await maintain()
+        }
+    }
+
+    private static func maintain() async {
         await DiagnosticLog.maintain()
+        guard !Task.isCancelled else{return}
         await PairCache.shared.trim()
-        await recoverScratch(force:false)
+        guard !Task.isCancelled else{return}
         let context=await thumbnailContext()
-        await Task.detached(priority:.background){trim(all:false,context:context)}.value
+        trim(all:false,context:context)
+        guard !Task.isCancelled else{return}
+        await recoverScratch(force:false)
     }
 }
 struct StorageView:View {
@@ -267,8 +284,10 @@ struct StorageView:View {
                 scan?.cancel()
                 Task {
                     let previous=snapshot?.cache ?? 0
-                    await LocalStorage.clear();await reload(finishingClear:true)
-                    result=fmt("已释放 %@",DiskReport.bytes(max(0,previous-(snapshot?.cache ?? 0))))
+                    let cleared=await LocalStorage.clear()
+                    await reload(finishingClear:true)
+                    if !cleared || snapshot == nil {result=tr("清理失败，请重试。")}
+                    else {result=fmt("已释放 %@",DiskReport.bytes(max(0,previous-(snapshot?.cache ?? 0))))}
                     working=false
                 }
             }

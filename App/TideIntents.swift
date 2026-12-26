@@ -132,6 +132,7 @@ extension IntentResolver {
             guard await Library.prepare() else{throw Problem("请在设置中允许添加照片，或关闭保存到相册。")}
         }
         let center=Transfers.shared
+        try await center.prepareForIntent()
         let candidates=unique(prepared,post:post,active:center.rows)
         let batch=await DownloadBatch.checked(candidates,post:post)
         try Task.checkCancellation()
@@ -156,6 +157,7 @@ extension IntentResolver {
         }
         try Task.checkCancellation()
         let center=Transfers.shared
+        try await center.prepareForIntent()
         let handoff=DownloadHandoff()
         defer {handoff.end()}
         let plan=try await BatchDownload.prepare(rows,media:media,batch:session.key,active:center.rows,
@@ -218,6 +220,7 @@ struct DownloadStatus:AppIntent {
     static let title:LocalizedStringResource="查询下载进度"
     static let description=IntentDescription("查询进行中、已暂停、已完成和失败的任务数。")
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<String> {
+        try await Transfers.shared.prepareForIntent()
         let rows=Transfers.shared.rows
         let completed=Transfer.deduplicated(rows.filter{!$0.active && $0.phase != .paused})
         let result=fmt("进行中 %ld，已暂停 %ld，已完成 %ld，失败 %ld",rows.filter(\.active).count,
@@ -234,6 +237,7 @@ struct RetryLastDownload:LiveActivityIntent {
     static let description=IntentDescription("重试最近一项失败的下载。已有相同任务运行时跳过，返回重试数量。")
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
         let center=Transfers.shared
+        try await center.prepareForIntent()
         let occupied=Set(center.rows.lazy.filter{$0.active || $0.canResume}.map(\.contentIdentity))
         let candidates=Transfer.deduplicated(center.rows.filter{!$0.active && !$0.canResume})
         guard let failure=candidates.first(where:{$0.phase == .failed && !occupied.contains($0.contentIdentity)}) else{return .result(value:0)}
