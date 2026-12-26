@@ -192,6 +192,7 @@ final class HistoryDatabase {
     /// a decoded copy of the entire old library and a second encoded index.
     /// JSONDecoder validates every object, the delimiters are strict here.
     static func legacyRows(_ stamp: Stamp, _ accept: (HistoryItem, Data) throws -> Void) throws {
+        try Task.checkCancellation()
         let path = HistoryItem.legacyPath
         guard stamp.bytes >= 2 else { throw Failure.invalid }
         let data = try Data(contentsOf: path, options: .mappedIfSafe)
@@ -200,27 +201,35 @@ final class HistoryDatabase {
         try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
             let bytes = buffer.bindMemory(to: UInt8.self)
             var p = 0
-            func skipSpaces() {
+            // A single field or run of legal whitespace can span many MiB.
+            // Bound cancellation latency even before we reach a row boundary.
+            func skipSpaces() throws {
                 while p < bytes.count {
-                    switch bytes[p] {
-                    case 32, 9, 10, 13: p += 1
-                    default: return
+                    let end = min(bytes.count, p + 65536)
+                    while p < end {
+                        switch bytes[p] {
+                        case 32, 9, 10, 13: p += 1
+                        default: return
+                        }
                     }
+                    try Task.checkCancellation()
                 }
             }
             if bytes.count >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { p = 3 }
-            skipSpaces()
+            try skipSpaces()
             guard p < bytes.count, bytes[p] == 91 else { throw Failure.invalid }
             p += 1
-            skipSpaces()
+            try skipSpaces()
             if p < bytes.count && bytes[p] != 93 {
                 while true {
+                    try Task.checkCancellation()
                     guard p < bytes.count, bytes[p] == 123 else { throw Failure.invalid }
                     let start = p
                     var depth = 0, quoted = false, escaped = false
                     repeat {
                         let byte = bytes[p]
                         p += 1
+                        if p & 0xffff == 0 { try Task.checkCancellation() }
                         if escaped { escaped = false }
                         else if quoted && byte == 92 { escaped = true }
                         else if byte == 34 { quoted.toggle() }
@@ -230,17 +239,18 @@ final class HistoryDatabase {
                         }
                     } while p < bytes.count && depth > 0
                     guard depth == 0 && !quoted else { throw Failure.invalid }
+                    if p - start >= 65536 { try Task.checkCancellation() }
                     let blob = data.subdata(in: start..<p)
                     try accept(decoder.decode(HistoryItem.self, from: blob), blob)
-                    skipSpaces()
+                    try skipSpaces()
                     if p == bytes.count || bytes[p] != 44 { break }
                     p += 1
-                    skipSpaces()
+                    try skipSpaces()
                 }
             }
             guard p < bytes.count, bytes[p] == 93 else { throw Failure.invalid }
             p += 1
-            skipSpaces()
+            try skipSpaces()
             guard p == bytes.count else { throw Failure.invalid }
         }
         guard Stamp(path) == stamp else { throw Failure.invalid }
@@ -278,6 +288,7 @@ final class HistoryDatabase {
     }
 
     private static func install(_ db: SQL) throws {
+        try Task.checkCancellation()
         let old = try checkedFile(HistoryItem.legacyPath)
         let cost = old?.bytes ?? 0
         // Account for the B-tree, lookup indexes and WAL together. The old
@@ -299,7 +310,11 @@ final class HistoryDatabase {
                     .optional(oldNumber)])
         let add = try db.prepare("INSERT INTO favorites VALUES(?)")
         let favorites = HistoryFavorites.legacy()
-        for key in favorites { try add.run([.text(key)]) }
+        for key in favorites {
+            try Task.checkCancellation()
+            try add.run([.text(key)])
+        }
+        try Task.checkCancellation()
         guard let old else { return }
         var savedCache = try raiseImportCache(db, bytes: cost)
         defer {
@@ -309,6 +324,7 @@ final class HistoryDatabase {
         let extra = try db.prepare("INSERT OR IGNORE INTO extra_files VALUES(?,?)")
         var count: Int64 = 0, scanned: Int64 = 0
         try legacyRows(old) { item, blob in
+            try Task.checkCancellation()
             scanned += 1
             if blob.count > 512 * 1024 {
                 guard DownloadBudget.permitsWrite(Int64(blob.count) * 3, at: Space.root) else { throw Failure.space }
@@ -341,6 +357,7 @@ final class HistoryDatabase {
         guard try db.int("SELECT count(*) FROM works") == count,
               try db.first("PRAGMA quick_check(1)") == "ok",
               Stamp(HistoryItem.legacyPath) == old else { throw Failure.invalid }
+        try Task.checkCancellation()
     }
 
     private static let columns = """
@@ -563,9 +580,11 @@ final class HistoryDatabase {
         // SQLite can verify a structurally sound B-tree without recognizing
         // a damaged Codable payload. Before retiring the only legacy copy,
         // check both layers and reject a concurrent cross-process change.
+        try Task.checkCancellation()
         let revision = try sql.int("PRAGMA data_version")
-        guard try sql.first("PRAGMA quick_check(1)") == "ok",
-              try sql.first("PRAGMA foreign_key_check") == nil else { return }
+        guard try sql.first("PRAGMA quick_check(1)") == "ok" else { return }
+        try Task.checkCancellation()
+        guard try sql.first("PRAGMA foreign_key_check") == nil else { return }
         // Release the WAL read snapshot between batches. A peer write
         // invalidates the entire proof, including the preceding integrity
         // checks. Retry on a later pass instead of pinning more WAL frames.

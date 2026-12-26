@@ -81,6 +81,12 @@ jobs:
         if: ${{ !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 28
         run: bash Scripts/screens.sh views
+      # Keep system evidence independent of transfer and media failures.
+      # A failed probe stays failed even when this fallback succeeds.
+      - name: Capture system Live Activity after an interrupted simulator run
+        if: ${{ failure() && !cancelled() && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/EmptyLaunch.png') != '' && hashFiles('out/SystemCompact.png') == '' }}
+        timeout-minutes: 12
+        run: bash Scripts/screens.sh island
       - uses: actions/upload-artifact@v6
         if: always() && hashFiles('out/Tide.ipa') != ''
         with:

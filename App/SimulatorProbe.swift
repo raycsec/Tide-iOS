@@ -1,10 +1,56 @@
 #if DEBUG && targetEnvironment(simulator)
 import Foundation
+import Observation
 import AVFoundation
 import Photos
 import UIKit
 import CoreImage
 import WebKit
+
+/// DEBUG simulator only. Never install the sample card or let the test
+/// trigger account access, clipboard recognition or a real media action.
+@MainActor @Observable final class FirstInputProbe {
+    static let current: FirstInputProbe? = {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.contains("-FirstInputProbe"), !args.contains("-TideUITest"),
+              !args.contains("-EmptyLaunchProbe") else { return nil }
+        return FirstInputProbe()
+    }()
+
+    private enum Phase { case idle, waiting, released, expired }
+    private var phase = Phase.idle
+    @ObservationIgnored private var gate: CheckedContinuation<Void, Never>?
+
+    func pauseFirstRead() async {
+        guard phase == .idle else { return }
+        let timeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(75)) } catch { return }
+            self?.finish(.expired)
+        }
+        defer { timeout.cancel() }
+        await withCheckedContinuation { continuation in
+            gate = continuation
+            phase = .waiting
+        }
+    }
+
+    func typed(_ text: String) {
+        if text == "62047" { finish(.released) }
+    }
+
+    private func finish(_ next: Phase) {
+        guard let gate else { return }
+        self.gate = nil
+        phase = next
+        gate.resume()
+    }
+
+    func marker(ready: Bool) -> String {
+        if phase == .waiting && !ready { return "firstInput.waiting" }
+        if phase == .released && ready { return "firstInput.ready" }
+        return "firstInput.pending"
+    }
+}
 
 /// An ordinary launch, before the fixture-driven screenshot sessions.
 /// All milestones are relative to didFinishLaunching, not process creation.
@@ -251,20 +297,44 @@ import WebKit
     }
 
     static func run() async {
+        // This simulator-only sidecar is never a result file. A stalled or
+        // terminated run leaves the next operation and the preceding counts.
+        let started=DispatchTime.now().uptimeNanoseconds
+        let pid=ProcessInfo.processInfo.processIdentifier
+        let stages=URL.documentsDirectory.appendingPathComponent("res-progress.txt")
+        var timeline=""
+        var lines=[String]()
+        func mark(_ stage:String) {
+            var passed=0,failed=0
+            for result in lines {
+                for text in result.split(separator:"\n") {
+                    if text.hasPrefix("PASS:") {passed+=1}
+                    if text.hasPrefix("FAIL:") {failed+=1}
+                }
+            }
+            let elapsed=(DispatchTime.now().uptimeNanoseconds-started)/1_000_000
+            timeline+="URLPROBE pid=\(pid) elapsed_ms=\(elapsed) stage=\(stage) results=\(lines.count) pass=\(passed) fail=\(failed)\n"
+            try? timeline.write(to:stages,atomically:true,encoding:.utf8)
+        }
+        mark("setup")
         let remote=URL(string:"https://raw.githubusercontent.com/github/explore/main/topics/swift/swift.png")!
         let request=Resource(kind:.image,urls:[remote])
         let queue=Transfers.shared
         let args=ProcessInfo.processInfo.arguments
+        mark("history-page")
         let cleanProbe=args.contains("-TideUITest") && args.contains("-URLProbe")
             && queue.rows.isEmpty
             && (try? HistoryItem.page(before:nil,limit:1,favoritesOnly:false,search:"",excluding:[]).isEmpty)==true
         var diagnosticFiles:(Transfer,Transfer)?
+        mark("enqueue")
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
-        var lines=[String]()
+        mark("inventory")
         do {lines.append(try await inventoryFixture())}
         catch {lines.append("FAIL: transfer inventory "+String(describing:error))}
+        mark("batch")
         do {lines.append(try await BatchProbe.run())}
         catch {lines.append("Batch resolution test failed: "+String(describing:error))}
+        mark("fixtures")
         let post=example()
         let duplicate=Transfer(title:post.title,site:post.site,asset:post.images[0],album:false,retries:0,source:post.source)
         let filtered=IntentResolver.unique(post.images,post:post,active:[duplicate])
@@ -279,7 +349,9 @@ import WebKit
         catch {lines.append("Paused transfer test failed: "+String(describing:error))}
         do {lines.append(try favoriteFixture())}
         catch {lines.append("Favorite retention test failed: "+String(describing:error))}
+        mark("photos")
         lines.append(await checkPhotos())
+        mark("signin")
         do {lines.append(try await signInFixtures())}
         catch {lines.append("Mainland sign-in test failed: "+String(describing:error))}
         do {
@@ -293,21 +365,27 @@ import WebKit
                 UIColor.systemTeal.setFill();c.fill(CGRect(x:0,y:0,width:640,height:480))
             }
             try jpg.write(to:item.primary)
+            mark("movie")
             try await movie(item.secondary)
+            mark("pair-check")
             do {lines.append(try await PairProbe.run(jpg,item.secondary))}
             catch {lines.append("Standalone fixture: "+String(describing:error))}
+            mark("pair")
             try await Library.pair(item.primary,motion:item.secondary,output:item.resultURL,video:item.file("paired.mov"))
             let paired=try Data(contentsOf:item.resultURL)
             let marker=Data([255,218])
             guard let a=jpg.range(of:marker),let b=paired.range(of:marker),jpg[a.lowerBound...].elementsEqual(paired[b.lowerBound...]),
                   LiveJPEG.identifier(paired) != nil else {throw Problem("JPEG payload mismatch")}
             lines.append("Original JPEG scan verified byte-for-byte")
+            mark("audio-pair")
             do {lines.append(try await StreamProbe.pairedAudio(photo:item.primary,movie:item.secondary))}
             catch {lines.append("FAIL: paired audio "+error.localizedDescription)}
+            mark("metadata")
             let asset=AVURLAsset(url:item.file("paired.mov"))
             let metadata=try await asset.loadTracks(withMediaType:.metadata)
             guard !metadata.isEmpty else {throw Problem("Missing still-image-time track")}
             lines.append("Live Photo JPEG + MOV timed metadata OK")
+            mark("live-add")
             try await Library.add(item)
             lines.append("PhotoKit accepted paired resource")
             let verified=PhotoIndex.inspect()
@@ -317,12 +395,15 @@ import WebKit
             second.fileExt="jpg"
             try FileManager.default.createDirectory(at:second.folder,withIntermediateDirectories:true)
             try jpg.write(to:second.primary)
+            mark("still-add")
             try await Library.add(second)
             second.phase = .finished
             item.phase = .finished
+            mark("export")
             do {lines.append(try await exportFixture(live:item,still:second))}
             catch {lines.append("Queue export test failed: "+String(describing:error))}
             try? FileManager.default.removeItem(at:second.primary)
+            mark("duplicates")
             let batch=await DownloadBatch.checked(selection.images,post:selection)
             let onlyExisting=await DownloadBatch.checked(Array(selection.images.prefix(2)),post:selection)
             var another=selection
@@ -333,12 +414,14 @@ import WebKit
                 && onlyExisting.selected(keepDuplicates:false).isEmpty && different.duplicates.isEmpty {
                 lines.append("PASS: PhotoKit batch 2 duplicates, keep 3, skip to 1, all existing to 0, different source to 3")
             } else {lines.append("PhotoKit batch mismatch \(batch.duplicateCount) \(onlyExisting.duplicateCount) \(different.duplicateCount)")}
+            mark("playback")
             do {lines.append(try await StreamProbe.run(movie:item.secondary))}
             catch {lines.append("Playback test: "+String(describing:error))}
             item.phase = .finished;item.saved=true;item.progress=1;item.message=tr("实况已存入相册");item.write()
             queue.put(item)
             let pairedMovie=try Data(contentsOf:item.file("paired.mov"))
             // Use the same single additional PhotoKit write as the original re-save test.
+            mark("album-save")
             let albumReport=await albumFixture(queue:queue,live:item,still:second)
             lines.append(albumReport)
             let originalStill=try Data(contentsOf:item.resultURL)
@@ -348,16 +431,20 @@ import WebKit
                 && queue.rows.contains(where:{$0.id==item.id && $0.generation != item.generation && $0.phase == .finished && $0.saved}) {
                 lines.append("PASS: re-save paired media without re-encoding or double-counting")
             }
+            mark("live-preview")
             let pair=PreviewPair(still:item.resultURL,clip:item.file("paired.mov"))
             if await pair.load(pixels:700) != nil {lines.append("PHLivePhoto preview loaded")}
             var movieRecord=Transfer(title:"视频预览测试",site:.web,asset:Resource(kind:.video,urls:[address],w:640,h:480,fps:30),album:false,retries:0,source:address)
             movieRecord.phase = .finished;movieRecord.message=tr("已保存在下载中");movieRecord.write()
             try FileManager.default.copyItem(at:item.secondary,to:movieRecord.primary)
             queue.put(movieRecord,persist:false)
+            mark("thumbnail")
             lines.append(thumbnailProbe() ? "PASS: JPEG and transparent PNG thumbnail round trips" : "FAIL: thumbnail codec")
             if await RecordCoverStore.shared.image(for:movieRecord) != nil {lines.append("Local video thumbnail ready")}
+            mark("album-preview")
             do {lines.append(try await AlbumPreviewProbe.run(still:second,live:item,movie:movieRecord))}
             catch {lines.append("FAIL: Photos preview "+error.localizedDescription)}
+            mark("history")
             let sample=historyExample()
             let joined=HistoryEntry.joined(records:[HistoryItem(sample)],transfers:[item,item,movieRecord])
             if joined.count==1 && joined[0].files.count==2 {lines.append("PASS: history and downloads joined, duplicate hidden")}
@@ -373,16 +460,19 @@ import WebKit
             }
             do {lines.append(try historyFixture(post:sample,live:item,movie:movieRecord))}
             catch {lines.append("History filter test failed: "+String(describing:error))}
+            mark("preview-fetch")
             do {lines.append(try await PreviewFetchProbe.run(local:item.primary))}
             catch {lines.append("FAIL: preview readers "+error.localizedDescription)}
             let short=URL(string:"https://xhslink.cn/o/TestAa19")!
             let other=URL(string:"https://xhslink.cn/o/Testaa19")!
             let coverRecord=HistoryItem(sample)
+            mark("pending-snapshot")
             let (cover,hit)=await HistoryItem.withPendingSnapshots {
                 HistoryItem.record(sample,input:short)
                 let pending=await HistoryCoverStore.shared.read(coverRecord)
                 return (pending,await HistoryItem.preview(for:short))
             }
+            mark("verify-history")
             let simulated=try persistedHistory()
             let stored=try checkedHistoryPage(simulated,record:coverRecord,input:short)
             if let hit,hit.id==sample.id,
@@ -390,6 +480,7 @@ import WebKit
                 lines.append("PASS: instant history by case-sensitive share link, no raw short link in index")
                 lines.append("PASS: SQLite history page, cursor and excluded work agree with persisted order")
             }else{lines.append("FAIL: share link lookup") }
+            mark("snapshot")
             await HistoryItem.waitForSnapshots()
             let coverFile=stored.snapshotURL
             let warmCover=await HistoryCoverStore.shared.read(coverFile)
@@ -399,6 +490,7 @@ import WebKit
             let temp=URL.temporaryDirectory.appendingPathComponent("TideMovies").appendingPathComponent(UUID().uuidString)
             MovieFolders.reserve(temp)
             try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
+            mark("clear-cache")
             await LocalStorage.clear()
             if let cover,let first=sample.images.first ?? sample.videos.first,
                cover.item==first,warmCover?.item==first,cover.source==sample.source,
@@ -419,22 +511,30 @@ import WebKit
                 && !remainingFiles.contains(where:StorageMaintenance.Thumbnail.owns){
                 lines.append("PASS: clear cache kept history, JPEG and movie")
             }
+            mark("queue-reload")
             await queue.reload(requireFresh:true)
             if cleanProbe {diagnosticFiles=(item,movieRecord)}
         } catch {lines.append("Pair error "+String(describing:error))}
+        mark("download-terminal")
         for _ in 0..<40 {
             if let row=queue.rows.first(where:{ids.contains($0.id)}), !row.active {break}
             try? await Task.sleep(nanoseconds:400_000_000)
         }
         if let row=queue.rows.first(where:{ids.contains($0.id)}) {lines.append("Background URLSession "+row.phase.rawValue+" "+row.message)}
         if let (live,movie)=diagnosticFiles {
+            mark("diagnostics")
             do {lines.append(try await diagnosticFixture(live:live,movie:movie))}
             catch let issue as Problem {lines.append("Diagnostic log test failed: "+issue.message)}
             catch {lines.append("Diagnostic log test I/O error \((error as NSError).code)")}
         } else if !cleanProbe {
             lines.append("SKIP: diagnostic log test requires an empty simulator history and queue")
         }
-        try? (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
+        mark("report")
+        do {
+            try (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
+        } catch {
+            mark("write-error")
+        }
     }
 
     private struct HistoryState: Equatable {
@@ -956,10 +1056,17 @@ import WebKit
         let pix=AVAssetWriterInputPixelBufferAdaptor(assetWriterInput:input,sourcePixelBufferAttributes:attributes)
         writer.add(input)
         guard writer.startWriting() else{throw Problem("Cannot prepare simulator movie")}
+        defer {if writer.status == .writing {writer.cancelWriting()}}
         writer.startSession(atSourceTime:.zero)
+        let inputDeadline=ContinuousClock.now.advanced(by:.seconds(25))
         let ctx=CIContext(options:[.useSoftwareRenderer:true])
         for i in 0..<60 {
-            while !input.isReadyForMoreMediaData {try await Task.sleep(nanoseconds:5_000_000)}
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else {throw Problem("Simulator writer stopped before frame \(i), status \(writer.status.rawValue)")}
+                guard ContinuousClock.now<inputDeadline else {throw Problem("Simulator writer stalled at frame \(i)")}
+                try await Task.sleep(for:.milliseconds(5))
+            }
+            try Task.checkCancellation()
             var pixel:CVPixelBuffer?
             guard let pool=pix.pixelBufferPool,CVPixelBufferPoolCreatePixelBuffer(nil,pool,&pixel)==0,let pixel=pixel else{throw Problem("Cannot allocate test frame")}
             let color=CIColor(red:CGFloat(i)/90.0,green:0.6,blue:0.8)
@@ -967,7 +1074,23 @@ import WebKit
             guard pix.append(pixel,withPresentationTime:CMTime(value:Int64(i),timescale:30)) else {throw Problem("Frame append failed")}
         }
         input.markAsFinished()
-        await writer.finishWriting()
+        // A task group would wait for a stuck AVFoundation child even after
+        // cancellation. End this probe independently if finalization stalls.
+        let (events,done)=AsyncStream<Bool>.makeStream(bufferingPolicy:.bufferingOldest(1))
+        let finish=Task { @MainActor in
+            await writer.finishWriting()
+            done.yield(true)
+            done.finish()
+        }
+        let timer=Task {
+            do {try await Task.sleep(for:.seconds(15))} catch {return}
+            done.finish()
+        }
+        defer {timer.cancel();finish.cancel();done.finish()}
+        var completed=false
+        for await _ in events {completed=true;break}
+        try Task.checkCancellation()
+        guard completed else {throw Problem("Simulator writer finalization timed out")}
         guard writer.status == .completed else{throw Problem("Test movie failed")}
     }
 }

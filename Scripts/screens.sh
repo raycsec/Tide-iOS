@@ -164,6 +164,47 @@ print("PASS: ActivityKit update after Home press and SpringBoard screenshot capt
 PY
   return "$rc"
 }
+# The app emits small atomic checkpoints. Only its final report is a result.
+# Keep a deadline for one stuck stage and a separate ceiling for the full run.
+url_report() {
+  local report="$1/res.txt" marks="$1/res-progress.txt"
+  local start=$SECONDS changed=$SECONDS last="" current="" pid=""
+  while [ ! -s "$report" ] && (( SECONDS - start < 240 && SECONDS - changed < 95 )); do
+    if [ -s "$marks" ]; then
+      current=$(tail -n 1 "$marks")
+      if [ "$current" != "$last" ]; then
+        changed=$SECONDS
+        last="$current"
+        echo "$current"
+        if [[ "$current" == *" stage=write-error "* ]]; then break; fi
+      fi
+    fi
+    sleep 1
+  done
+  if [ -s "$marks" ]; then cat "$marks" | tee -a out/Build.txt; fi
+  if [ ! -s "$report" ]; then
+    {
+      echo "FAIL: No simulator report after $((SECONDS - start)) seconds"
+      if [[ "$last" =~ ^URLPROBE[[:space:]]pid=([0-9]+)[[:space:]] ]]; then
+        pid="${BASH_REMATCH[1]}"
+        ps -p "$pid" -o pid=,state=,etime=,rss=,pcpu= || echo "URLProbe process exited"
+      fi
+    } | tee -a out/Build.txt
+    xcrun simctl io "$PHONE" screenshot out/URLProbeFailure.png || true
+    return 1
+  fi
+  cat "$report" | tee -a out/Build.txt
+  if grep -q '^FAIL:' "$report"; then return 1; fi
+  grep -q '^PASS: QueueBatch export native PHLivePhoto' "$report"
+  grep -q '^PASS: async Live Photo video' "$report"
+}
+if [ "$mode" = "island" ]; then
+  boot "$PHONE"
+  xcrun simctl bootstatus "$PHONE" -b
+  system_island
+  xcrun simctl shutdown "$PHONE" || true
+  exit 0
+fi
 # Reuse the iPad job's simulator build. Keep UI automation separate from
 # the photo-library and transfer fixtures, which own their own app data.
 if [ "$mode" = "viewer" ]; then
@@ -184,14 +225,14 @@ if [ "$mode" = "viewer" ]; then
   fi
   xcrun simctl terminate "$PHONE" "$bundle" || true
   rc=0
-  xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -parallel-testing-enabled NO -only-testing:TideViewerTests/ViewerControls -resultBundlePath build/ViewerControls.xcresult test > build/viewer.log 2>&1 || rc=$?
+  xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" -parallel-testing-enabled NO -only-testing:TideViewerTests/ViewerControls -only-testing:TideViewerTests/FirstInputControls -resultBundlePath build/ViewerControls.xcresult test > build/viewer.log 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     tail -500 build/viewer.log
     xcrun simctl io "$PHONE" screenshot out/ViewerFailure.png || true
     xcrun xcresulttool get test-results summary --path build/ViewerControls.xcresult | tee out/Viewer.txt || true
     exit "$rc"
   fi
-  grep -E 'GALLERY-HIT|BATCH-HIT' build/viewer.log | tee out/Viewer.txt || true
+  grep -E 'GALLERY-HIT|BATCH-HIT|FIRST-INPUT-HIT' build/viewer.log | tee out/Viewer.txt || true
   # Only compare the synthetic URL set by the UI test, never print clipboard data.
   if [ "$(xcrun simctl pbpaste "$PHONE")" != "https://preview.invalid/album-only.jpg" ]; then
     echo 'FAIL: copy button did not write the fixture URL' | tee -a out/Viewer.txt
@@ -203,7 +244,7 @@ if [ "$mode" = "viewer" ]; then
 import json
 from pathlib import Path
 summary=json.loads(Path("build/viewer-summary.json").read_text())
-assert summary["passedTests"] >= 4 and summary["failedTests"] == 0, summary
+assert summary["passedTests"] >= 5 and summary["failedTests"] == 0, summary
 print("PASS: batch select, clear, filter failed, dismiss and return with selection intact")
 print("PASS: native gallery hit targets, edge taps, selection, zoom, PNG 720 px switch and close")
 print("PASS: gallery tap to hide and restore controls, two-way paging and independent selections")
@@ -295,12 +336,9 @@ if [ "$mode" = "share" ]; then
   xcrun simctl shutdown "$PHONE" || true
   exit 0
 fi
-rm -f "$data/Documents/res.txt"
+rm -f "$data/Documents/res.txt" "$data/Documents/res-progress.txt"
 shot "$PHONE" zh-Hans light -URLProbe Tide
-for t in $(seq 1 90); do if [ -f "$data/Documents/res.txt" ]; then break; fi; sleep 1; done
-if test -f "$data/Documents/res.txt"; then cat "$data/Documents/res.txt" | tee -a out/Build.txt; else echo "No simulator report" | tee -a out/Build.txt; fi
-grep -q 'PASS: QueueBatch export native PHLivePhoto' out/Build.txt
-grep -q 'PASS: async Live Photo video' out/Build.txt
+url_report "$data/Documents"
 # Keep collecting the remaining screenshots even if this regression fails.
 background_status=0
 python3 -u Scripts/background_probe.py "$PHONE" "$bundle" | tee -a out/Build.txt || background_status=$?

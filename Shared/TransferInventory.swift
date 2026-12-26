@@ -172,6 +172,7 @@ enum TransferDisk {
         let baseline = known
         let task = Task { @MainActor in
             #if MAIN_APP && DEBUG && targetEnvironment(simulator)
+            if let probe = FirstInputProbe.current { await probe.pauseFirstRead() }
             EmptyLaunchProbe.willRead()
             #endif
             let result = await load(baseline)

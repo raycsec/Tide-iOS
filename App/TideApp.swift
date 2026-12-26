@@ -501,6 +501,9 @@ struct Root:View {
                 .focused($focused).lineLimit(4...7).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .padding(15).background(Color.well,in:.rect(cornerRadius:16))
                 .onChange(of:value){_,_ in hint="";parsedInput=ShareLinks()}
+                #if DEBUG && targetEnvironment(simulator)
+                .onChange(of:value){_,text in FirstInputProbe.current?.typed(text)}
+                #endif
                 .task(id:value){
                     let input=value
                     guard !input.isEmpty else{return}
@@ -537,7 +540,13 @@ struct Root:View {
                     if busy {Label("取消解析",systemImage:"xmark").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
                     else {Label(parsedInput.multiple ? tr("批量预览"):tr("解析链接"),systemImage:"arrow.right").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
                 }.buttonStyle(.glassProminent).controlSize(.large).tint(.action)
+                    #if DEBUG && targetEnvironment(simulator)
+                    .accessibilityIdentifier(FirstInputProbe.current?.marker(
+                        ready:queueReady && !queueFailed && foreground == nil
+                    ) ?? "home.parse")
+                    #else
                     .accessibilityIdentifier("home.parse")
+                    #endif
             }
         }.panel()
     }
@@ -642,6 +651,10 @@ struct Root:View {
             WebSessions.shared.begin()
         }
         resumeForeground()
+        #if DEBUG && targetEnvironment(simulator)
+        // Keep permissions pending without a real prompt or clipboard access.
+        if FirstInputProbe.current != nil {return}
+        #endif
         guard !permissionsReady,!requestingAccess else{return}
         requestingAccess=true
         Task { @MainActor in

@@ -221,3 +221,32 @@ final class ViewerControls: XCTestCase {
         XCTAssertTrue(close.waitForNonExistence(timeout: 15))
     }
 }
+
+#if targetEnvironment(simulator)
+final class FirstInputControls: XCTestCase {
+    @MainActor
+    func testHomeInputWhileInventoryWaits() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-FirstInputProbe", "-autoClip", "NO", "-AppleLanguages", "(en)"]
+        app.launch()
+        defer { app.terminate() }
+
+        let waiting = app.buttons["firstInput.waiting"]
+        XCTAssertTrue(waiting.waitForExistence(timeout: 40), "The initial inventory read did not reach the gate")
+        let field = app.descendants(matching: .any).matching(identifier: "home.input").firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        XCTAssertTrue(field.isEnabled && field.isHittable)
+        field.tap()
+        field.typeText("6204")
+        XCTAssertEqual(field.value as? String, "6204")
+        XCTAssertTrue(waiting.exists, "The queue finished before the test released the gate")
+
+        field.typeText("7")
+        XCTAssertTrue(app.buttons["firstInput.ready"].waitForExistence(timeout: 40),
+                      "The foreground did not finish the original scan automatically")
+        XCTAssertEqual(field.value as? String, "62047")
+        print("FIRST-INPUT-HIT: input accepted before the scan and retained after activation")
+    }
+}
+#endif
