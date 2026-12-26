@@ -82,6 +82,56 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         print("PASS: completed outputs required before abandoned staging cleanup")
         print("PASS: thumbnail age, count, size, replacements, originals, paused parts and account isolation")
     }
+    static func publication() throws {
+        let root = try folder(Space.folder, "Published")
+        let task = try folder(root)
+        let generation = UUID()
+        let previous = try file(task, "paired.jpg.previous.jpg", age: 2 * 86400)
+        let staged = try file(task, "paired.mov.building.mov", age: 2 * 86400)
+        let still = try file(task, "paired.jpg")
+        let movie = try file(task, "paired.mov", size: 0)
+        let interrupted = try file(task, "assembled.tmp", age: 2 * 86400)
+        let resumed = try file(task, "part-1")
+        let keep = try ["image.图.incoming", "video.ＭＰ４.incoming", "image.a\u{301}.incoming",
+                        "image.1234567890123.incoming", "video..incoming", "paired.x.y.previous.jpg"]
+            .map { try file(task, $0, age: 2 * 86400) }
+        let valid = try file(task, "video.ABC123xyz456.incoming", age: 2 * 86400)
+        func checkpoint(_ phase: String) throws {
+            let row = ["id": task.lastPathComponent, "generation": generation.uuidString, "phase": phase]
+            try JSONEncoder().encode(row).write(to: task.appendingPathComponent("task.json"), options: .atomic)
+        }
+        func trim() {
+            StorageMaintenance.trimCompleted(task, outputs: [still, movie], generation: generation,
+                                             finishedPhase: "finished", now: now)
+        }
+        try checkpoint("finished")
+        trim()
+        precondition(exists(interrupted), "A zero-byte movie is not a finished pair")
+        try fm.removeItem(at: movie)
+        trim()
+        precondition(exists(interrupted), "An incomplete pair lost its working files")
+        _ = try file(task, "paired.mov")
+        try checkpoint("paused")
+        trim()
+        precondition(exists(interrupted) && exists(valid), "Paused transfer was cleaned")
+        try checkpoint("finished")
+        let foreign = try file(root, "paired.mov")
+        StorageMaintenance.trimCompleted(task, outputs: [still, foreign], generation: generation,
+                                         finishedPhase: "finished", now: now)
+        precondition(exists(interrupted), "A different folder authorized removal")
+        trim()
+        precondition(!exists(interrupted) && !exists(valid), "Generated leftovers not removed")
+        precondition(exists(previous) && exists(staged), "Interrupted Live Photo rollback lost its signal")
+        precondition(keep.allSatisfy(exists), "A non-generated extension matched a staging filename")
+        try fm.removeItem(at: staged)
+        trim()
+        precondition(!exists(previous), "Completed publication retained a stale backup")
+        _ = try file(task, "paired.mov.building.mov", age: 2 * 86400)
+        trim()
+        precondition(!exists(staged), "Unpaired abandoned movie staging file retained")
+        precondition([still, movie, resumed, foreign].allSatisfy(exists), "An original or resume part was removed")
+        print("PASS: foreign, empty and missing outputs, paused checkpoint, UTF-8 extensions and Live Photo rollback")
+    }
     static func history() throws {
         let details = try folder(Space.folder, "Details")
         let keep = try file(details, String(repeating: "a", count: 64) + ".json", age: 30 * 86400)
@@ -143,6 +193,34 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         precondition(!exists(current), "A reused UUID could not be released")
         print("PASS: active movie, image and share exports survive concurrent cleanup, then release once")
     }
+    static func retiredStreams() throws {
+        let root = try folder(Space.folder, "streams")
+        let id = UUID(), task = try folder(root, id.uuidString)
+        let original = try file(task, "video.mp4")
+        let parts = try folder(task, "stream-parts")
+        let first = try file(parts, "s0")
+        let plan = try file(parts, "plan.json")
+        do { try StreamRetirement.discard(task, id: UUID()); preconditionFailure("wrong owner") }
+        catch CocoaError.fileWriteNoPermission {}
+        StreamRetirement.sweep(in: root)
+        precondition(exists(first) && exists(plan) && exists(original))
+
+        // Simulate termination after the rename, then retry the same download
+        // before the app gets a chance to perform startup cleanup.
+        guard let retired = try StreamRetirement.park(task, id: id) else { preconditionFailure("no retired folder") }
+        precondition(!exists(parts) && exists(retired.appendingPathComponent("s0")))
+        let trash = retired.deletingLastPathComponent()
+        let unrelated = try folder(trash, "stream-parts-invalid")
+        let regular = try file(trash, "stream-parts-" + UUID().uuidString)
+        let resumed = try folder(task, "stream-parts")
+        let partial = try file(resumed, "s0", size: 31)
+        let other = try folder(root, "stream-parts-" + UUID().uuidString)
+        StreamRetirement.sweep(in: root)
+        StreamRetirement.sweep(in: root)
+        precondition(!exists(retired) && exists(regular) && exists(unrelated) && exists(other))
+        precondition(exists(original) && (try? Data(contentsOf: partial).count) == 31)
+        print("PASS: retired stream recovery preserves retry fragments, outputs and unrelated files")
+    }
     static func links() throws {
         let outside = try folder(Space.folder, "protected")
         let original = try file(outside, "thumbnail.png")
@@ -158,6 +236,15 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
             #endif
         }
         let named = try folder(tasks)
+        let retired = try folder(tasks, ".retired-streams")
+        try fm.createSymbolicLink(at: retired.appendingPathComponent("stream-parts-" + UUID().uuidString), withDestinationURL: outside)
+        try fm.createSymbolicLink(at: named.appendingPathComponent("stream-parts"), withDestinationURL: outside)
+        do {
+            try StreamRetirement.discard(named, id: UUID(uuidString: named.lastPathComponent)!)
+            preconditionFailure("linked stream directory")
+        } catch CocoaError.fileWriteNoPermission {}
+        StreamRetirement.sweep(in: tasks)
+        precondition(exists(original))
         try fm.createSymbolicLink(at: named.appendingPathComponent("thumbnail.png"), withDestinationURL: original)
         StorageMaintenance.trimThumbnails(in: tasks, all: true)
         precondition(exists(original), "Cleanup followed a symlink to an original")
@@ -169,6 +256,15 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         try fm.createSymbolicLink(at: rootLink, withDestinationURL: outside)
         StorageMaintenance.trimScratch(in: rootLink) { _ in false }
         precondition(exists(target), "Cleanup traversed a linked scratch root")
+        let key = UUID()
+        let row = ["id": target.lastPathComponent, "generation": key.uuidString, "phase": "finished"]
+        try JSONEncoder().encode(row).write(to: target.appendingPathComponent("task.json"))
+        let scratch = try file(target, "assembled.tmp", age: 2 * 86400)
+        _ = try file(target, "image.jpg")
+        let linkedTask = rootLink.appendingPathComponent(target.lastPathComponent, isDirectory: true)
+        StorageMaintenance.trimCompleted(linkedTask, outputs: [linkedTask.appendingPathComponent("image.jpg")],
+                                         generation: key, finishedPhase: "finished", now: now)
+        precondition(exists(scratch), "Completed-transfer cleanup traversed a linked root")
         print("PASS: linked files, task directories and temporary roots are excluded")
     }
     static func logs() async throws {
@@ -210,8 +306,10 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         try fm.createDirectory(at: Space.folder, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: Space.folder) }
         try thumbnails()
+        try publication()
         try history()
         try scratch()
+        try retiredStreams()
         try links()
         try await logs()
     }

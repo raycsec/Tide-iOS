@@ -221,27 +221,54 @@ struct HistoryItem:Codable,Identifiable {
     static var path:URL {Space.root.appendingPathComponent("history.json")}
     private static let snapshotQueue=DispatchQueue(label:"app.raysec.tide.history",qos:.utility)
     private static let mutationLock=NSLock()
-    // All accesses are protected by mutationLock. Compare the actual index so
-    // updates from another process are visible without trusting a timestamp.
-    private static var cached:(data:Data,items:[HistoryItem])?
-    private static func read() -> [HistoryItem]? {
-        do {
-            guard StorageMaintenance.directory(Space.root) else{return nil}
-            let attributes=try FileManager.default.attributesOfItem(atPath:path.path)
-            guard attributes[.type] as? FileAttributeType == .typeRegular else{return nil}
-            let bytes=try Data(contentsOf:path,options:.mappedIfSafe)
-            if let cached,cached.data==bytes {return cached.items}
-            let decoded=try JSONDecoder().decode([HistoryItem].self,from:bytes)
-            let items=retained(decoded,favorites:[])
-            cached=(bytes,items)
-            return items
-        }catch CocoaError.fileReadNoSuchFile {cached=nil;return []}
-        catch CocoaError.fileNoSuchFile {cached=nil;return []}
-        catch {cached=nil;return nil}
+    // A growth limit, never a retention or read limit. Older, larger indexes
+    // remain readable and can shrink without losing a single unrelated row.
+    private static let indexGrowthLimit=64*1024*1024
+    // All accesses are protected by mutationLock. References normally share
+    // the items buffer. Legacy duplicates can name distinct snapshot files.
+    private enum ReadMode {case update,display,snapshots}
+    private static var cached:(data:Data,items:[HistoryItem],references:[HistoryItem])?
+    private static var observed:StorageMaintenance.Stamp?
+    private static var rejected:(stamp:StorageMaintenance.Stamp,until:ContinuousClock.Instant)?
+    // There is one serial snapshot writer. Account for its atomic staging
+    // file while the mutation lock is released for potentially slow I/O.
+    private static var snapshotBytes:Int64=0
+    private static func read(_ mode:ReadMode = .update) -> [HistoryItem]? {
+        guard StorageMaintenance.directory(Space.root) else{return nil}
+        guard let stamp=StorageMaintenance.Stamp(path) else{
+            // Only a genuinely new library may be initialized as empty.
+            guard cached==nil else{return nil}
+            do {_=try FileManager.default.attributesOfItem(atPath:path.path);return nil}
+            catch CocoaError.fileReadNoSuchFile {return []}
+            catch CocoaError.fileNoSuchFile {return []}
+            catch {return nil}
+        }
+        if let rejected,rejected.stamp==stamp,ContinuousClock.now<rejected.until {return nil}
+        // All production writes atomically replace the file. Only a display
+        // refresh may skip the byte comparison when the inode is unchanged.
+        if mode == .display,let cached,stamp.fileNumber != nil,stamp==observed {return cached.items}
+        guard stamp.bytes>=2,let bytes=try? Data(contentsOf:path,options:.mappedIfSafe),
+              bytes.count==stamp.bytes,StorageMaintenance.Stamp(path)==stamp else{return nil}
+        rejected=nil
+        if let cached,cached.data==bytes {
+            observed=stamp
+            return mode == .snapshots ? cached.references:cached.items
+        }
+        guard let decoded=try? JSONDecoder().decode([HistoryItem].self,from:bytes) else{
+            rejected=(stamp,.now.advanced(by:.seconds(2)))
+            return nil
+        }
+        let items=retained(decoded,favorites:[])
+        let references=items.count==decoded.count ? items:decoded
+        observed=stamp
+        cached=(bytes,items,references)
+        return mode == .snapshots ? references:items
     }
     static func load()->[HistoryItem] {
         mutationLock.lock();defer{mutationLock.unlock()}
-        return read() ?? []
+        // Only display can fall back to the last verified data. All mutations
+        // and orphan collection require a fresh successful read.
+        return read(.display) ?? cached?.items ?? []
     }
 
     /// Newest first. A work appears once regardless of age or favorite status.
@@ -260,11 +287,20 @@ struct HistoryItem:Codable,Identifiable {
 
     // Persist the index first. A locked, corrupt or full store must not turn
     // into an empty history, a hidden row or a scheduled snapshot deletion.
-    private static func commit(_ items:[HistoryItem])->Bool {
+    private static func commit(_ items:[HistoryItem],removing:Bool=false)->Bool {
+        // The free-space reserve must never prevent an explicit deletion.
+        // Even a deletion needs a successful atomic replacement before any
+        // snapshot or favorite can be removed.
+        guard removing || DownloadBudget.permitsWrite(snapshotBytes,at:Space.root) else{return false}
         do {
             let bytes=try JSONEncoder().encode(items)
+            guard removing || (bytes.count<=max(indexGrowthLimit,cached?.data.count ?? 0) &&
+                Int64(bytes.count)<=Int64.max-snapshotBytes &&
+                DownloadBudget.permitsWrite(Int64(bytes.count)+snapshotBytes,at:Space.root)),
+                StorageMaintenance.directory(Space.root),StorageMaintenance.Stamp(path)==observed else{return false}
             try bytes.write(to:path,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-            cached=(bytes,items)
+            observed=StorageMaintenance.Stamp(path)
+            cached=(bytes,items,items)
             return true
         }catch{return false}
     }
@@ -273,7 +309,7 @@ struct HistoryItem:Codable,Identifiable {
     static func maintainSnapshots() {
         guard !Task.isCancelled, StorageMaintenance.directory(Space.root),
               let stamp=StorageMaintenance.Stamp(path),
-              let items=mutationLock.withLock({read()}), stamp==StorageMaintenance.Stamp(path)
+              let items=mutationLock.withLock({read(.snapshots)}), stamp==StorageMaintenance.Stamp(path)
         else{return}
         var names=Set<String>()
         names.reserveCapacity(items.count)
@@ -289,7 +325,7 @@ struct HistoryItem:Codable,Identifiable {
     private static func removeSnapshot(_ item:HistoryItem) {
         let file=item.snapshotURL
         mutationLock.withLock {
-            guard let items=read(), !items.contains(where:{$0.id==item.id}),
+            guard let items=read(.snapshots), !items.contains(where:{$0.id==item.id}),
                   let stamp=StorageMaintenance.Stamp(file) else{return}
             StorageMaintenance.remove(file,ifUnchanged:stamp)
         }
@@ -307,14 +343,22 @@ struct HistoryItem:Codable,Identifiable {
             }) else{return}
             defer {
                 Self.mutationLock.lock()
+                Self.snapshotBytes=0
                 if Self.writing[key]?.version==version {Self.writing.removeValue(forKey:key)}
                 Self.mutationLock.unlock()
             }
             let file=snapshotURL
             do {
+                guard StorageMaintenance.directory(Space.root),
+                      DownloadBudget.permitsWrite(0,at:Space.root) else{return}
                 let data=try JSONEncoder().encode(latest)
-                guard data.count<=StorageMaintenance.snapshotLimit,StorageMaintenance.directory(Space.root),
-                      Self.mutationLock.withLock({Self.writing[key]?.version==version}) else{return}
+                guard data.count<=StorageMaintenance.snapshotLimit,Self.mutationLock.withLock({
+                    guard Self.writing[key]?.version==version,Self.rejected==nil,let index=Self.observed,
+                          StorageMaintenance.Stamp(Self.path)==index,
+                          DownloadBudget.permitsWrite(Int64(data.count),at:Space.root) else{return false}
+                    Self.snapshotBytes=Int64(data.count)
+                    return true
+                }) else{return}
                 try StorageMaintenance.ensureDirectory(Self.details)
                 try data.write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
             }catch{return}
@@ -425,7 +469,7 @@ struct HistoryItem:Codable,Identifiable {
         favorites.remove(key)
         let removed=previous.first{$0.workKey==key} ?? item
         let items=previous.filter{$0.workKey != key}
-        if items.count != previous.count && !commit(items) {return false}
+        if items.count != previous.count && !commit(items,removing:true) {return false}
         HistoryFavorites.save(favorites)
         Space.defaults.set(Date(),forKey:item.hiddenKey)
         writing.removeValue(forKey:key)

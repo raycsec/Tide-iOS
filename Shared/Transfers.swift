@@ -77,12 +77,22 @@ struct Transfer:Identifiable,Codable {
     var pendingAdmission:Bool {pendingStart != nil}
     var folder:URL {Space.root.appendingPathComponent(id.uuidString,isDirectory:true)}
     func file(_ s:String)->URL {folder.appendingPathComponent(s)}
-    var primary:URL {
-        let videoType=WebLink.movies.contains(fileExt) ? fileExt:"mp4"
-        return file(asset.kind == .video ? "video."+videoType:"image."+fileExt)
+    /// Cleanup can retain this small description without retaining a transfer,
+    /// its media URLs or a snapshot of the whole queue during directory I/O.
+    struct OutputNames:Sendable {
+        let kind:Kind
+        let fileExt:String
+        let hasAudio:Bool
+        var primary:String {
+            guard kind == .video else{return "image."+fileExt}
+            return "video."+(WebLink.movies.contains(fileExt) ? fileExt:"mp4")
+        }
+        var result:String {kind == .live ? "paired."+fileExt:hasAudio ? "merged.mov":primary}
     }
+    var outputNames:OutputNames {OutputNames(kind:asset.kind,fileExt:fileExt,hasAudio:!asset.audio.isEmpty)}
+    var primary:URL {file(outputNames.primary)}
     var secondary:URL {file(asset.kind == .live ? "motion.mp4":"audio.m4a")}
-    var resultURL:URL {asset.kind == .live ? file("paired."+fileExt):asset.audio.isEmpty ? primary:file("merged.mov")}
+    var resultURL:URL {file(outputNames.result)}
     var urls:[URL] {isSecond ? (asset.kind == .live ? asset.motion:asset.audio) : asset.urls}
     var dual:Bool {asset.kind == .live || !asset.audio.isEmpty}
     var active:Bool {phase == .running || phase == .processing || phase == .waiting}
@@ -109,6 +119,7 @@ struct Transfer:Identifiable,Codable {
                 summary.diagnostic=nil;summary.linkBatch=nil
                 summary.source=source.flatMap{$0.absoluteString.utf8.count<=16384 ? $0:nil}
                 summary.asset.sounds=[]
+                summary.asset.codec=asset.codec.map{String($0.unicodeScalars.prefix(128))}
                 summary.asset.urls=Self.shortList(asset.urls)
                 summary.asset.audio=Self.shortList(asset.audio)
                 summary.asset.motion=Self.shortList(asset.motion)
@@ -117,6 +128,15 @@ struct Transfer:Identifiable,Codable {
                 summary.asset.tag=String(asset.tag.unicodeScalars.prefix(256))
                 summary.asset.videoGroup=nil
                 data=try JSONEncoder().encode(summary)
+                if data.count>DownloadBudget.maximumRecordBytes {
+                    // Keep every required track and its original rendition ID.
+                    // An incomplete record could silently point a dual-track
+                    // download at its video-only file on the next launch.
+                    summary.asset.urls=Array(asset.urls.prefix(1))
+                    summary.asset.audio=Array(asset.audio.prefix(1))
+                    summary.asset.motion=Array(asset.motion.prefix(1))
+                    data=try JSONEncoder().encode(summary)
+                }
                 guard data.count<=DownloadBudget.maximumRecordBytes else{return .tooLarge}
             }
             try StorageMaintenance.ensureDirectory(folder)
@@ -125,7 +145,10 @@ struct Transfer:Identifiable,Codable {
         } catch {return .space}
     }
     static func shortList(_ urls:[URL])->[URL] {
-        Array(urls.lazy.filter{$0.absoluteString.utf8.count<=16384}.prefix(8))
+        guard let primary=urls.first else{return []}
+        // The first address also describes the file layout. Bound optional
+        // mirrors only. Never trim a URL or lose an entire track.
+        return [primary]+urls.dropFirst().lazy.filter{$0.absoluteString.utf8.count<=16384}.prefix(7)
     }
 
     /// A same-directory rename normally works even if the volume is too full
@@ -781,7 +804,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         if t.isStream && !FileManager.default.fileExists(atPath:t.primary.path) {
             if [401,403,404,410].contains(t.responseIssueCode ?? 0) ||
                 t.message==tr(StreamIssue.failed.rawValue) || t.message==tr(StreamIssue.malformed.rawValue){
-                dropStream(t,files:true)
+                guard dropStream(t,files:true) else {stopForBudget(t,failure:.space);return}
             }
             t.attempt=0;startStream(t);return
         }
@@ -817,7 +840,10 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
                   stored.generation==item.generation,!stored.active,
                   !removed.contains(stored.id),!joining.contains(stored.id) else{continue}
             if stored.canResume {stopTasks(stored);cancelCompanion(stored)}
-            if stored.isStream {dropStream(stored,files:false)}
+            if stored.isStream {
+                // Keep resumable pieces in place until deletion succeeds.
+                dropStream(stored,files:stored.phase == .finished || stored.phase == .cancelled)
+            }
             PhotoIndex.preserveBeforeRemoval(stored)
             do {try FileManager.default.removeItem(at:stored.folder)}
             catch let error as CocoaError where error.code == .fileNoSuchFile {}

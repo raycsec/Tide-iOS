@@ -287,6 +287,7 @@ private struct CurrentStage: View {
             Text(verbatim: stage).fixedSize()
             Text(verbatim: item.unknownSize ? tr("大小未知") : item.stage)
         }
+        .accessibilityLabel(Text(verbatim: item.media.label + " · " + stage))
     }
 }
 
@@ -309,10 +310,12 @@ struct IslandHeaderCenter: View {
                 }
             } else if state.total > 1 {
                 if let failed = state.failed, failed > 0 {
+                    let full = state.doneCount + " · " + fmt("失败 %ld 项", failed)
                     ViewThatFits(in: .horizontal) {
-                        Text(verbatim: state.doneCount + " · " + fmt("失败 %ld 项", failed)).fixedSize()
+                        Text(verbatim: full).fixedSize()
                         Text(verbatim: "\(state.completed ?? 0)/\(state.total) · " + fmt("失败 %ld 项", failed))
                     }
+                    .accessibilityLabel(Text(verbatim: full))
                 } else {
                     Text(verbatim: state.doneCount)
                 }
@@ -413,6 +416,7 @@ struct DownloadActivityView: View {
                         .accessibilityValue(Text(verbatim: tr("文件大小") + " " + expected))
                     } else {
                         Text(verbatim: bytes).layoutPriority(1)
+                            .accessibilityLabel(Text(verbatim: fmt("已接收 %@", bytes)))
                     }
                 }
                 if let percent = current.percent, percent > 0 {
@@ -448,7 +452,11 @@ struct DownloadActivityView: View {
             }
             if expanded { name }
             if state.ended {
-                outcome
+                if !expanded || state.detail != state.resultTitle {
+                    outcome
+                } else if let action = state.resultAction {
+                    Text(verbatim: action).font(.caption).modifier(ActivityDetailInk()).lineLimit(2)
+                }
             } else if !stale {
                 currentDetail
                     .font(.caption.monospacedDigit()).modifier(ActivityDetailInk())

@@ -277,6 +277,7 @@ extension IntentResolver {
         let key:String
         let title:String
         let caption:String
+        let limited:Bool
 
         init?(_ post:Post) {
             guard post.hasCaption else{return nil}
@@ -284,6 +285,7 @@ extension IntentResolver {
             key=HistoryFavorites.key(HistoryItem(identity))
             title=post.generatedTitle==true ? tr("文案"):post.title
             caption=post.caption
+            limited=post.captionLimited==true
         }
     }
 
@@ -312,7 +314,7 @@ extension IntentResolver {
         var seen=Set<String>()
         let ready=results.compactMap{$0}.filter{seen.insert($0.key).inserted}
         guard let first=ready.first,let export=try CaptionExport.checked(
-            title:ready.count==1 ? first.title:tr("所选文案"),captions:ready.lazy.map(\.caption)
+            title:ready.contains(where: { $0.limited }) ? tr("部分文案"):(ready.count==1 ? first.title:tr("所选文案")),captions:ready.lazy.map(\.caption)
         ) else{throw Problem(links.multiple ? "没有可导出的文案。":"这篇作品没有文案。")}
         return export
     }

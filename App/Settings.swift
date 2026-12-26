@@ -48,16 +48,27 @@ struct Settings:View {
                 Section("常用") {
                     TideToggle("剪贴板识别",isOn:$clip)
                     TideToggle("保存到相册",isOn:$album)
+                    TideToggle("下载时默认复制文案",isOn:$copy)
+                }
+                Section {
                     TideToggle("实时活动",isOn:$activity)
                     if activity {
-                        TideToggle("显示活动封面",isOn:$showActivityCover)
+                        TideToggle("显示缩略图和封面",isOn:$showActivityCover)
                         Picker("完成后锁屏保留",selection:$activityMinutes) {
                             ForEach(ActivityTiming.minutes,id:\.self){value in
                                 Text(ActivityTiming.label(value)).tag(value)
                             }
                         }
                     }
-                    TideToggle("默认勾选文案",isOn:$copy)
+                } header: {
+                    Text("下载状态")
+                } footer: {
+                    VStack(alignment:.leading,spacing:4) {
+                        if activity && showActivityCover {
+                            Text("有预览时，下载中显示当前文件的缩略图，结束后显示作品封面。")
+                        }
+                        Text("允许通知后，每批只在完成或出错时提醒一次。")
+                    }
                 }
                 downloadPreferences
                 webPreferences

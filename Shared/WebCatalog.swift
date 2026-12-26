@@ -273,7 +273,18 @@ struct WebCatalog {
         }
         guard let first = choices.first else { return }
         let width = (0...131072).contains(w) ? w : 0, height = (0...131072).contains(h) ? h : 0
-        if let index = choices.compactMap({ photos[$0] }).first {
+        // Distinct lazy images frequently share one placeholder or small
+        // fallback. Only a primary URL can establish that two rows match.
+        var match = photos[first]
+        if match == nil {
+            for candidate in choices.dropFirst() {
+                if let index = photos[candidate], post.images[index].urls.first == candidate {
+                    match = index
+                    break
+                }
+            }
+        }
+        if let index = match {
             let previous = post.images[index]
             if choices.count > 1 && previous.urls.count < WebLimits.alternatives {
                 var extras = WebLimits.alternatives - previous.urls.count
@@ -297,7 +308,7 @@ struct WebCatalog {
         }
         guard !full else { info.omitted += 1; return }
         var addresses = [URL]()
-        for url in choices {
+        for url in choices where photos[url] == nil {
             guard reserve(url) else { break }
             photos[url] = post.images.count
             addresses.append(url)
@@ -305,6 +316,10 @@ struct WebCatalog {
         guard !addresses.isEmpty else { return }
         let type = scope == .page ? origin:scope
         post.images.append(Resource(kind:.image,urls:addresses,w:width,h:height,origin:type))
+    }
+    func videoGroup(for url: URL) -> String? {
+        guard let index = clips[url] else { return nil }
+        return post.videos[index].videoGroup ?? url.absoluteString
     }
     mutating func video(_ u:URL,origin:WebOrigin,group:String?=nil,poster:URL?=nil,meta:Object=[:],type:String="") {
         guard !Task.isCancelled, !info.rejected.contains(u), WebLink.accepts(u, as: .video),
@@ -315,7 +330,12 @@ struct WebCatalog {
         let poster = poster.flatMap { info.rejected.contains($0) || !WebLink.accepts($0, as: .image) ? nil : $0 }
         if let index=clips[u] {
             if let poster,post.videos[index].preview==nil {post.videos[index].preview=poster}
-            if let group,post.videos[index].stream==nil {post.videos[index].videoGroup=group}
+            // A later standalone script reference adds no evidence that a
+            // previously grouped rendition belongs to a different video.
+            if let group, group != u.absoluteString, post.videos[index].stream == nil,
+               post.videos[index].videoGroup == u.absoluteString {
+                post.videos[index].videoGroup = group
+            }
             if post.videos[index].w==0 && meta.num("width")>0 {
                 post.videos[index].w=meta.num("width");post.videos[index].h=meta.num("height")
             }
@@ -371,7 +391,18 @@ struct WebCatalog {
             if mime.contains("json") {
                 if let data = PageJSON.decode(page.body) { schema(data, at: page.url, includeText: depth == 0) }
             } else if mime == "text/plain" || mime == "text/markdown" {
-                if depth == 0 { post.text = PageText.limit(page.body, bytes: WebLimits.captionBytes) }
+                if depth == 0 { post.replaceCaption(.init(page.body)) }
+            } else if depth == 0, mime.isEmpty || mime == "application/octet-stream",
+                      ["txt", "md", "markdown"].contains(WebLink.suffix(page.url)) {
+                // Some file hosts do not send text/plain. Keep this fallback
+                // limited to text files, excluding binary and HTML responses.
+                let excerpt = PageText.Body(page.body)
+                let text = excerpt.text
+                if text.hasPrefix("<") {
+                    html(page.body, base: page.url, origin: .page, depth: depth)
+                } else if !text.unicodeScalars.contains(where: {
+                    $0.value == 0xFFFD || ($0.value < 32 && $0.value != 9 && $0.value != 10 && $0.value != 13)
+                }) { post.replaceCaption(excerpt) }
             } else {
                 html(page.body,base:page.url,origin:mode == .related ? .related:mode == .embed ? .embed:.page,depth:depth)
             }

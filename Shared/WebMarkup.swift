@@ -48,13 +48,26 @@ enum PageText {
     private static let excluded: Set<String> = ["script","style","nav","aside","form","noscript","footer","button","textarea","template"]
     private static let breaks: Set<String> = ["p","div","br","li","tr","blockquote","h1","h2","h3","h4","h5","h6"]
 
-    static func html(_ raw: String) -> String {
+    struct Body {
+        let text: String
+        let limited: Bool
+        init(_ raw: String, limited: Bool = false) {
+            self.limited = limited || raw.utf8.count > WebLimits.captionBytes
+            text = PageText.limit(raw, bytes: WebLimits.captionBytes)
+        }
+    }
+
+    static func html(_ raw: String) -> String { article(raw).text }
+
+    static func article(_ raw: String, limited: Bool = false) -> Body {
         let source = limit(raw, bytes: 3 * WebLimits.captionBytes)
+        var clipped = limited || raw.utf8.count > 3 * WebLimits.captionBytes
         let text = source as NSString
         var content = "", offset = 0, hidden: String?, nested = 0, count = 0
         // One pass, including malformed documents with no closing script.
         captionTag.enumerateMatches(in: source, range: NSRange(location: 0, length: text.length)) { match, _, stop in
             guard let match, count < WebLimits.markupMatches, !Task.isCancelled else {
+                clipped = true
                 offset = text.length
                 stop.pointee = true
                 return
@@ -79,7 +92,14 @@ enum PageText {
             let line = raw.trimmingCharacters(in: .whitespaces)
             return line.isEmpty ? nil : line
         }
-        return limit(lines.joined(separator: "\n"), bytes: WebLimits.captionBytes)
+        return Body(lines.joined(separator: "\n"), limited: clipped)
+    }
+}
+
+extension Post {
+    mutating func replaceCaption(_ value: PageText.Body) {
+        text = value.text
+        captionLimited = value.limited ? true : nil
     }
 }
 
@@ -180,8 +200,9 @@ extension WebCatalog {
         let article = labels.contains(where: { $0.contains("article") || $0.hasSuffix("posting") ||
             ["blog","review","creativework","recipe","comment","answer","question"].contains($0) }) ||
             row["articleBody"] != nil
-        let videoType = labels.contains("videoobject")
-        let photoType = labels.contains("imageobject")
+        let format = row.firstText("encodingFormat","fileFormat").lowercased()
+        let videoType = labels.contains("videoobject") || (labels.contains("mediaobject") && format.hasPrefix("video/"))
+        let photoType = labels.contains("imageobject") || (labels.contains("mediaobject") && format.hasPrefix("image/"))
         if includeText && (article || videoType || photoType || labels.contains("webpage")) {
             let name = row.firstText("headline","name","title")
             if !name.isEmpty && (post.title.isEmpty || (article && !structuredTitle)) {
@@ -190,7 +211,7 @@ extension WebCatalog {
             }
             let text = row.firstText("articleBody","text","reviewBody","description")
             if !text.isEmpty && (post.text.isEmpty || (article && !structuredBody)) {
-                post.text = PageText.html(text)
+                post.replaceCaption(PageText.article(text))
                 structuredBody = article && !row.firstText("articleBody","text","reviewBody").isEmpty
             }
             var author = row.obj("author").str("name")
@@ -203,12 +224,34 @@ extension WebCatalog {
             let thumbnails = (row["thumbnailUrl"] as? [String]) ?? [row.str("thumbnailUrl")]
             let preview = thumbnails.prefix(WebLimits.alternatives).compactMap { WebLink.target($0, at: base) }
             for url in preview { image([url], origin: .page) }
-            let direct = WebLink.target(row.firstText("contentUrl","contentURL"), at: base)
-            let address = WebLink.target(row.str("url"), at: base)
-            // A VideoObject's "url" is often a watch page.
-            if let url = direct ?? address, type == .image || direct != nil || WebLink.mediaKind(url) == .video {
-                if type == .video { video(url, origin: .page, poster: preview.first, meta: row, type: row.str("encodingFormat")) }
-                else { image([url], origin: .page, w: row.num("width"), h: row.num("height")) }
+            // Only contentUrl or a recognizable direct media URL. A
+            // VideoObject's regular URL is often just the watch page.
+            var group: String?
+            func address(_ item: Object) -> URL? {
+                if let direct = WebLink.target(item.firstText("contentUrl","contentURL"), at: base) { return direct }
+                guard let url = WebLink.target(item.str("url"), at: base),
+                      type == .image || WebLink.mediaKind(url) == .video else { return nil }
+                return url
+            }
+            if let url = address(row) {
+                if type == .video {
+                    video(url, origin: .page, poster: preview.first, meta: row, type: format)
+                    group = videoGroup(for: url)
+                } else if !format.hasPrefix("video/") && !format.hasPrefix("audio/") {
+                    image([url], origin: .page, w: row.num("width"), h: row.num("height"))
+                }
+            }
+            if type == .video, let raw = row["encoding"] ?? row["encodings"] {
+                let encodings = raw as? [Any] ?? [raw]
+                for entry in encodings.prefix(WebLimits.alternatives) {
+                    guard !Task.isCancelled, let variant = entry as? Object, !variant.protectedMedia,
+                          let url = address(variant) else { continue }
+                    let variantType = variant.firstText("encodingFormat","fileFormat").lowercased()
+                    guard variantType.hasPrefix("video/") || WebLink.stream(url, type: variantType) != nil ||
+                          (variantType.isEmpty && WebLink.mediaKind(url) == .video) else { continue }
+                    video(url, origin: .page, group: group, poster: preview.first, meta: variant, type: variantType)
+                    if group == nil { group = videoGroup(for: url) }
+                }
             }
         }
         for key in ["@graph","mainEntity","associatedMedia","image","video","primaryImageOfPage","itemListElement","item","hasPart"] {
@@ -252,14 +295,16 @@ extension WebCatalog {
         for key in ["data-srcset","data-lazy-srcset","srcset","imagesrcset"] {
             if let raw=tag[key] {list+=srcset(raw,base:base,width:tag.width)}
         }
-        for key in ["data-original","data-original-src","data-full-src","data-large-image","data-zoom-image",
+        for key in ["data-orig-file","data-full-url","data-large-file","data-medium-file",
+                    "data-original","data-original-src","data-full-src","data-large-image","data-zoom-image",
                     "data-src","data-lazy-src","data-lazy","data-actualsrc","data-url","data-cfsrc","data-echo",
                     "data-original-url","data-hi-res-src","src","href","xlink:href"] {
             guard let u=WebLink.target(tag[key],at:base) else{continue}
             if key=="data-url",WebLink.mediaKind(u)==nil {continue}
             if !list.isEmpty && key=="src",
                ["blank.","loading.","placeholder.","spacer.","pixel.","transparent."].contains(where:{u.lastPathComponent.lowercased().hasPrefix($0)}) {continue}
-            list.append((u,0))
+            let original = key == "data-orig-file" || key == "data-full-url"
+            list.append((u,original ? Double.greatestFiniteMagnitude : 0))
         }
         return list
     }
@@ -275,7 +320,12 @@ extension WebCatalog {
         var openGraphType=""
         var openGraphMeta=Object()
         var openTag:HTMLTag?,start=0
-        var article: (name: String, start: Int)?, articleText = "", tags = 0
+        var article: (name: String, start: Int, level: Int, explicit: Bool)?, articleText = PageText.Body(""), tags = 0
+        // A plain static article may use only one h1 followed by paragraphs.
+        // Restrict the fallback to simple text documents without navigation,
+        // controls, media, hidden content or unrelated page sections.
+        var simple = depth == 0 && body.utf8.count <= WebLimits.captionBytes * 2
+        var headingStart: Int?, headingEnd: Int?, proseStart: Int?, proseEnd: Int?
         // Iterate in document order. Treat script, style and title as raw text.
         var catalog=self
         func saveOpenGraphVideo() {
@@ -321,16 +371,44 @@ extension WebCatalog {
                 }else if depth==0,let anchor {catalog.linkedImage(anchor)}
                 catalog.image(ranked,origin:origin)
             }
-            if depth == 0, !catalog.structuredBody, articleText.isEmpty {
-                if tag.closing, let active = article, name == active.name {
-                    let count = min(m.range.location - active.start, WebLimits.captionBytes * 3)
-                    if count > 0 {
-                        let raw = text.substring(with: NSRange(location: active.start, length: count))
-                        if active.name != "main" || raw.localizedCaseInsensitiveContains("<p") { articleText = PageText.html(raw) }
+            if simple {
+                switch name {
+                case "h1":
+                    if tag.closing { headingEnd = m.range.location }
+                    else if headingStart == nil { headingStart = NSMaxRange(m.range) }
+                    else { simple = false }
+                case "p":
+                    if tag.closing { proseEnd = m.range.location }
+                    else if headingEnd != nil && proseStart == nil { proseStart = m.range.location }
+                case "html","head","body","title","meta","link","style","div","span","b","em","strong","i","br","code","small","sup","sub": break
+                default: simple = false
+                }
+                if simple && !tag.closing &&
+                    (tag["aria-hidden"]?.lowercased() == "true" || tag["style"] != nil ||
+                     text.substring(with:m.range(at:3)).localizedCaseInsensitiveContains("hidden")) {
+                    simple = false
+                }
+            }
+            if depth == 0, !catalog.structuredBody, articleText.text.isEmpty {
+                let explicit = tag["itemprop"]?.lowercased() == "articlebody" && name != "meta"
+                if !tag.closing && (article == nil || (explicit && article?.explicit != true) ||
+                                    (name == "article" && article?.name == "main" && article?.explicit != true)),
+                   explicit || name == "article" || name == "main" {
+                    article = (name, NSMaxRange(m.range), 1, explicit)
+                } else if let active = article, name == active.name {
+                    if !tag.closing { article?.level += 1 }
+                    else if active.level > 1 { article?.level -= 1 }
+                    else {
+                        let length = m.range.location - active.start
+                        let count = min(length, WebLimits.captionBytes * 3)
+                        if count > 0 {
+                            let raw = text.substring(with: NSRange(location: active.start, length: count))
+                            if active.explicit || active.name != "main" || raw.localizedCaseInsensitiveContains("<p") {
+                                articleText = PageText.article(raw, limited: count < length)
+                            }
+                        }
+                        article = nil
                     }
-                    article = nil
-                } else if !tag.closing, ["article","main"].contains(name) || tag["itemprop"] == "articleBody" {
-                    if article == nil || article?.name == "main" { article = (name, NSMaxRange(m.range)) }
                 }
             }
             if tag.closing {
@@ -372,8 +450,13 @@ extension WebCatalog {
                     if depth == 0 && !catalog.structuredTitle { catalog.post.title = PageText.limit(value, bytes: 4096) }
                 case "author","article:author","twitter:creator":
                     if depth == 0, catalog.post.author.isEmpty, value.address == nil { catalog.post.author = PageText.limit(value, bytes: 1024) }
+                case "articlebody":
+                    if depth == 0 && !catalog.structuredBody {
+                        catalog.post.replaceCaption(.init(value))
+                        catalog.structuredBody = true
+                    }
                 case "description","og:description","twitter:description":
-                    if depth==0 && !catalog.structuredBody && (catalog.post.text.isEmpty || field=="og:description") {catalog.post.text=PageText.limit(value, bytes:WebLimits.captionBytes)}
+                    if depth==0 && !catalog.structuredBody && (catalog.post.text.isEmpty || field=="og:description") {catalog.post.replaceCaption(.init(value))}
                 case "og:image","og:image:url","og:image:secure_url","twitter:image","twitter:image:src","image","thumbnailurl":
                     if let u=link("content") {catalog.image([u],origin:origin)}
                 case "og:video:type","twitter:player:stream:content_type":openGraphType=value.lowercased()
@@ -403,7 +486,11 @@ extension WebCatalog {
             case "a","area":
                 anchor=link("href") ?? link("data-mfp-src")
                 if let u=anchor {
-                    if WebLink.mediaKind(u) != nil {catalog.reference(u,origin:.original)}
+                    let type = (tag["type"] ?? "").lowercased()
+                    if type.hasPrefix("image/") { catalog.image([u],origin:.original) }
+                    else if type.hasPrefix("video/") || WebLink.stream(u,type:type) != nil {
+                        catalog.video(u,origin:.original,type:type)
+                    } else if WebLink.mediaKind(u) != nil {catalog.reference(u,origin:.original)}
                     else if depth==0 {catalog.related(u)}
                 }
             case "picture":picture=[]
@@ -424,9 +511,11 @@ extension WebCatalog {
                         else {catalog.dependency(u,mode:.embed,depth:depth+1)}
                     }else if name=="video" || (name=="source" && insideVideo) || type.hasPrefix("video/") || WebLink.stream(u,type:type) != nil {
                         guard !type.hasPrefix("audio/") else{return}
-                        if insideVideo && clip==nil {clip=u.absoluteString}
                         catalog.video(u,origin:origin,group:insideVideo ? clip:nil,poster:poster,
                                       meta:["width":tag.width,"height":tag.height],type:type)
+                        // An invalid placeholder must not give multiple
+                        // independent video elements a shared group ID.
+                        if insideVideo && clip == nil { clip = catalog.videoGroup(for: u) }
                     } else {catalog.reference(u,origin:origin)}
                 }
             default:
@@ -437,7 +526,17 @@ extension WebCatalog {
         }
         if let picture {catalog.image(picture.sorted{$0.1>$1.1}.map(\.0),origin:origin)}
         saveOpenGraphVideo()
-        if !catalog.structuredBody && !articleText.isEmpty { catalog.post.text = articleText }
+        if !catalog.structuredBody && !articleText.text.isEmpty { catalog.post.replaceCaption(articleText) }
+        if simple, catalog.post.text.isEmpty,
+           let a=headingStart,let b=headingEnd,let c=proseStart,let d=proseEnd,
+           a < b, b <= c, c < d {
+            let heading=PageText.html(text.substring(with:NSRange(location:a,length:b-a)))
+            let prose=PageText.article(text.substring(with:NSRange(location:c,length:d-c)))
+            if !heading.isEmpty && !prose.text.isEmpty {
+                if catalog.post.title.isEmpty {catalog.post.title=PageText.limit(heading,bytes:4096)}
+                catalog.post.replaceCaption(prose)
+            }
+        }
         self=catalog
     }
 }

@@ -149,6 +149,23 @@ enum ActivityTest {
         var stream = single.snapshot(at: now, minutes: nil)
         stream.current = unknown
         precondition(stream.compact == unknown.byteLabel)
+        var several = ActivityTotals()
+        several.include(.running, received: 2_000_000)
+        several.include(.running, received: 375_000)
+        var pooled = several.snapshot(at: now, minutes: nil)
+        pooled.current = unknown
+        precondition(pooled.spokenValue.contains(pooled.byteLabel!) && pooled.spokenValue.contains(unknown.byteLabel!))
+        var early = stream
+        early.current = nil
+        early.received = nil
+        early.progress = 0.005
+        precondition(!early.showsBytes && early.compact == "<1%")
+        for phase in [Attributes.Phase.cancelled, .paused] {
+            var stopped = ActivityTotals()
+            stopped.include(phase)
+            let summary = stopped.snapshot(at: now, minutes: nil)
+            precondition(summary.spokenValue != summary.spokenLabel)
+        }
         let hidden = "https://private.invalid/file?token=private"
         precondition(current(0.5, name: "海边散步 " + hidden).name == "海边散步")
         precondition(current(0.5, name: hidden).name == Attributes.Media.photo.label)

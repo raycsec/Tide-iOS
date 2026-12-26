@@ -455,32 +455,53 @@ struct Detail:View {
             if !(await preview.hasLocalMedia()) {await ForegroundPlan.prepare(v,site:post.site)}
         }
     }
+    private func captionHeader(stacked:Bool)->some View {
+        let layout=stacked ? AnyLayout(VStackLayout(alignment:.leading,spacing:6)):AnyLayout(HStackLayout(spacing:12))
+        return layout {
+            Text("文案").font(.headline).fixedSize(horizontal:!stacked,vertical:true)
+            if !stacked {Spacer(minLength:0)}
+            Menu {
+                Button("标题和正文"){copy(post.caption)}
+                if post.generatedTitle != true && CaptionExport.hasText(post.title) {Button("仅标题"){copy(post.title)}}
+                if CaptionExport.hasText(post.text) {Button("仅正文"){copy(post.text)}}
+            } label:{
+                Label("复制",systemImage:"doc.on.doc")
+                    .fixedSize(horizontal:!stacked,vertical:true)
+                    .frame(minWidth:44,minHeight:44,alignment:.leading).contentShape(.rect)
+            }.accessibilityIdentifier("detail.copyCaption")
+            if hasMedia {
+                Button {saveCaption()} label:{
+                    Label("保存文案",systemImage:"arrow.down.doc")
+                        .fixedSize(horizontal:!stacked,vertical:true)
+                        .frame(minWidth:44,minHeight:44,alignment:.leading).contentShape(.rect)
+                }.accessibilityIdentifier("detail.saveCaption")
+                    .disabled(saving || pending != nil || captionExport != nil)
+            }
+        }
+    }
     var caption:some View {
-        let vertical=typeSize.isAccessibilitySize
-        let layout=vertical ? AnyLayout(VStackLayout(alignment:.leading,spacing:6)):AnyLayout(HStackLayout(spacing:12))
-        return VStack(alignment:.leading,spacing:12){
-            layout {
-                Text("文案").font(.headline)
-                if !vertical {Spacer(minLength:0)}
-                Menu {
-                    Button("标题和正文"){copy(post.caption)}
-                    if post.generatedTitle != true && !post.title.isEmpty {Button("仅标题"){copy(post.title)}}
-                    if !post.text.isEmpty {Button("仅正文"){copy(post.text)}}
-                } label:{Label("复制",systemImage:"doc.on.doc")}
-                if hasMedia {
-                    Button("保存文案",systemImage:"arrow.down.doc"){saveCaption()}
-                        .accessibilityIdentifier("detail.saveCaption")
-                        .disabled(saving || pending != nil || captionExport != nil)
+        VStack(alignment:.leading,spacing:12){
+            if typeSize.isAccessibilitySize {
+                captionHeader(stacked:true)
+            } else {
+                // Keep the full translated actions together or give each its own row.
+                ViewThatFits(in:.horizontal) {
+                    captionHeader(stacked:false)
+                    captionHeader(stacked:true)
                 }
             }
-            if !post.text.isEmpty {Text(post.text).font(.subheadline).lineSpacing(4).textSelection(.enabled)}
+            if post.captionLimited == true {
+                Label("正文过长，仅显示和导出已解析的部分。",systemImage:"info.circle")
+                    .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
+            if CaptionExport.hasText(post.text) {Text(post.text).font(.subheadline).lineSpacing(4).textSelection(.enabled)}
             if hasMedia {TideToggle("下载时复制文案",isOn:$withText).font(.subheadline)}
         }.frame(maxWidth:.infinity,alignment:.leading).panel()
     }
     private func saveCaption(){
         guard !saving,pending==nil,captionExport==nil,hasCaption else{return}
         do {
-            let title=post.generatedTitle==true ? tr("文案"):post.title
+            let title=post.captionLimited==true ? tr("部分文案"):(post.generatedTitle==true ? tr("文案"):post.title)
             guard let file=try CaptionExport.checked(title:title,caption:post.caption) else{return}
             notice=""
             captionExport=file

@@ -155,7 +155,17 @@ enum ActivityArtwork {
     // On relaunch use only the first resource from the history snapshot.
     // Never materialize a whole gallery to restore one 32 pt thumbnail.
     static func original(_ row:Transfer, parsed:Resource?) async -> Data? {
-        guard enabled, !Task.isCancelled else { return nil }
+        await prepareCover(row, parsed: parsed).image
+    }
+
+    // The image may not exist yet when the batch starts. Keep the resolved
+    // identity to find its finished file without a second history lookup.
+    struct Cover: Sendable {
+        let item: Resource?
+        let image: Data?
+    }
+    static func prepareCover(_ row: Transfer, parsed: Resource?) async -> Cover {
+        guard enabled, !Task.isCancelled else { return Cover(item:nil, image:nil) }
         let ticket = await epoch
         var item = parsed
         if item == nil, let source = row.source,
@@ -163,13 +173,15 @@ enum ActivityArtwork {
            snapshot.site == row.site, snapshot.source == source {
             item = snapshot.item
         }
-        guard enabled, !Task.isCancelled, await epoch == ticket else {return nil}
+        guard enabled, !Task.isCancelled, await epoch == ticket else {return Cover(item:nil, image:nil)}
         // Pinning the result cover is speculative. Only the active file
         // should keep a network preview alive after its gallery disappears.
         let local = row.active ? nil : row
-        guard let item else { return await read(row.asset, site: row.site, local: local) }
-        if let image = await read(item, site: row.site, local: item.id == row.asset.id ? local : nil) { return image }
-        return await archived(item,site:row.site,source:row.source)
+        guard let item else { return Cover(item:nil, image:await read(row.asset, site:row.site, local:local)) }
+        if let image = await read(item, site: row.site, local: item.id == row.asset.id ? local : nil) {
+            return Cover(item:item, image:image)
+        }
+        return Cover(item:item, image:await archived(item,site:row.site,source:row.source))
     }
 
     static func archived(_ item:Resource,site:Site,source:URL?) async -> Data? {
@@ -181,6 +193,16 @@ enum ActivityArtwork {
         return encode(frame.image)
     }
 
+    // URL fragments never reach the server. Preserve the query, including
+    // signatures and real size conversions, when comparing CDN requests.
+    private static func requestKey(_ url: URL) -> URL? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {return nil}
+        parts.fragment = nil
+        parts.host = parts.host?.lowercased()
+        if parts.port == 443 {parts.port = nil}
+        return parts.url
+    }
+
     // The app can join an existing 640 px request for a distinct poster even
     // if a gallery row has not scrolled into view. Never start another copy of
     // the original resource just for the activity. Cancelling a subscriber
@@ -188,8 +210,11 @@ enum ActivityArtwork {
     static func poster(_ item:Resource, site:Site) async -> Data? {
         let ticket = await epoch
         guard enabled, !Task.isCancelled, let url = item.preview,
-              WebLink.isPublic(url), url != item.photoSource,
-              !item.urls.contains(url), !item.motion.contains(url), !item.audio.contains(url),
+              WebLink.isPublic(url), let key = requestKey(url),
+              item.photoSource.flatMap(requestKey) != key,
+              !item.urls.contains(where: { requestKey($0) == key }),
+              !item.motion.contains(where: { requestKey($0) == key }),
+              !item.audio.contains(where: { requestKey($0) == key }),
               let image = await ImagePipeline.shared.load(url, site:site, pixels:640),
               !Task.isCancelled, enabled else {return nil}
         return await thumbnail(for: item.id, image: image, generation: ticket)

@@ -84,6 +84,7 @@ enum LocalStorage {
         return r
     }
     static func trim(all:Bool) {
+        StreamRetirement.sweep(in:Space.root)
         StorageMaintenance.trimThumbnails(in:Space.root,all:all)
         for name in scratch {
             let root=URL.temporaryDirectory.appendingPathComponent(name,isDirectory:true)
@@ -94,21 +95,40 @@ enum LocalStorage {
         HistoryItem.maintainSnapshots()
         PhotoIndex.maintain()
     }
+    private struct Completed:Sendable {
+        let id:UUID
+        let generation:UUID
+        let names:Transfer.OutputNames
+    }
+    private static func completed(_ rows:[Transfer])->[Completed] {
+        var items=[Completed]()
+        items.reserveCapacity(rows.count)
+        for i in rows.indices where rows[i].phase == .finished {
+            items.append(Completed(id:rows[i].id,generation:rows[i].generation,names:rows[i].outputNames))
+        }
+        return items
+    }
     static func recoverScratch(force:Bool) async {
         let key="storage.lastCompletedTransferCleanup"
         let now=Date()
         if !force,let last=Space.defaults.object(forKey:key) as? Date,
            (0..<86400).contains(now.timeIntervalSince(last)){return}
-        let finished=await MainActor.run {Transfers.shared.rows.filter{$0.phase == .finished}}
-        await Task.detached(priority:.background) {
+        let root=Space.root
+        guard !Task.isCancelled,StorageMaintenance.directory(root) else{return}
+        let finished=await MainActor.run {completed(Transfers.shared.rows)}
+        let worker=Task.detached(priority:.background) {
             for item in finished {
-                if Task.isCancelled {return}
-                let results=item.asset.kind == .live ? [item.resultURL,item.file("paired.mov")]:[item.resultURL]
-                StorageMaintenance.trimCompleted(item.folder,outputs:results,generation:item.generation,
+                if Task.isCancelled {return false}
+                let folder=root.appendingPathComponent(item.id.uuidString,isDirectory:true)
+                let result=folder.appendingPathComponent(item.names.result,isDirectory:false)
+                let results=item.names.kind == .live ? [result,folder.appendingPathComponent("paired.mov",isDirectory:false)]:[result]
+                StorageMaintenance.trimCompleted(folder,outputs:results,generation:item.generation,
                                                 finishedPhase:Transfer.Phase.finished.rawValue,now:now)
             }
-        }.value
-        Space.defaults.set(now,forKey:key)
+            return !Task.isCancelled
+        }
+        let complete=await withTaskCancellationHandler {await worker.value} onCancel:{worker.cancel()}
+        if complete {Space.defaults.set(now,forKey:key)}
     }
     static func clear() async {
         _=await DiagnosticLog.clear()

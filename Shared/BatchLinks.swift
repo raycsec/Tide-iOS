@@ -109,7 +109,7 @@ struct BatchLink:Identifiable {
             if result.photos>0 {parts.append(MediaText.photos(result.photos))}
             if result.live>0 {parts.append(MediaText.live(result.live))}
             if result.videos>0 {parts.append(MediaText.videos(result.videos))}
-            if result.hasCaption {parts.append(tr("文案"))}
+            if result.hasCaption {parts.append(result.post?.captionLimited == true ? tr("部分文案"):tr("文案"))}
             return parts.joined(separator:" · ")
         }
         return busy ? tr("解析中…"):tr("等待解析")

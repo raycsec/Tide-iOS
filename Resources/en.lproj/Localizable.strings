@@ -8,7 +8,6 @@
 "剪贴板识别" = "Detect clipboard links";
 "保存到相册" = "Save to Photos";
 "实时活动" = "Live Activities";
-"默认勾选文案" = "Include caption by default";
 "默认画质" = "Download preferences";
 "小红书图片" = "Xiaohongshu photos";
 "原尺寸 JPEG" = "Full-size JPEG";
@@ -690,7 +689,6 @@
 "适用于多条链接和网页扫描，结果不限条数。" = "Applies to links and web scans. No limit on results.";
 "链接解析与网页扫描" = "Links and web scans";
 "关联图集仅扫描同目录的图片入口。" = "Related galleries use image links in the same directory.";
-"显示活动封面" = "Show Activity Cover";
 "1 张图片" = "1 photo";
 "1 张实况" = "1 Live Photo";
 "1 段视频" = "1 video";
@@ -755,3 +753,9 @@
 "每次最多导出 %ld 条链接的文案，请分批处理。" = "Export captions for up to %ld links at a time. Split the links into smaller batches.";
 "没有可导出的文案。" = "No captions to export.";
 "文案超过 %ld MiB，请减少所选条目后重试。" = "The text exceeds %ld MiB. Select fewer items and try again.";
+"下载时默认复制文案" = "Copy caption on download by default";
+"显示缩略图和封面" = "Show thumbnails and covers";
+"有预览时，下载中显示当前文件的缩略图，结束后显示作品封面。" = "When available, a thumbnail shows the current file during transfer and the post cover when it finishes.";
+"允许通知后，每批只在完成或出错时提醒一次。" = "With notifications enabled, each batch sends one alert when it finishes or reports an error.";
+"部分文案" = "Partial text";
+"正文过长，仅显示和导出已解析的部分。" = "This post is too long. Only the text shown here will be exported.";

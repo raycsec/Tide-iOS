@@ -315,7 +315,8 @@ struct BatchReview:View {
         } label:{
             Label(media?.label ?? tr("文案"),systemImage:media?.symbol ?? "doc.text")
                 .font(.subheadline.weight(.medium))
-        }.buttonStyle(.glass).accessibilityIdentifier("batch.media")
+        }.menuIndicator(.visible)
+            .buttonStyle(.glass).accessibilityIdentifier("batch.media")
     }
 
     private func edit(_ row:BatchLink){corrected=row.url.absoluteString;editing=row}
@@ -349,7 +350,9 @@ struct BatchReview:View {
                     }
                     guard let first=posts.first else{return nil}
                     let title=posts.dropFirst().isEmpty ? (first.generatedTitle==true ? tr("文案"):first.title):tr("所选文案")
-                    return try CaptionExport.checked(title:title,captions:posts.lazy.map(\.caption))
+                    let limited=rows.contains { $0.picked && $0.selectable && $0.post?.captionLimited==true }
+                    try Task.checkCancellation()
+                    return try CaptionExport.checked(title:limited ? tr("部分文案"):title,captions:posts.lazy.map(\.caption))
                 }
                 let file=try await withTaskCancellationHandler {
                     try await worker.value

@@ -11,7 +11,7 @@ import Foundation
     private var ordinals = [UUID: Int]()
     private var parsed: Resource?
     private var overview: Overview?
-    private var pinned: Task<Data?, Never>?
+    private var pinned: Task<ActivityArtwork.Cover, Never>?
     private var loading: Task<Void, Never>?
     private var revision = UUID()
     private var attempted: Lookup?
@@ -23,7 +23,7 @@ import Foundation
 
     func configure(post: Post?, restored: TransferAttributes.ContentState? = nil) {
         if let post, let row = lead, row.site == post.site,
-           row.traceID == post.id || row.source == post.source {
+           row.source.map({ $0 == post.source }) ?? (row.traceID == post.id) {
             let live = post.images.lazy.filter { $0.kind == .live || !$0.motion.isEmpty }.count
             let summary = MediaText.summary(photos: post.images.count - live, live: live,
                                             videos: post.clipGroups.count, text: !post.text.isEmpty)
@@ -51,7 +51,7 @@ import Foundation
         guard pinned == nil, ActivityArtwork.enabled, let row = lead else { return }
         let cover = parsed
         pinned = Task.detached(priority: .utility) {
-            await ActivityArtwork.original(row, parsed: cover)
+            await ActivityArtwork.prepareCover(row, parsed: cover)
         }
     }
 
@@ -195,6 +195,11 @@ import Foundation
         let source = Lookup(row)
         guard picture == nil, attempted != source else { return }
         let initial = attempted == nil
+        // A platform can list a movie's poster as a separate original in
+        // this batch. Reuse existing pixels, but don't duplicate that GET.
+        let posterInQueue = initial && (row.asset.preview.map { poster in
+            items.contains { $0.id != row.id && $0.active && $0.asset.urls.contains(poster) }
+        } ?? false)
         attempted = source
         loading?.cancel()
         let token = UUID()
@@ -213,7 +218,7 @@ import Foundation
                 origin = "local-library"
                 data = await ActivityArtwork.archived(row.asset, site: row.site, source: row.source)
             }
-            if data == nil, initial, !Task.isCancelled {
+            if data == nil, initial, !posterInQueue, !Task.isCancelled {
                 origin = "poster"
                 data = await ActivityArtwork.poster(row.asset, site: row.site)
             }
@@ -230,6 +235,24 @@ import Foundation
         }
     }
 
+    // When the last displayed frame is available, only wait briefly for a
+    // cold local cover. A non-cooperative movie decoder must not hold the
+    // terminal state until the outer ActivityKit delivery deadline.
+    private nonisolated static func quickCover(_ item: Resource, file: Transfer) async -> Data? {
+        let (images, result) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let reader = Task {
+            if let image = await ActivityArtwork.read(item, site: file.site, local: file) { result.yield(image) }
+            result.finish()
+        }
+        let timeout = Task {
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            result.finish()
+        }
+        defer { reader.cancel(); timeout.cancel(); result.finish() }
+        for await image in images { return image }
+        return nil
+    }
+
     func finalPicture(_ rows: [Transfer]) -> Task<Data?, Never>? {
         guard ActivityArtwork.enabled else { return nil }
         let original = rows.first { $0.id == lead?.id }
@@ -239,15 +262,27 @@ import Foundation
         let prior = selection == nil ? nil : picture
         let local = selection ?? rows.last { $0.phase == .finished } ?? original
         return Task.detached(priority: .utility) {
-            if let image = await saved?.value { return image }
+            let prepared = await saved?.value
             guard !Task.isCancelled, ActivityArtwork.enabled else { return nil }
-            if let original, let cover, let hit = await ActivityArtwork.read(cover, site: original.site) {
-                return hit
+            if let image = prepared?.image { return image }
+            if let original, let item = cover ?? prepared?.item {
+                // A gallery can finish before its first preview was decoded.
+                // Never borrow a completed row from a different joined work.
+                let file = rows.first { row in
+                    guard row.phase == .finished, row.site == original.site, row.asset.id == item.id else {
+                        return false
+                    }
+                    if row.id == original.id { return true }
+                    if let source = original.source { return row.source == source }
+                    return original.traceID != nil && row.traceID == original.traceID
+                }
+                if let file, let prior { return await Self.quickCover(item, file: file) ?? prior }
+                if let hit = await ActivityArtwork.read(item, site: original.site, local: file) { return hit }
             }
             if let prior { return prior }
             guard let local, !Task.isCancelled else { return nil }
-            if let hit = await ActivityArtwork.read(local.asset, site: local.site, local: local) { return hit }
-            return await ActivityArtwork.poster(local.asset, site: local.site)
+            // Terminal delivery may read local files and cached frames only.
+            return await ActivityArtwork.read(local.asset, site: local.site, local: local)
         }
     }
 

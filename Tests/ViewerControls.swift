@@ -97,6 +97,16 @@ final class ViewerControls: XCTestCase {
         if !detail.waitForExistence(timeout:6) || !detail.isHittable {app.swipeUp()}
         XCTAssertTrue(detail.waitForExistence(timeout:8),app.debugDescription)
         XCTAssertTrue(detail.isEnabled && detail.isHittable,app.debugDescription)
+        let copy=app.descendants(matching:.any).matching(identifier:"detail.copyCaption").firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout:5),app.debugDescription)
+        for control in [copy,detail] {
+            let frame=control.frame
+            XCTAssertTrue(control.isEnabled && control.isHittable,app.debugDescription)
+            XCTAssertGreaterThanOrEqual(frame.width,43.95,control.label)
+            XCTAssertGreaterThanOrEqual(frame.height,43.95,control.label)
+            print("BATCH-HIT caption-control",control.identifier,control.label,frame)
+        }
+        XCTAssertFalse(copy.frame.intersects(detail.frame))
         print("BATCH-HIT caption",full,single,detail.label)
     }
 

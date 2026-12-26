@@ -110,7 +110,13 @@ enum StorageMaintenance {
                 generated(name, prefix: "video.", suffix: ".incoming") ||
                 (0...8).contains(where: { base == "part-\($0)" })
         }
-        guard !candidates.isEmpty else { return }
+        let root = folder.deletingLastPathComponent()
+        guard !candidates.isEmpty, directory(root),
+              outputs.allSatisfy({ $0.deletingLastPathComponent().path == folder.path }) else { return }
+        // MediaAssembly.Pair.prepare() needs both the previous still and
+        // the staged movie to recognize and roll back a partial publication.
+        let rollback = outputs.count == 2 && candidates.contains("paired.mov.building.mov") &&
+            candidates.contains { $0.hasSuffix(".previous.jpg") }
         let metadata = folder.appendingPathComponent("task.json")
         guard let record = Stamp(metadata),
               let data = read(metadata, limit: 4 * 1024 * 1024),
@@ -119,10 +125,11 @@ enum StorageMaintenance {
         let originals = outputs.compactMap { Stamp($0) }
         guard originals.count == outputs.count, originals.allSatisfy({ $0.bytes > 0 }) else { return }
         for name in candidates {
+            if rollback && name.hasPrefix("paired.") { continue }
             let candidate = folder.appendingPathComponent(name)
             guard !outputs.contains(candidate), let stamp = Stamp(candidate),
                   now.timeIntervalSince(stamp.modified) > 86400 else { continue }
-            guard !Task.isCancelled, Stamp(metadata) == record,
+            guard !Task.isCancelled, directory(root), Stamp(metadata) == record,
                   zip(outputs, originals).allSatisfy({ Stamp($0.0) == $0.1 }) else { return }
             remove(candidate, ifUnchanged: stamp)
         }
@@ -269,5 +276,57 @@ enum StorageMaintenance {
 
         func discard() { try? remove() }
         deinit { discard() }
+    }
+}
+
+/// Only explicitly discarded stream fragments enter this directory. An
+/// immediate retry owns the original path, even if cleanup is still running.
+enum StreamRetirement {
+    private static let bin = ".retired-streams"
+    private static let prefix = "stream-parts-"
+    private static let worker = DispatchQueue(label: "app.raysec.tide.retired-streams", qos: .utility)
+
+    static func park(_ transfer: URL, id: UUID) throws -> URL? {
+        let root = transfer.deletingLastPathComponent()
+        let parts = transfer.appendingPathComponent("stream-parts", isDirectory: true)
+        let fm = FileManager.default
+        guard transfer.lastPathComponent == id.uuidString, StorageMaintenance.directory(root),
+              StorageMaintenance.directory(transfer) else { throw CocoaError(.fileWriteNoPermission) }
+        guard fm.fileExists(atPath: parts.path) else { return nil }
+        guard StorageMaintenance.directory(parts) else { throw CocoaError(.fileWriteNoPermission) }
+        let trash = root.appendingPathComponent(bin, isDirectory: true)
+        try StorageMaintenance.ensureDirectory(trash)
+        let target = trash.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
+        try fm.moveItem(at: parts, to: target)
+        return target
+    }
+
+    private static func erase(_ target: URL) {
+        let trash = target.deletingLastPathComponent()
+        let name = target.lastPathComponent
+        guard trash.lastPathComponent == bin, name.hasPrefix(prefix),
+              let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
+              name == prefix + id.uuidString,
+              StorageMaintenance.directory(trash.deletingLastPathComponent()),
+              StorageMaintenance.directory(trash), StorageMaintenance.directory(target) else { return }
+        try? FileManager.default.removeItem(at: target)
+    }
+
+    static func discard(_ transfer: URL, id: UUID) throws {
+        guard let target = try park(transfer, id: id) else { return }
+        worker.async { erase(target) }
+    }
+
+    /// A killed worker can leave a retired directory behind. Never enumerate
+    /// live transfer folders or infer that interrupted downloads are stale.
+    static func sweep(in root: URL) {
+        let trash = root.appendingPathComponent(bin, isDirectory: true)
+        guard StorageMaintenance.directory(root), StorageMaintenance.directory(trash),
+              let files = FileManager.default.enumerator(at: trash, includingPropertiesForKeys: nil,
+                                                         options: [.skipsSubdirectoryDescendants]) else { return }
+        for case let target as URL in files {
+            if Task.isCancelled { return }
+            erase(target)
+        }
     }
 }

@@ -133,13 +133,17 @@ extension Transfer {
 }
 
 extension Transfers {
-    func dropStream(_ item:Transfer,files:Bool){
+    @discardableResult func dropStream(_ item:Transfer,files:Bool)->Bool {
         streamLoaders.removeValue(forKey:item.id)?.cancel()
         streamWork[item.id]=nil
-        if files {try? FileManager.default.removeItem(at:item.streamFolder)}
+        if files {
+            do {try StreamRetirement.discard(item.folder,id:item.id)}
+            catch {return false}
+        }
         else if !joining.contains(item.id),StorageMaintenance.directory(item.streamFolder) {
             try? FileManager.default.removeItem(at:item.streamFolder.appendingPathComponent("assembly"))
         }
+        return true
     }
     private func streamError(_ item:Transfer,_ error:Error){
         if let failure=error as? DownloadBudget.Failure {stopForBudget(item,failure:failure);return}

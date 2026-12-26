@@ -82,6 +82,8 @@ struct Post:Identifiable,Codable {
     // Optional for old history snapshots. Media filenames and localized
     // fallback titles are useful in Downloads, but are not source captions.
     var generatedTitle: Bool? = nil
+    // Keep display warnings out of the original text and old snapshots readable.
+    var captionLimited: Bool? = nil
     var hasCaption: Bool {
         func visible(_ value: String) -> Bool {
             value.unicodeScalars.contains {
@@ -245,7 +247,7 @@ enum Resolver {
             var post=try await load(u,preview:preview)
             try Task.checkCancellation()
             post.title = PageText.limit(post.title, bytes: 4096)
-            post.text = PageText.limit(post.text, bytes: WebLimits.captionBytes)
+            post.replaceCaption(.init(post.text, limited: post.captionLimited == true))
             post.author = PageText.limit(post.author, bytes: 1024)
             if post.site != .web {
                 post.images = PlatformMedia.unique(post.images)
@@ -521,7 +523,8 @@ enum Resolver {
         if body.isEmpty { body = data.firstText("longTextContent","long_text_content","text_raw","text") }
         let author = data.obj("user")
         var post = Post(source: url, site: .weibo, title: data.obj("title").str("text"),
-                        author: author.firstText("screen_name","name"), text: PageText.html(body))
+                        author: author.firstText("screen_name","name"))
+        post.replaceCaption(PageText.article(body))
         post.avatar = author.firstText("profile_image_url","avatar_large").address
         func addPhoto(_ pic: Object) {
             guard post.images.count < WebLimits.media else { return }

@@ -1,9 +1,56 @@
 import Foundation
 
 enum WebTest {
+    private static func publicDocuments(_ url: URL) {
+        func parse(_ html: String) -> Post {
+            ExpandedWeb.extract(.init(url: url, body: html), site: .web)
+        }
+        let stills = parse(#"""
+            <img data-src="one.jpg" src="grey.gif"><img data-src="two.jpg" src="grey.gif">
+            <img src="small.jpg" data-orig-file="large.jpg"><a href="asset?id=4" type="image/png">Image</a>
+            """#)
+        precondition(stills.images.compactMap { $0.urls.first?.lastPathComponent } == ["one.jpg","two.jpg","large.jpg","asset"])
+        let clips = parse(#"""
+            <video><source src="skip.pdf"><source src="a.mp4"><source src="a.webm"></video>
+            <video><source src="skip.pdf"><source src="b.mp4"></video>
+            <a href="download?id=1" type="video/mp4">Clip</a>
+            """#)
+        var catalog = WebCatalog(clips), script = WebCatalog(url:url)
+        script.script("const clip='a.webm';",base:url)
+        catalog.merge(script)
+        precondition(catalog.post.clipGroups.map { $0.choices.count } == [2,1,1])
+        let data = parse(#"""
+            <script type="application/ld+json">{"@type":"VideoObject","encoding":[
+             {"contentUrl":"a.mp4"},{"contentUrl":"b.webm"},{"contentUrl":"skip.mp4","drmType":1}
+            ]}</script>
+            """#)
+        precondition(data.clipGroups.count == 1 && data.videos.count == 2)
+        precondition(parse("<div itemprop='articleBody'><div>First</div>Last</div>").text == "First\nLast")
+        precondition(parse("<meta itemprop='articleBody' content='Full'><meta name='description' content='Short'>").text == "Full")
+        precondition(parse("<h1>Title</h1><p>One</p><p>Two</p>").caption == "Title\n\nOne\nTwo")
+        precondition(!parse("<h1>Title</h1><form><p>Field</p></form>").hasCaption)
+        let textURL = url.appendingPathExtension("txt")
+        let text = ExpandedWeb.extract(.init(url:textURL,body:"A\n\nB",mime:"application/octet-stream"),site:.web)
+        precondition(text.caption == "A\n\nB" && text.captionLimited == nil)
+        let exact=String(repeating:"a",count:WebLimits.captionBytes-1)
+        let atLimit=ExpandedWeb.extract(.init(url:textURL,body:exact+"a",mime:"text/plain"),site:.web)
+        precondition(atLimit.text.utf8.count==WebLimits.captionBytes && atLimit.captionLimited == nil)
+        let over=ExpandedWeb.extract(.init(url:textURL,body:exact+"🌊",mime:"text/plain"),site:.web)
+        precondition(over.text==exact && over.captionLimited==true)
+        let longArticle=parse("<article><p>"+exact+"🌊</p></article>")
+        precondition(longArticle.captionLimited==true && longArticle.text==exact)
+        let encoded=try? JSONEncoder().encode(longArticle)
+        var restored=encoded.flatMap{try? JSONDecoder().decode(Post.self,from:$0)}
+        precondition(restored?.captionLimited==true)
+        restored?.replaceCaption(.init("Short"))
+        precondition(restored?.captionLimited==nil && restored?.text=="Short")
+        print("PASS: clipped text flagged without changing the UTF-8 prefix or old snapshots")
+    }
+
     static func run()throws {
         try SourceChecks.run()
         let url=URL(string:"https://example.org/work/index.html")!
+        publicDocuments(url)
         let root=Resolver.Page(url:url,body:#"""
         <title>Example Gallery</title>
         <link rel="icon" href="favicon.png"><link rel="stylesheet" href="css/page.css">

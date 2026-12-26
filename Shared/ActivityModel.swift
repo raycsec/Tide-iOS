@@ -195,7 +195,9 @@ struct TransferAttributes: Codable {
         var hasAmount: Bool {
             fraction != nil || (received ?? 0) > 0 || (current?.received ?? 0) > 0
         }
-        var showsBytes: Bool { !ended && hasAmount && (fraction == nil || percent == 0) }
+        var showsBytes: Bool {
+            !ended && ((received ?? 0) > 0 || (current?.received ?? 0) > 0) && (fraction == nil || percent == 0)
+        }
         var amountBytes: String? {
             if total == 1, let bytes = current?.byteLabel { return bytes }
             return byteLabel ?? current?.byteLabel
@@ -208,7 +210,7 @@ struct TransferAttributes: Codable {
             case .running:
                 if !hasAmount { return current?.step?.compact ?? tr("连接中") }
                 if showsBytes, let label = amountBytes { return label }
-                return "\(percent)%"
+                return percent == 0 ? "<1%" : "\(percent)%"
             case .complete: return warning ? tr("未存入相册") : tr("完成")
             case .partial: return "\(completed ?? 0)/\(total)"
             case .failed: return tr("失败")
@@ -221,11 +223,11 @@ struct TransferAttributes: Codable {
         /// from a privacy-redacted thumbnail.
         var spokenLabel: String { ended ? resultTitle : current?.stage ?? phase.label }
         var spokenValue: String {
-            if ended { return detail }
+            if ended { return detail == resultTitle ? "" : detail }
             var parts = [String]()
             if hasAmount {
-                if showsBytes, let bytes = amountBytes { parts.append(fmt("已接收 %@", bytes)) }
-                else { parts.append(total > 1 ? tr("总进度") + " " + compact : compact) }
+                let amount = showsBytes ? amountBytes.map { fmt("已接收 %@", $0) } ?? compact : compact
+                parts.append(total > 1 ? tr("总进度") + " " + amount : amount)
             }
             if total > 1 {
                 parts.append(doneCount)
@@ -234,7 +236,7 @@ struct TransferAttributes: Codable {
                     parts.append(fmt("第 %ld 项", current.index))
                     if let value = current.percent, value > 0 {
                         parts.append(tr("当前进度") + " \(value)%")
-                    } else if let bytes = current.byteLabel, !showsBytes {
+                    } else if let bytes = current.byteLabel, !showsBytes || bytes != amountBytes {
                         parts.append(fmt("已接收 %@", bytes))
                     }
                 }

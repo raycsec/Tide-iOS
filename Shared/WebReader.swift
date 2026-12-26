@@ -8,10 +8,13 @@ enum RenderedMedia {
         var url:String
         var kind:String
         var group:String?
+        // Distinguish two elements whose first source is the same invalid placeholder.
+        var element: Int?
         var type:String?
         var poster:String?
         var alternatives:[String]?
         var caption: String?
+        var captionLimited: Bool?
     }
     static let script = #"""
     (() => {
@@ -56,19 +59,23 @@ enum RenderedMedia {
           const tag=el.localName, attr=k=>el.getAttribute(k);
           if (doc===document && !seen.has('caption') && (tag==='article' || attr('itemprop')==='articleBody')) {
             const parts=[];
-            let count=0;
+            let count=0, clipped=false;
             const lines=doc.createTreeWalker(el,NodeFilter.SHOW_ELEMENT);
             for (let i=0; i<2048; ++i) {
               const line=lines.nextNode();
-              if (!line || count>=49152) break;
+              if (!line) break;
+              if (count>=49152) { clipped=true; break }
+              if (i===2047) clipped=true;
               if (!['p','blockquote','h2','h3'].includes(line.localName) ||
                   line.closest('form,nav,aside,button,footer,[hidden],[aria-hidden="true"],[contenteditable]')) continue;
-              const text=(line.innerText || '').slice(0,49152-count).trim();
+              const raw=line.innerText || '', room=49152-count;
+              if (raw.length>room) clipped=true;
+              const text=raw.slice(0,room).replace(/[\uD800-\uDBFF]$/,'').trim();
               if (text) {parts.push(text);count+=text.length}
             }
             if (parts.length) {
               seen.add('caption');
-              push(JSON.stringify({kind:'caption',url:'caption',caption:parts.join('\n')}));
+              push(JSON.stringify({kind:'caption',url:'caption',captionLimited:clipped,caption:parts.join('\n')}));
             }
           }
           if (tag==='img') {
@@ -82,7 +89,7 @@ enum RenderedMedia {
               }
             }
             list.sort((a,b)=>b[1]-a[1]);
-            const links=[attr('data-original'),attr('data-src'),attr('data-lazy-src'),...list.map(x=>x[0]),el.currentSrc,attr('src')].map(x=>address(x,doc.baseURI)).filter(Boolean);
+            const links=[attr('data-orig-file'),attr('data-full-url'),attr('data-original'),attr('data-src'),attr('data-lazy-src'),...list.map(x=>x[0]),attr('data-large-file'),attr('data-medium-file'),el.currentSrc,attr('src')].map(x=>address(x,doc.baseURI)).filter(Boolean);
             if (links.length) {
               let total=0;
               const alternatives=Array.from(new Set(links)).filter(u=>(total+=u.length)<=98304);
@@ -104,9 +111,14 @@ enum RenderedMedia {
             }
             add(el.currentSrc);
             const group=src.keys().next().value;
-            for (const [u,type] of src) emit(u,'video',doc,{poster,group,type});
+            const element=globalThis.__tideVideoElement=(globalThis.__tideVideoElement || 0)+1;
+            for (const [u,type] of src) emit(u,'video',doc,{poster,group,element,type});
           }
-          if (['a','area','image','use'].includes(tag)) emit(attr('href')||attr('xlink:href'),'auto',doc);
+          if (['a','area','image','use'].includes(tag)) {
+            const type=(attr('type') || '').slice(0,128).toLowerCase();
+            const kind=type.startsWith('image/') ? 'image' : /^(video\/|application\/(vnd\.apple\.mpegurl|x-mpegurl|dash\+xml))/.test(type) ? 'video' : 'auto';
+            emit(attr('href')||attr('xlink:href'),kind,doc,{type});
+          }
           for (const key of ['data-mfp-src','data-full','data-large','data-zoom-image','data-video','data-hls','data-bg','data-src','data-original']) {
             if (el.hasAttribute(key)) emit(attr(key),'auto',doc)
           }
@@ -145,12 +157,13 @@ enum RenderedMedia {
     static func merge(_ items:[Item],into post:Post)async throws->Post {
         var c=WebCatalog(post,scope:.dynamic)
         c.info.dynamic=true
+        var groups = [Int: String]()
         for item in items.prefix(WebLimits.media + 2) {
             try Task.checkCancellation()
             if item.kind == "limit" { c.info.omitted += 1; continue }
             if item.kind == "caption" {
                 if c.post.text.isEmpty, let caption = item.caption {
-                    c.post.text = PageText.limit(caption, bytes: WebLimits.captionBytes)
+                    c.post.replaceCaption(.init(caption, limited: item.captionLimited == true))
                 }
                 continue
             }
@@ -160,9 +173,11 @@ enum RenderedMedia {
                 let choices=(item.alternatives ?? []).prefix(WebLimits.alternatives).compactMap{WebLink.target($0,at:post.source)}
                 c.image([url]+choices,origin:.dynamic)
             case "video":
-                let group=WebLink.target(item.group,at:post.source)?.absoluteString
+                let accepted = WebLink.target(item.group,at:post.source).flatMap { c.videoGroup(for: $0) }
+                let group = item.element.flatMap { groups[$0] } ?? accepted
                 let poster=WebLink.target(item.poster,at:post.source)
                 c.video(url,origin:.dynamic,group:group,poster:poster,type:item.type ?? "")
+                if let element = item.element, let id = c.videoGroup(for: url) { groups[element] = id }
             default:c.reference(url,origin:.dynamic)
             }
         }
