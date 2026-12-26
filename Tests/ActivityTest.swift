@@ -169,6 +169,18 @@ enum ActivityTest {
         let hidden = "https://private.invalid/file?token=private"
         precondition(current(0.5, name: "海边散步 " + hidden).name == "海边散步")
         precondition(current(0.5, name: hidden).name == Attributes.Media.photo.label)
+        for prefix in [String(repeating: "海滨", count: 39), String(repeating: "Coast ", count: 21)] {
+            let first = current(0.5, name: prefix + "_301.mp4").name
+            let second = current(0.5, name: prefix + "_302.mp4").name
+            precondition(first.hasSuffix("…_301.mp4") && second.hasSuffix("…_302.mp4"))
+            precondition(first.count <= 64 && first.utf8.count <= 144 && !first.contains("�"))
+            for secret in ["https://private.invalid/", "access_token: ", "token ", "private@"] {
+                let label = current(0.5, name: prefix + " " + secret + "private_303.mp4").name
+                precondition(!label.contains("303") && !label.contains("private"))
+            }
+        }
+        let excessive = current(0.5, name: String(repeating: "a", count: 512) + "_301.mp4")
+        precondition(excessive.name == String(repeating: "a", count: 64))
         let emoji = Attributes.short("海🌊", maxBytes: 6)
         precondition(emoji == "海" && !emoji.contains("�"))
         for fraction in [Double.nan, .infinity, -.infinity, -1, 0, 1, .greatestFiniteMagnitude] {

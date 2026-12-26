@@ -8,6 +8,8 @@ extension HistoryCoverStore {
         if let post = record.pendingSnapshot() {
             return HistoryCover(source: post.source, site: post.site, item: post.images.first ?? post.videos.first)
         }
-        return read(record.snapshotURL)
+        guard let cover = read(record.snapshotURL),
+              record.matchesSnapshot(source: cover.source, site: cover.site) else { return nil }
+        return cover
     }
 }

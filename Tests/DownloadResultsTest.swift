@@ -73,6 +73,23 @@ enum DownloadResultsTest {
         precondition(recovered.body == fmt("%ld 项已下载 · %ld 项已存入相册", 2, 1))
         precondition(queue.isEmpty)
 
+        // The extension and app may use the same Island, but cannot settle
+        // notifications on behalf of each other's system session.
+        for restored in [false, true] {
+            let share = queue.prepare(a, activity: group, session: "share")
+            if restored {
+                queue = DownloadResults()
+                queue.begin(a, in: share, activity: group, session: "share")
+            }
+            let app = queue.prepare(b, activity: group, session: "app")
+            precondition(app != share && queue.prepare(c, activity: group, session: "app") == app)
+            let shareNotice = queue.finish(a, in: share, as: .saved)!
+            precondition(queue.finish(c, in: app, as: .local) == nil)
+            let appNotice = queue.finish(b, in: app, as: .failed)!
+            precondition(shareNotice.identifier != appNotice.identifier && appNotice.title == tr("部分完成"))
+            precondition(queue.isEmpty)
+        }
+
         // A rejoined member supersedes its earlier failed attempt.
         queue.begin(a, in: group)
         queue.begin(b, in: group)

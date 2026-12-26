@@ -42,13 +42,13 @@ enum RecordThumbnail {
 /// Thumbnails are separate from original assets. No image is ever written to an original URL.
 actor RecordCoverStore {
     static let shared=RecordCoverStore()
-    private struct Key:Hashable {
+    private struct Key:Hashable,Sendable {
         let id:UUID
         let generation:UUID
         let completed:Bool
         let album:Bool
     }
-    private var work=[Key:Task<UIImage?,Never>]()
+    private let work = PreviewWorkQueue<Key, UIImage>(limit: 4)
     private var epoch=UUID()
     private let memory=NSCache<NSString,UIImage>()
     private var addedBytes=0
@@ -57,7 +57,11 @@ actor RecordCoverStore {
     private var lowSpace=false
     private var pressureTrim=false
     init(){memory.totalCostLimit=18*1024*1024;memory.countLimit=128}
-    func purge(){epoch=UUID();work.values.forEach{$0.cancel()};work.removeAll();memory.removeAllObjects()}
+    func purge() async {
+        epoch=UUID()
+        memory.removeAllObjects()
+        await work.cancelAll()
+    }
     private func remember(_ image:UIImage,key:NSString){
         let cost=image.cgImage.map{$0.bytesPerRow*$0.height} ?? Int(image.size.width*image.size.height*image.scale*image.scale*4)
         if cost<=memory.totalCostLimit {memory.setObject(image,forKey:key,cost:cost)}
@@ -98,6 +102,7 @@ actor RecordCoverStore {
         }
     }
     func image(for item:Transfer) async ->UIImage? {
+        guard !Task.isCancelled else{return nil}
         // Album covers use AlbumPreview's versioned cache after a fresh
         // access check. A deleted or newly restricted asset must not survive
         // in the unversioned download thumbnail cache.
@@ -106,9 +111,8 @@ actor RecordCoverStore {
             ? (item.id.uuidString+item.generation.uuidString) as NSString : nil
         if let cacheKey,let image=memory.object(forKey:cacheKey){return image}
         let key=Key(id:item.id,generation:item.generation,completed:item.phase == .finished,album:album)
-        if let current=work[key] {return await current.value}
         let ticket=epoch
-        let task=Task.detached(priority:.userInitiated){ () -> UIImage? in
+        let result=await work.value(for:key) { [self] in
             let fm=FileManager.default
             func still(_ url:URL)async->UIImage? {
                 guard fm.fileExists(atPath:url.path) else{return nil}
@@ -117,10 +121,12 @@ actor RecordCoverStore {
             if item.phase == .finished, item.saved,
                let asset=await PreviewSource(item).match().asset,
                let image=await AlbumPreview.image(asset,pixels:320) {return image}
+            guard !Task.isCancelled else{return nil}
             if item.asset.kind != .video {
                 if let image=await still(item.primary){return image}
                 if item.asset.kind == .live,let image=await still(item.resultURL){return image}
             }
+            guard !Task.isCancelled else{return nil}
             let videos=item.asset.kind == .video ? [item.resultURL,item.primary] : item.asset.kind == .live ? [item.secondary]:[]
             let available=StorageMaintenance.thumbnailSource(videos)
             if let (movie, stamp)=available {
@@ -141,15 +147,13 @@ actor RecordCoverStore {
                     return image
                 }
             }
+            guard !Task.isCancelled else{return nil}
             if let poster,!item.asset.urls.contains(poster),item.asset.photoSource != poster {
                 return await ImagePipeline.shared.load(poster,site:item.site,pixels:280)
             }
             return nil
         }
-        work[key]=task
-        let result=await task.value
-        guard epoch==ticket else{return nil}
-        work[key]=nil
+        guard !Task.isCancelled,epoch==ticket else{return nil}
         if let cacheKey,let image=result {remember(image,key:cacheKey)}
         return result
     }

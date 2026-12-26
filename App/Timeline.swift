@@ -198,12 +198,7 @@ struct Timeline:View {
             VStack(spacing:0){
                 if !feed.failed {HistoryNoticeBanner()}
                 if feed.failed {
-                    HStack(spacing:8){
-                        Label("无法读取历史记录，请重试。",systemImage:"exclamationmark.triangle")
-                            .font(.footnote).fixedSize(horizontal:false,vertical:true)
-                        Spacer(minLength:0)
-                        Button("重试"){feed.retry()}.frame(minHeight:44)
-                    }.padding(.horizontal).background(.bar)
+                    ReadRetryBanner(source: .history) { feed.retry() }.background(.bar)
                 }
             }
         }

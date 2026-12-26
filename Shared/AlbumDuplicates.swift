@@ -35,7 +35,7 @@ enum AlbumDuplicates {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.absoluteString
         }
-        parts.fragment = nil
+        if !web || !HistoryFavorites.isRoute(parts.fragment) { parts.fragment = nil }
         parts.host = parts.host?.lowercased()
         let query = parts.queryItems ?? []
         // For a generic endpoint like /download?token=… the opaque value can
@@ -72,6 +72,9 @@ enum AlbumDuplicates {
             // Web pages can contain several distinct clips at the same resolution.
             if site == .web || (item.w == 0 && item.h == 0) {
                 fields.append(canonical(media, web: site == .web))
+            } else if site == .weibo, item.videoGroup?.hasPrefix("mix-") == true {
+                // Mixed posts can have several distinct videos of the same quality.
+                fields.append(canonical(media, ignoreCDNHost: true))
             }
             fields += [String(item.w), String(item.h), item.fpsLabel, item.codec ?? "",
                        String(item.rate), item.tag]

@@ -206,19 +206,45 @@ extension PreviewSource {
 }
 
 enum PreviewPoster {
+    private struct Key: Hashable, Sendable {
+        let url: URL
+        let pixels: Int
+        let modified: Date
+        let bytes: Int64
+        let number: UInt64?
+    }
+
+    #if MAIN_APP
+    private static let frames = PreviewWorkQueue<Key, UIImage>(limit: 2)
+    #else
+    private static let frames = PreviewWorkQueue<Key, UIImage>(limit: 1, backlog: 24)
+    #endif
+
     static func frame(_ url: URL, pixels: Int) async -> UIImage? {
-        guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path), !Task.isCancelled else { return nil }
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-        generator.appliesPreferredTrackTransform = true
-        let side = min(PreviewLimits.displaySide, max(1,pixels))
-        generator.maximumSize = CGSize(width: side, height: side)
-        for seconds in [1.0, 0.0] {
-            guard !Task.isCancelled else { return nil }
-            if let frame = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)) {
-                return UIImage(cgImage: frame.image)
+        guard !Task.isCancelled, url.isFileURL,
+              let stamp = StorageMaintenance.Stamp(url), stamp.bytes > 0,
+              FileManager.default.isReadableFile(atPath: url.path) else { return nil }
+        let side = min(PreviewLimits.displaySide, max(1, pixels))
+        let key = Key(url: url, pixels: side, modified: stamp.modified, bytes: stamp.bytes, number: stamp.fileNumber)
+        let frame = await frames.value(for: key, urgent: side <= 192 || side > 640) {
+            guard !Task.isCancelled, StorageMaintenance.Stamp(url) == stamp else { return nil }
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: side, height: side)
+            return await withTaskCancellationHandler {
+                for seconds in [1.0, 0.0] {
+                    guard !Task.isCancelled else { return nil }
+                    if let image = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)) {
+                        return Task.isCancelled ? nil : UIImage(cgImage: image.image)
+                    }
+                }
+                return nil
+            } onCancel: {
+                generator.cancelAllCGImageGeneration()
             }
         }
-        return nil
+        guard !Task.isCancelled, StorageMaintenance.Stamp(url) == stamp else { return nil }
+        return frame
     }
 }
 

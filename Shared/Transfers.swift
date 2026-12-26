@@ -69,6 +69,9 @@ struct Transfer:Identifiable,Codable {
     var liveBatch:UUID?=nil
     // An Island can outlive this result while a second session is still busy.
     var resultBatchID:UUID?=nil
+    // A discarded suspended task can move to another URLSession. Keep the
+    // notification's original owner only while that attempt is in flight.
+    var resultOwnerIsShare:Bool?=nil
     var traceID:UUID?=nil
     var linkBatch:String?=nil
     var linkNumber:Int?=nil
@@ -105,6 +108,10 @@ struct Transfer:Identifiable,Codable {
     func write() -> Bool { writeFailure() == nil }
 
     func writeFailure() -> DownloadBudget.Failure? {
+        return writeFailure(in: folder)
+    }
+
+    func writeFailure(in folder: URL) -> DownloadBudget.Failure? {
         guard safeRecord else{return .invalid}
         guard StorageMaintenance.directory(Space.root) else{return .space}
         do {
@@ -140,7 +147,7 @@ struct Transfer:Identifiable,Codable {
                 guard data.count<=DownloadBudget.maximumRecordBytes else{return .tooLarge}
             }
             try StorageMaintenance.ensureDirectory(folder)
-            try data.write(to:file("task.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            try data.write(to:folder.appendingPathComponent("task.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
             return nil
         } catch {return .space}
     }
@@ -259,7 +266,8 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     var activeCount: Int { store.activeCount }
     func transfer(_ id: UUID) -> Transfer? { store.transfer(id) }
     func canHandoff(_ ids:Set<UUID>)->Bool {
-        ids.isDisjoint(with:uncheckpointed) && ids.isDisjoint(with:dirtyRecords)
+        guard ids.isDisjoint(with:dirtyRecords) else { return false }
+        return uncheckpointed.isEmpty || ids.allSatisfy { uncheckpointed[$0] == nil }
     }
 
     /// Before resuming work after an await, reject both removed and retried
@@ -282,7 +290,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     var stoppingWriters=[UUID:Task<Void,Never>]()
     var admission=TransferAdmission()
     var draining=Set<String>()
-    var uncheckpointed=Set<UUID>()
+    var uncheckpointed=[UUID:UUID]()
     private var dirtyRecords=Set<UUID>()
     private var retryWaiters=Set<UUID>()
     var monitor=DownloadBudget.Monitor()
@@ -299,7 +307,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     #if MAIN_APP
     private(set) lazy var liveDownloads = DownloadActivity(rows: { [weak self] ids in self?.transfers(matching:ids) ?? [] })
     #endif
-    private override init(){super.init()}
+    private override init(){super.init();QueuedRecords.recover()}
 
     /// Share one cold read between foreground, intents and background work.
     /// Install the transfer and callback indexes before attaching URLSession.
@@ -497,6 +505,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         }
         let committed=failure==nil
         if persist {
+            uncheckpointed[t.id]=nil
             if committed {dirtyRecords.remove(t.id)}
             else {
                 dirtyRecords.insert(t.id)
@@ -544,6 +553,20 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         #endif
         return committed
     }
+    // A concurrently installed directory belongs to another writer. Drop
+    // only this unstarted local admission. Never erase or replace that row.
+    func rejectDuplicate(_ item: Transfer) {
+        inventory.changed(item.id)
+        admission.release(item.id, in: item.session)
+        let change = store.remove([item.id])
+        notices.restore(from: self)
+        #if MAIN_APP
+        liveDownloads.removed(item)
+        #endif
+        events.send(change, activeCount: store.activeCount)
+        drain(item.session)
+    }
+
     func noteWaiting(_ item:Transfer,code:Int?=nil){
         // One entry per stall, and at most one additional entry if the
         // transport later supplies a more specific numeric error.
@@ -1008,9 +1031,10 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
             RequestTrace.action("download.remove",trace:stored.traceID,task:stored.id,values:stored.traceFields)
         }
         guard !removed.isEmpty else{return}
+        notices.removed(removed,in:self)
         previewSnapshot=nil
         dirtyRecords.subtract(removed)
-        for id in removed {inventory.changed(id)}
+        for id in removed {uncheckpointed[id]=nil;inventory.changed(id)}
         let change=store.remove(removed)
         events.send(change,activeCount:store.activeCount)
     }

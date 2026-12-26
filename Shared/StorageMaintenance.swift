@@ -8,7 +8,8 @@ import Darwin
 enum StorageMaintenance {
     static let snapshotLimit = 32 * 1024 * 1024
     static let referenceLimit = 64 * 1024
-    private static let fm = FileManager.default
+    private static var fm: FileManager { .default }
+    static let queuedRecords = ".queued-records"
     static let scratchRoots = ["TideMovies", "TidePictures", "TideExports"]
 
     struct Stamp: Equatable {
@@ -275,7 +276,7 @@ enum StorageMaintenance {
     /// Movie and image players reserve their unique working directory before
     /// creating it. Once unreserved there is no reusable content in these dirs.
     static func trimScratch(in root: URL, onError: ((URL, Error) -> Void)? = nil, active: (URL) -> Bool) {
-        guard scratchRoots.contains(root.lastPathComponent),
+        guard scratchRoots.contains(root.lastPathComponent) || root.lastPathComponent == queuedRecords,
               directory(root), let names = try? fm.contentsOfDirectory(atPath: root.path)
         else { return }
         for name in names {
@@ -305,7 +306,7 @@ enum StorageMaintenance {
             let id: UUID
             init?(_ url: URL) {
                 let name = url.deletingLastPathComponent().lastPathComponent
-                guard url.isFileURL, scratchRoots.contains(name),
+                guard url.isFileURL, scratchRoots.contains(name) || name == queuedRecords,
                       let id = UUID(uuidString: url.lastPathComponent) else { return nil }
                 namespace = name
                 self.id = id

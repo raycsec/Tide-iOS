@@ -7,6 +7,9 @@ import UserNotifications
 
 final class Lifecycle:NSObject,UIApplicationDelegate {
     func application(_ application:UIApplication,didFinishLaunchingWithOptions launchOptions:[UIApplication.LaunchOptionsKey:Any]?=nil)->Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        EmptyLaunchProbe.begin()
+        #endif
         UNUserNotificationCenter.current().delegate=ShareReceiver.shared
         ProcessingWindow.shared.register()
         ContinuedDownloads.shared.register()
@@ -225,13 +228,12 @@ struct Root:View {
         .tabViewStyle(.sidebarAdaptable)
     }
 
-    private var queueWarning:some View {
-        HStack(spacing:8){
-            Label("暂时无法读取下载记录，请重试。",systemImage:"exclamationmark.triangle")
-                .font(.footnote).fixedSize(horizontal:false,vertical:true)
-            Spacer(minLength:0)
-            Button("重试"){resumeForeground()}.frame(minHeight:44)
-        }.padding(.horizontal).background(.regularMaterial)
+    private var queueRetry: ReadRetryBanner {
+        ReadRetryBanner(source: .downloads) { resumeForeground() }
+    }
+
+    private var queueWarning: some View {
+        queueRetry.background(.regularMaterial)
     }
 
     var body:some View {
@@ -299,6 +301,7 @@ struct Root:View {
         .onChange(of:showActivity){_,enabled in center.activityPreferenceChanged(enabled)}
         .onChange(of:showActivityCover){_,_ in center.liveDownloads.coverPreferenceChanged(rows:center.rows)}
         #if DEBUG && targetEnvironment(simulator)
+        .onAppear {EmptyLaunchProbe.rootAppeared()}
         .task {await runSimulatorProbe()}
         #endif
     }
@@ -382,9 +385,9 @@ struct Root:View {
     @ViewBuilder private var queuePlaceholder:some View {
         if queueFailed {
             ContentUnavailableView {
-                Label("暂时无法读取下载记录，请重试。",systemImage:"exclamationmark.triangle")
+                Label(ReadRetryBanner.Source.downloads.message, systemImage:"exclamationmark.triangle")
             } actions:{
-                Button("重试") {resumeForeground()}
+                queueRetry.button
             }
         } else {ProgressView()}
     }
@@ -657,6 +660,9 @@ struct Root:View {
             BackgroundStatus.shared.start()
             center.warmForegroundSession()
             WebSessions.shared.begin()
+            #if DEBUG && targetEnvironment(simulator)
+            EmptyLaunchProbe.activated(center.rows.count)
+            #endif
             let next=incoming.take(in:shareSceneID)
             for request in next.packets where !request.packet.selection.isEmpty {
                 Self.acceptShare(request.packet,center:center)

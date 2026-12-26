@@ -6,6 +6,47 @@ import UIKit
 import CoreImage
 import WebKit
 
+/// An ordinary launch, before the fixture-driven screenshot sessions.
+/// Report lifecycle milestones separately from process startup and drawing.
+@MainActor enum EmptyLaunchProbe {
+    private static var start: TimeInterval?
+    private static var appeared: Int?
+    private static var ready: Int?
+    private static var count: Int?
+
+    static func begin() {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-EmptyLaunchProbe") && !args.contains("-TideUITest") {
+            start = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
+    static func rootAppeared() {
+        guard let start, appeared == nil else { return }
+        appeared = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        report()
+    }
+
+    static func activated(_ rows: Int) {
+        guard let start, ready == nil else { return }
+        ready = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        count = rows
+        report()
+    }
+
+    private static func report() {
+        guard let appeared, let ready, let count else { return }
+        start = nil
+        Task.detached(priority: .utility) {
+            let empty = (try? HistoryDatabase.hasInput()) == false && count == 0
+            let result = (empty ? "PASS" : "FAIL") +
+                ": empty launch, root appeared \(appeared) ms, foreground ready \(ready) ms, rows \(count), no history created \(empty)"
+            try? result.appending("\n").write(to: URL.documentsDirectory.appendingPathComponent("empty-launch.txt"),
+                                                 atomically: true, encoding: .utf8)
+        }
+    }
+}
+
 @MainActor enum SimulatorProbe {
     // Screenshots use the actual navigation path, including a two-level pop.
     static func awaitSignal(_ name:String)async->Bool {

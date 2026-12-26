@@ -33,7 +33,7 @@ final class HistoryDatabase {
         CREATE INDEX extras ON extra_files(name);
         CREATE TABLE favorites(key TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE hidden(key TEXT NOT NULL PRIMARY KEY, until REAL NOT NULL) WITHOUT ROWID;
-        PRAGMA user_version=1;
+        PRAGMA user_version=2;
         """
 
     /// Missing, unavailable and malformed files have different meanings.
@@ -78,12 +78,13 @@ final class HistoryDatabase {
         }
         let db = try SQL(file, create: stamp == nil)
         let version = try db.int("PRAGMA user_version")
-        guard version == 1 || (version == 0 && marker == nil) else { throw Failure.invalid }
+        guard version == 2 || (version == 1 && !maintenanceOnly) ||
+                (version == 0 && marker == nil) else { throw Failure.invalid }
         let importing = version == 0 && Stamp(HistoryItem.legacyPath) != nil
         let progress: (() -> Int64)? = importing ? { Stamp(Self.journal)?.bytes ?? 0 } : nil
         if version == 0 {
             guard try db.int("SELECT count(*) FROM sqlite_master") == 0 ||
-                    db.int("PRAGMA user_version") == 1 else { throw Failure.invalid }
+                    (1...2).contains(db.int("PRAGMA user_version")) else { throw Failure.invalid }
             try db.configureVacuum(importProgress: progress)
         }
         let journalMode = maintenanceOnly ? "PRAGMA journal_mode" : "PRAGMA journal_mode=WAL"
@@ -102,7 +103,8 @@ final class HistoryDatabase {
             // Reclaim the initial bulk journal as soon as readers permit.
             try db.checkpoint()
         }
-        guard try db.int("PRAGMA user_version") == 1,
+        let installedVersion = try db.int("PRAGMA user_version")
+        guard installedVersion == 1 || installedVersion == 2,
               let id = try db.first("SELECT id FROM meta"), UUID(uuidString: id) != nil,
               let installed = Stamp(file) else { throw Failure.invalid }
         if maintenanceOnly, installed.fileNumber != stamp?.fileNumber { throw Failure.invalid }
@@ -115,6 +117,55 @@ final class HistoryDatabase {
         fileNumber = installed.fileNumber
         identifier = id
         try verifyFile()
+        if installedVersion == 1 { try upgradeWebRoutes() }
+    }
+
+    /// Version 1 stripped hash routes along with ordinary anchor links.
+    /// Change only the derived key. Snapshot paths, raw payloads, dates and
+    /// file references must survive the upgrade, or the whole change rolls back.
+    private func upgradeWebRoutes() throws {
+        try write {
+            let current = try sql.int("PRAGMA user_version")
+            if current == 2 { return }
+            guard current == 1 else { throw Failure.invalid }
+            try sql.execute("PRAGMA defer_foreign_keys=ON")
+            var cursor: Int64 = 0
+            while true {
+                try Task.checkCancellation()
+                var updates = [(String, String)]()
+                var count = 0
+                try sql.rows("""
+                    SELECT rowid,key,payload FROM works
+                    WHERE rowid>? AND site=? AND instr(payload,x'23')>0
+                    ORDER BY rowid LIMIT 128
+                    """, [.number(cursor), .text(Site.web.rawValue)]) { row in
+                    cursor = try row.int(0)
+                    count += 1
+                    let item = try JSONDecoder().decode(HistoryItem.self, from: row.data(2))
+                    guard item.site == .web, HistoryFavorites.routed(item.url) else { return true }
+                    let previous = try row.text(1)
+                    guard previous == HistoryFavorites.derivedKey(item, includingRoute: false) else { throw Failure.invalid }
+                    let next = HistoryFavorites.key(item)
+                    if previous != next { updates.append((previous, next)) }
+                    return true
+                }
+                for (previous, next) in updates {
+                    let values: [Value] = [.text(next), .text(previous)]
+                    try sql.run("UPDATE works SET key=? WHERE key=?", values)
+                    try sql.run("UPDATE extra_files SET key=? WHERE key=?", values)
+                    try Self.moveFavorite(sql, from: previous, to: next)
+                }
+                if !updates.isEmpty { try Self.checkImportSpace(sql) }
+                if count < 128 { break }
+            }
+            try sql.execute("PRAGMA user_version=2")
+        }
+    }
+
+    private static func moveFavorite(_ db: SQL, from old: String, to key: String) throws {
+        guard old != key else { return }
+        try db.run("UPDATE OR IGNORE favorites SET key=? WHERE key=?", [.text(key), .text(old)])
+        try db.run("DELETE FROM favorites WHERE key=?", [.text(old)])
     }
 
     func sameStore(as other: HistoryDatabase) -> Bool {
@@ -217,7 +268,8 @@ final class HistoryDatabase {
                     old.map { .real($0.modified.timeIntervalSinceReferenceDate) } ?? .null,
                     .optional(oldNumber)])
         let add = try db.prepare("INSERT INTO favorites VALUES(?)")
-        for key in HistoryFavorites.legacy() { try add.run([.text(key)]) }
+        let favorites = HistoryFavorites.legacy()
+        for key in favorites { try add.run([.text(key)]) }
         guard let old else { return }
         let insert = try db.prepare("INSERT OR IGNORE INTO works " + columns)
         let extra = try db.prepare("INSERT OR IGNORE INTO extra_files VALUES(?,?)")
@@ -226,6 +278,12 @@ final class HistoryDatabase {
             scanned += 1
             if blob.count > 512 * 1024 {
                 guard DownloadBudget.permitsWrite(Int64(blob.count) * 3, at: Space.root) else { throw Failure.space }
+            }
+            if !favorites.isEmpty, item.site == .web, HistoryFavorites.routed(item.url) {
+                let previous = HistoryFavorites.derivedKey(item, includingRoute: false)
+                if favorites.contains(previous) {
+                    try moveFavorite(db, from: previous, to: HistoryFavorites.key(item))
+                }
             }
             let values = try bindings(for: item, payload: blob, snapshot: item.hashKey, version: "")
             try insert.run(values)

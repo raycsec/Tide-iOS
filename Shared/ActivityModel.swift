@@ -103,7 +103,7 @@ struct TransferAttributes: Codable {
              progress: Double?, received: Int64?, stage: String,
              expected: Int64? = nil, step: Step? = nil) {
             self.id = id
-            let title = TransferAttributes.short(name, maxBytes: 144)
+            let title = TransferAttributes.fileTitle(name)
             self.name = title.isEmpty ? media.label : title
             self.index = max(1, index)
             self.media = media
@@ -290,6 +290,25 @@ struct TransferAttributes: Codable {
     )
 
     static func short(_ text: String, maxBytes: Int = 240) -> String {
+        String(clean(text, maxBytes: maxBytes).prefix(64))
+    }
+
+    // Keep a short file number and extension only after filtering the full
+    // candidate. Never reattach a suffix from a discarded URL or credential.
+    private static func fileTitle(_ text: String) -> String {
+        guard text.utf8.prefix(513).count <= 512 else { return short(text, maxBytes: 144) }
+        let name = clean(text, maxBytes: 512)
+        guard name.utf8.count > 144 || name.count > 64 else { return name }
+        let pattern = #"(?i)(?:[ _.-][0-9]{1,6})?\.(?:mp4|mov|m4v|m4a|mp3|jpe?g|png|gif|webp|heic|heif|avif)\z"#
+        guard let end = name.range(of: pattern, options: .regularExpression) else {
+            return short(name, maxBytes: 144)
+        }
+        let tail = "…" + name[end]
+        let head = short(String(name[..<end.lowerBound]), maxBytes: 144 - tail.utf8.count)
+        return String(head.prefix(64 - tail.count)) + tail
+    }
+
+    private static func clean(_ text: String, maxBytes: Int) -> String {
         // Bound the input before scanning graphemes. Drop a trailing partial
         // scalar so Chinese or emoji titles never end with a replacement char.
         guard !text.isEmpty, maxBytes > 0 else { return "" }
@@ -302,7 +321,7 @@ struct TransferAttributes: Codable {
             let value = String(word)
             return privateText.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) == nil
         }
-        return String(words.joined(separator: " ").prefix(64))
+        return words.joined(separator: " ")
     }
 }
 

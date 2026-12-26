@@ -773,3 +773,5 @@
 "其他数据" = "Other Data";
 "可用空间减少时，拾流会主动缩减缩略图和日志。清除缓存会保留相册、下载文件、历史、文案和账号。" = "Tide trims thumbnails and logs as space runs low. Clearing caches keeps photos, downloads, history, captions and accounts.";
 "暂时无法读取下载记录，请重试。" = "Downloads are unavailable. Please try again.";
+"重新读取下载记录" = "Reload download records";
+"重新读取历史记录" = "Reload history";

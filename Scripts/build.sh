@@ -34,6 +34,8 @@ swiftc -parse-as-library -swift-version 5 Shared/HistoryArchive.swift Tests/Hist
 check_model build/check-history-archive
 swiftc -parse-as-library -swift-version 5 Shared/DownloadBudget.swift Shared/Ranges.swift Shared/MediaAssembly.swift Tests/MediaAssemblyTest.swift -o build/check-media
 check_model build/check-media
+swiftc -parse-as-library -swift-version 6 -D TIDE_PREVIEW_WORK_TEST Shared/PreviewWorkQueue.swift Tests/PreviewWorkTest.swift -o build/check-preview-work
+check_model build/check-preview-work
 for target in APP SHARE; do
   swiftc -parse-as-library -swift-version 6 -D "MAIN_$target" -D TIDE_SCHEDULE_TEST Shared/StorageMaintenance.swift Shared/TransferStore.swift Shared/TransferInventory.swift App/StorageSchedule.swift Tests/StartupTest.swift -o build/check-startup
   check_model build/check-startup

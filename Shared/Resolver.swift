@@ -684,17 +684,27 @@ enum Resolver {
         post.images = PlatformMedia.unique(post.images)
         return post.hasCaption || !post.images.isEmpty ? post : nil
     }
-    private static func biliPart(_ info: Object, url: URL) -> Object {
-        let part = max(1, Int(url.absoluteString.one(#"[?&]p=(\d+)"#)) ?? 1)
+    private static func biliPart(_ info: Object, url: URL) -> (number: Int, page: Object)? {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        let selected = query?.first { $0.name == "p" }
+        let number = selected == nil ? "1" : selected?.value ?? ""
+        guard number.utf8.allSatisfy({ (48...57).contains($0) }), let part = Int(number), part > 0 else { return nil }
         let pages = info.rows("pages")
-        guard pages.indices.contains(part - 1) else { return [:] }
-        return pages[part - 1]
+        guard !pages.isEmpty else { return part == 1 ? (part, [:]) : nil }
+        if pages.contains(where: { $0.num("page") > 0 }) {
+            return pages.first { $0.num("page") == part }.map { (part, $0) }
+        }
+        guard pages.indices.contains(part - 1) else { return nil }
+        return (part, pages[part - 1])
     }
 
     static func bilibili(_ page:Page) async throws -> Post {
         let web=state(page.body,"__INITIAL_STATE__")
         var video=web.obj("videoData")
-        let number=page.url.absoluteString.one(#"(?i)(BV[a-zA-Z0-9]{10})"#)
+        let pathID=page.url.path.one(#"(?i)(BV[a-zA-Z0-9]{10})"#)
+        let queryID=URLComponents(url:page.url,resolvingAgainstBaseURL:false)?.queryItems?
+            .first(where:{$0.name=="bvid"})?.value?.one(#"(?i)^(BV[a-zA-Z0-9]{10})$"#) ?? ""
+        let number=pathID.isEmpty ? queryID : pathID
         let av=page.url.path.one(#"(?i)/av(\d+)"#)
         let query=number.isEmpty ? "aid="+av : "bvid="+number
         guard !number.isEmpty || !av.isEmpty else {
@@ -705,14 +715,15 @@ enum Resolver {
         if video.isEmpty,let addr=("https://api.bilibili.com/x/web-interface/view?"+query).address {
             video=try await fetch(addr,site:.bili).json.obj("data")
         }
-        let current = biliPart(video, url: page.url)
-        let cid = (current.isEmpty ? video : current).str("cid")
+        guard let (part, current) = biliPart(video, url: page.url) else { throw Problem("无法解析此链接。") }
+        let cid = (current.isEmpty && part == 1 ? video : current).str("cid")
         var play=state(page.body,"__playinfo__").obj("data")
         guard !video.protectedMedia, !current.protectedMedia, !play.protectedMedia, !play.obj("dash").protectedMedia else {
             throw Problem("该视频受 DRM 保护，无法导出。")
         }
         let embeddedCID = play.str("cid").isEmpty ? video.str("cid") : play.str("cid")
-        if !cid.isEmpty && !embeddedCID.isEmpty && cid != embeddedCID { play = [:] }
+        if part > 1 && (cid.isEmpty || embeddedCID.isEmpty) ||
+            (!cid.isEmpty && !embeddedCID.isEmpty && cid != embeddedCID) { play = [:] }
         let loggedIn=HTTPCookieStorage.shared.cookies?.contains(where:{$0.name=="SESSDATA" && $0.domain.hasSuffix("bilibili.com")})==true
         let noTracks=play.obj("dash").rows("video").isEmpty && play.rows("durl").isEmpty
         if !cid.one(#"^([0-9]{1,24})$"#).isEmpty && (loggedIn || noTracks) {
@@ -724,6 +735,7 @@ enum Resolver {
                     guard !alt.protectedMedia, !alt.obj("dash").protectedMedia else {
                         throw Problem("该视频受 DRM 保护，无法导出。")
                     }
+                    if !alt.str("cid").isEmpty && alt.str("cid") != cid { continue }
                     if !alt.obj("dash").rows("video").isEmpty || (noTracks && !alt.rows("durl").isEmpty) {play=alt;break}
                     if !noTracks {break}
                 }
@@ -735,7 +747,9 @@ enum Resolver {
     static func biliPost(url:URL,info:Object,play:Object)->Post {
         var p=Post(source:url,site:.bili,title:info.str("title"),author:info.obj("owner").str("name"),text:info.str("desc"))
         p.avatar=info.obj("owner").str("face").address
-        let current = biliPart(info, url: url)
+        guard let (_, current) = biliPart(info, url: url) else {
+            return Post(source:url,site:.bili,title:"",warning:tr("无法解析此链接。"))
+        }
         let partTitle = current.str("part")
         if info.rows("pages").count > 1, !partTitle.isEmpty, partTitle != p.title {
             p.title = [p.title, partTitle].filter { !$0.isEmpty }.joined(separator: " · ")

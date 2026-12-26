@@ -11,14 +11,40 @@ enum HistoryFavorites {
         "auth_key", "authkey", "deadline", "wssecret", "wstime", "policy", "key-pair-id",
         "xsec_token", "xsec_source", "x-signature", "x-expires"
     ]
+    // One CDN endpoint may serve multiple files. Keep content selectors,
+    // ignoring the choice of mirror, rotating credentials and tracking data.
+    private static let mediaSelectors: Set<String> = [
+        "id", "key", "file", "file_id", "fileid", "item_id", "video_id", "videoid", "vid",
+        "media_id", "image_id", "pic_id", "photo_id", "asset_id", "resource_id", "object_id",
+        "cid", "part", "index", "page", "path", "src", "url", "v"
+    ]
+    static func mediaSelector(_ url: URL) -> String {
+        guard url.query != nil, let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return "" }
+        let keys = items.filter { mediaSelectors.contains($0.name.lowercased()) && $0.value?.isEmpty == false }
+        guard !keys.isEmpty else { return "" }
+        var parts = URLComponents()
+        parts.queryItems = keys.sorted { $0.name < $1.name }
+        return "?" + (parts.percentEncodedQuery ?? "")
+    }
+    // ShareLinks keeps hash-router locations. A normal anchor still
+    // points into the same document and must not create a second entry.
+    static func isRoute(_ fragment: String?) -> Bool {
+        fragment?.hasPrefix("/") == true || fragment?.hasPrefix("!") == true
+    }
+    static func routed(_ url: URL) -> Bool {
+        guard url.fragment != nil else { return false }
+        return isRoute(URLComponents(url: url, resolvingAgainstBaseURL: false)?.fragment)
+    }
     static func key(_ record: HistoryItem) -> String {
-        if let key=record.workKey {return key}
+        record.workKey ?? derivedKey(record, includingRoute: true)
+    }
+    static func derivedKey(_ record: HistoryItem, includingRoute: Bool) -> String {
         // Reuse platform IDs (including Bilibili's part number). Only store a
         // digest, never titles, signed links or account data in preferences.
         let url = record.url
         guard !url.isFileURL, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
         else { return record.hashKey }
-        parts.fragment = nil
+        if !includingRoute || record.site != .web || !isRoute(parts.fragment) { parts.fragment = nil }
         parts.host = parts.host?.lowercased()
         let query = parts.queryItems ?? []
         let opaque = record.site == .web && url.pathExtension.isEmpty && !query.contains {
@@ -46,7 +72,7 @@ enum HistoryFavorites {
 // Independent web clips have separate identities. Renditions of one clip
 // and the two tracks of a Live Photo still describe one logical item.
 extension Resource {
-    func historyKey(site:Site)->String {
+    func historyKey(site:Site, includingSelectors:Bool = true)->String {
         if kind == .video {
             guard let group=videoGroup else{return "video"}
             return "clip:"+Data(SHA256.hash(data:Data(group.utf8)).prefix(16)).base64EncodedString()
@@ -55,7 +81,10 @@ extension Resource {
         let path:String
         if !key.isEmpty {path=key}
         else if site == .web {path=uri?.absoluteString ?? id.uuidString}
-        else {path=uri?.path.trimmingCharacters(in:CharacterSet(charactersIn:"/")) ?? id.uuidString}
+        else if let uri {
+            path=uri.path.trimmingCharacters(in:CharacterSet(charactersIn:"/")) +
+                (includingSelectors ? HistoryFavorites.mediaSelector(uri) : "")
+        } else {path=id.uuidString}
         let kindKey=kind == .live || !motion.isEmpty ? "live:":"photo:"
         return kindKey+Data(SHA256.hash(data:Data(path.utf8)).prefix(16)).base64EncodedString()
     }
@@ -77,7 +106,10 @@ struct DownloadCoverage:Equatable {
 extension Transfer {
     var contentIdentity:String {
         let item=asset
-        let post=HistoryItem(self).id
+        let record=HistoryItem(self)
+        // Match the same normalized work as the batch picker. A host root
+        // may have only a title, and a signed page can rotate its credentials.
+        let post = site == .web && !record.url.isFileURL ? HistoryFavorites.key(record) : record.id
         let sound=item.audio.first?.lastPathComponent ?? ""
         let base=item.urls.first
         var media=item.key.isEmpty ? (base?.path ?? ""):item.key
@@ -86,6 +118,8 @@ extension Transfer {
         } else if site == .web && item.key.isEmpty {
             media=base?.absoluteString ?? ""
             if let stream=item.stream {media+="|"+stream.rendition}
+        } else if item.key.isEmpty, (item.kind == .video || item.codec == nil), let base {
+            media += HistoryFavorites.mediaSelector(base)
         }
         if item.kind != .video,let format=item.codec {
             media=item.historyKey(site:site)+"|\(format)|\(item.w)x\(item.h)"
@@ -161,7 +195,13 @@ struct HistoryItem:Codable,Identifiable {
         }
         return String(decoding: bytes, as: UTF8.self)
     }
-    var snapshotName:String {savedSnapshot ?? hashKey}
+    var snapshotName:String {
+        if let savedSnapshot { return savedSnapshot }
+        if site == .web, HistoryFavorites.routed(url) {
+            return Self.hexDigest("work:" + HistoryFavorites.key(self))
+        }
+        return hashKey
+    }
     private static var details:URL {Space.root.appendingPathComponent("Details",isDirectory:true)}
     var snapshotURL:URL {Self.details.appendingPathComponent(snapshotName+".json")}
     private var hiddenKey:String {"history.hidden.work."+HistoryFavorites.key(self)}
@@ -192,12 +232,22 @@ struct HistoryItem:Codable,Identifiable {
         }
     }
     #endif
+    // Older web snapshots could share a name at a host root or across
+    // hash routes. Never present another work's title, image or caption.
+    func matchesSnapshot(source: URL, site storedSite: Site) -> Bool {
+        guard site == storedSite else { return false }
+        guard site == .web, !url.isFileURL, url != source else { return true }
+        var candidate = self
+        candidate.url = source
+        return HistoryFavorites.key(candidate) == HistoryFavorites.key(self)
+    }
     func readSnapshot()->Post? {
         if let queued=pendingSnapshot() {return queued}
         guard StorageMaintenance.directory(Space.root),
               let data=StorageMaintenance.read(snapshotURL,limit:StorageMaintenance.snapshotLimit),
               let raw=HistoryArchive.load(data) else{return nil}
-        return try? JSONDecoder().decode(Post.self,from:raw)
+        guard let post = try? JSONDecoder().decode(Post.self,from:raw) else { return nil }
+        return matchesSnapshot(source: post.source, site: post.site) ? post : nil
     }
     func snapshot() async -> Post? {
         await Task.detached(priority:.userInitiated) {readSnapshot()}.value
@@ -206,7 +256,8 @@ struct HistoryItem:Codable,Identifiable {
         Data(SHA256.hash(data:Data(url.absoluteString.utf8))).base64EncodedString()
     }
     static func preview(for input:URL) async -> Post? {
-        guard !Task.isCancelled,input.scheme=="https",input.path.count>1 || input.query != nil else{return nil}
+        guard !Task.isCancelled,input.scheme=="https",
+              input.path.count>1 || input.query != nil || HistoryFavorites.routed(input) else{return nil}
         let job=Task.detached(priority:.userInitiated){ ()->Post? in
             let site=Site.detect(input)
             let id=Self.identity(site:site,url:input,title:"")
@@ -626,7 +677,7 @@ struct HistoryItem:Codable,Identifiable {
                             item.savedSnapshot = hexDigest("work:" + key)
                         }
                         if let input = entry.input, input != item.url, input.scheme == "https",
-                           input.path.count > 1 || input.query != nil {
+                           input.path.count > 1 || input.query != nil || HistoryFavorites.routed(input) {
                             item.inputDigest = digest(input)
                         } else { item.inputDigest = prior?.inputDigest }
                         let version = UUID()
@@ -737,10 +788,21 @@ struct HistoryEntry:Identifiable {
     var id:String {HistoryFavorites.key(record)}
     var date:Date {max(record.date,files.first?.created ?? .distantPast)}
     func coverage(keys:Set<String>?=nil)->DownloadCoverage {
-        let delivered=Set(files.filter{$0.phase == .finished}.map{$0.asset.historyKey(site:$0.site)})
         if let expected=keys ?? record.mediaKeys,!expected.isEmpty {
-            return DownloadCoverage(completed:delivered.intersection(expected).count,total:expected.count)
+            var matches=Set<String>()
+            for row in files where row.phase == .finished {
+                let key=row.asset.historyKey(site:row.site)
+                if expected.contains(key) {matches.insert(key)}
+                else if row.site != .web, row.asset.kind != .video, row.asset.key.isEmpty,
+                        (row.asset.photoSource ?? row.asset.urls.first)?.query != nil {
+                    // Older records only stored a path. Never count one item twice.
+                    let legacy=row.asset.historyKey(site:row.site,includingSelectors:false)
+                    if expected.contains(legacy) {matches.insert(legacy)}
+                }
+            }
+            return DownloadCoverage(completed:matches.count,total:expected.count)
         }
+        let delivered=Set(files.filter{$0.phase == .finished}.map{$0.asset.historyKey(site:$0.site)})
         let count=files.compactMap(\.expectedCount).max() ?? 0
         return DownloadCoverage(completed:delivered.count,total:max(count,delivered.count))
     }

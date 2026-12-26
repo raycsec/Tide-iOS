@@ -62,8 +62,8 @@ extension Transfers {
         #else
         t.liveBatch=UUID()
         #endif
-        notices.prepare(&t,replacing:item)
         if t.isStream || t.plan != nil {t.session=Space.own}
+        notices.prepare(&t,replacing:item)
         offer(t,action:.resume)
     }
 
@@ -100,6 +100,9 @@ extension Transfers {
                         sibling?.cancel()
                         latest.companion=nil
                     }else if sibling?.state == .suspended {sibling?.resume()}
+                    if latest.session != Space.own,latest.resultOwnerIsShare == nil {
+                        latest.resultOwnerIsShare = latest.session == Space.shareID
+                    }
                     latest.session=Space.own
                     self.restartTrack(latest)
                 }

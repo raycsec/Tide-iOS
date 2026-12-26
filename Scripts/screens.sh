@@ -247,6 +247,16 @@ if [ "$mode" = "pad" ]; then
   exit 0
 fi
 data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
+# Exercise the production foreground path before any UI fixtures or test
+# records. Photos is pre-granted and the simulator skips the system alert.
+if [ "$mode" = "transport" ]; then
+  rm -f "$data/Documents/empty-launch.txt"
+  xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -EmptyLaunchProbe -autoClip NO -AppleLanguages "(zh-Hans)"
+  for t in $(seq 1 50); do if [ -s "$data/Documents/empty-launch.txt" ]; then break; fi; sleep 1; done
+  cat "$data/Documents/empty-launch.txt" | tee -a out/Build.txt
+  grep -q '^PASS: empty launch' "$data/Documents/empty-launch.txt"
+  xcrun simctl io "$PHONE" screenshot out/EmptyLaunch.png
+fi
 # Run in a fresh foreground app before any other task requests an activity.
 rm -f "$data/Documents/activity-test.txt" "$data/Documents"/Activity{Light,Dark,Island}.png
 xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -TideUITest -ActivityProbe -AppleLanguages "(zh-Hans)"
