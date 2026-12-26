@@ -90,7 +90,7 @@ struct Root:View {
     @AppStorage("activity.cover",store:Space.defaults) private var showActivityCover=true
     @AppStorage("retries",store:Space.defaults) private var retries=2
     @State private var tab=0
-    @State private var history=HistoryItem.load()
+    @State private var historyRevision:UInt=0
     @State private var value=""
     @State private var hint=""
     @State private var parsedInput=ShareLinks()
@@ -119,8 +119,8 @@ struct Root:View {
             }
                 .badge(center.events.summary.activeCount)
             Tab("历史",systemImage:"clock",value:2){
-                Timeline(records:$history,center:center){
-                    history=HistoryItem.load();tab=1
+                Timeline(revision:historyRevision,center:center){
+                    historyRevision &+= 1;tab=1
                 }
             }
             Tab("设置",systemImage:"gearshape",value:3){Settings()}
@@ -129,18 +129,18 @@ struct Root:View {
         .background { ShareSceneReader(identifier:$shareSceneID).frame(width:0,height:0) }
         .onGeometryChange(for:CGFloat.self){$0.size.width} action:{width in windowWidth=width}
         .disabled(!permissionsReady)
-        .sheet(item:$selected,onDismiss:{history=HistoryItem.load()}){post in
+        .sheet(item:$selected,onDismiss:{historyRevision &+= 1}){post in
             NavigationStack {
                 Detail(post:post,center:center,input:selectedInput){ _ in selected=nil;tab=1 }
             }.mediaPage(in:windowWidth)
         }
-        .sheet(item:$review,onDismiss:{history=HistoryItem.load()}){batch in
+        .sheet(item:$review,onDismiss:{historyRevision &+= 1}){batch in
             NavigationStack {
                 BatchReview(session:batch,center:center,close:{review=nil}){_ in review=nil;tab=1}
             }.mediaPage(in:windowWidth)
         }
         .onReceive(NotificationCenter.default.publisher(for:LinkBatchSession.historyUpdated)){_ in
-            if tab==2 {history=HistoryItem.load()}
+            historyRevision &+= 1
         }
         .onOpenURL {url in
             if permissionsReady {route(url)} else {deferredLink=url}
@@ -162,7 +162,7 @@ struct Root:View {
             // A long foreground session can span the retention boundary too.
             while !Task.isCancelled {
                 do {try await Task.sleep(for:.seconds(86400))} catch {return}
-                await DiagnosticLog.maintain()
+                await LocalStorage.maintain()
             }
         }
         .onChange(of:phase,initial:true){_,now in
@@ -171,7 +171,6 @@ struct Root:View {
         .onChange(of:tab){_,current in
             if current != 1 {downloadDestination=nil}
             if current==0 {readPasteboard()}
-            if current==2 {history=HistoryItem.load()}
         }
         .onChange(of:autoClip){_,on in
             lastChange = -1
@@ -200,7 +199,7 @@ struct Root:View {
             if args.contains("-PadHistoryProbe"){
                 let work=SimulatorProbe.mixedExample()
                 HistoryItem.record(work)
-                history=HistoryItem.load()
+                historyRevision &+= 1
                 tab=2
                 return
             }
@@ -235,7 +234,7 @@ struct Root:View {
                 let record=SimulatorProbe.historyExample()
                 HistoryItem.record(record)
                 HistoryItem.setFavorite(HistoryItem(record),favorite:true)
-                history=HistoryItem.load()
+                historyRevision &+= 1
                 tab=2
             }
             else if args.contains("-HistoryProbe") || args.contains("-LongHistoryProbe"){tab=2}
@@ -472,14 +471,14 @@ struct Root:View {
             let ids=latest.packet.selection.map(\.id)
             showDownloads(.init(ids:ids.isEmpty ? nil : ids))
         }
-        history=HistoryItem.load()
+        historyRevision &+= 1
         return true
     }
     private func resumeForeground(){
         WebSessions.shared.begin()
         Task{await DiagnosticLog.maintain()}
         if acceptShareRequests(){return}
-        history=HistoryItem.load()
+        historyRevision &+= 1
         if let url=deferredLink,url.scheme?.lowercased()=="tide",url.host?.lowercased()=="downloads" {
             deferredLink=nil
             route(url)

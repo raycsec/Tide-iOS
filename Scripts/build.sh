@@ -30,6 +30,8 @@ swiftc -parse-as-library -swift-version 5 Shared/CaptionExport.swift Tests/Capti
 check_model build/check-caption
 swiftc -parse-as-library -swift-version 5 Shared/StorageMaintenance.swift Shared/DiagnosticLog.swift Tests/StorageMaintenanceTest.swift -o build/check-storage
 check_model build/check-storage
+swiftc -parse-as-library -swift-version 5 Shared/HistoryArchive.swift Tests/HistoryArchiveTest.swift -o build/check-history-archive
+check_model build/check-history-archive
 swiftc -parse-as-library -swift-version 5 Shared/DownloadBudget.swift Shared/Ranges.swift Shared/MediaAssembly.swift Tests/MediaAssemblyTest.swift -o build/check-media
 check_model build/check-media
 for target in APP SHARE; do

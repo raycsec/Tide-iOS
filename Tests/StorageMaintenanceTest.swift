@@ -82,6 +82,55 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         print("PASS: completed outputs required before abandoned staging cleanup")
         print("PASS: thumbnail age, count, size, replacements, originals, paused parts and account isolation")
     }
+    static func adaptiveThumbnails() throws {
+        typealias Budget = StorageMaintenance.ThumbnailBudget
+        let mib: Int64 = 1 << 20
+        let reserve = 256 * mib
+        func budget(_ room: Int64) -> Budget {
+            Budget(available: reserve + room, reserve: reserve, promised: 0)
+        }
+        let full = budget(8_192 * mib)
+        precondition(full.bytes == 48 * mib && full.count == 1024 && full.writable)
+        precondition(budget(256 * mib).bytes == 8 * mib && budget(256 * mib).count == 170)
+        precondition(budget(64 * mib - 1).bytes == 0 && budget(64 * mib).bytes == 2 * mib)
+        precondition(!budget(96 * mib - 1).writable && budget(96 * mib).writable)
+        let busy = Budget(available: 16 * reserve, reserve: reserve, promised: .max)
+        precondition(!busy.writable && busy.bytes == 0 && busy.count == 0)
+        let unknown = Budget(available: nil, reserve: reserve, promised: 0)
+        precondition(!unknown.writable && unknown.bytes == full.bytes)
+        precondition(!Budget(available: .max, reserve: .max, promised: .max).writable)
+        precondition(!Budget(available: -1, reserve: 0, promised: 0).writable)
+        let root = try folder(Space.folder, "Adaptive")
+        let pending = [UUID(), UUID()]
+        let live = try pending.map { try file(folder(root, $0.uuidString), "thumbnail.png", age: 20 * 86400) }
+        let videos = try live.map { try file($0.deletingLastPathComponent(), "video.mp4") }
+        let photos = try (1...8).map { try file(folder(root), "thumbnail.png", size: 262144, age: Double($0)) }
+        let allocated = try photos[0].resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize
+        let cap = Int64(max(262144, allocated ?? 0)) * 8
+        func trim(_ bytes: Int64, count: Int = 256, all: Bool = false) {
+            StorageMaintenance.trimThumbnails(in: root, all: all, now: now, maxBytes: bytes,
+                                              maxCount: count, keeping: Set(pending))
+        }
+        trim(cap)
+        precondition(photos.allSatisfy(exists), "No eviction at the byte ceiling")
+        let newest = try file(folder(root), "thumbnail.png", size: 262144)
+        trim(cap)
+        precondition(exists(newest) && photos.prefix(5).allSatisfy(exists))
+        precondition(!photos.suffix(3).contains(where: exists), "Expected low watermark after byte overflow")
+        let next = try file(folder(root), "thumbnail.png", size: 262144)
+        trim(cap)
+        precondition(exists(next) && photos.prefix(5).allSatisfy(exists), "Unnecessary repeated eviction")
+        trim(0, count: 0)
+        precondition(!exists(next) && !exists(newest) && !photos.contains(where: exists))
+        let many = try (1...170).map { try file(folder(root), "thumbnail.png", age: Double($0)) }
+        trim(.max, count: 8)
+        precondition(many.prefix(6).allSatisfy(exists) && !many.dropFirst(6).contains(where: exists))
+        trim(0, count: 0, all: true)
+        precondition(!many.contains(where: exists) && live.allSatisfy(exists) && videos.allSatisfy(exists))
+        StorageMaintenance.trimThumbnails(in: root, all: true)
+        precondition(!live.contains(where: exists) && videos.allSatisfy(exists))
+        print("PASS: thumbnail reserve, unknown capacity, count and byte watermarks, protected rows and release")
+    }
     static func publication() throws {
         let root = try folder(Space.folder, "Published")
         let task = try folder(root)
@@ -138,14 +187,21 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         let stale = try file(details, String(repeating: "b", count: 64) + ".json", age: 2 * 86400)
         let recent = try file(details, String(repeating: "e", count: 64) + ".json", age: 10)
         let unknown = try file(details, "user.json", age: 3 * 86400)
-        let lock = NSLock()
-        StorageMaintenance.trimSnapshots(in: details, keeping: [keep.lastPathComponent], lock: lock) { false }
-        precondition(exists(stale))
-        StorageMaintenance.trimSnapshots(in: details, keeping: [keep.lastPathComponent], lock: lock) { true }
-        precondition(lock.try())
-        lock.unlock()
-        precondition(!exists(stale) && [keep, recent, unknown].allSatisfy(exists))
-        print("PASS: index replacement, orphan grace period and retention of valid history")
+        let pending = try file(details, UUID().uuidString + ".pending", age: 3 * 86400)
+        for index in 1...241 {
+            _ = try file(details, String(format: "%064x", index) + ".json", age: 2 * 86400)
+        }
+        var count = 0
+        StorageMaintenance.inspectSnapshots(in: details) { batch in
+            precondition(batch.count <= 240)
+            for entry in batch where entry.file.lastPathComponent != keep.lastPathComponent {
+                count += 1
+                StorageMaintenance.remove(entry.file, ifUnchanged: entry.stamp)
+            }
+        }
+        precondition(count == 243 && !exists(stale) && !exists(pending) &&
+                     [keep, recent, unknown].allSatisfy(exists))
+        print("PASS: bounded snapshot scans, orphan grace period and pending-file ownership")
     }
     static func scratch() throws {
         for name in ["TideMovies", "TidePictures"] {
@@ -302,15 +358,51 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         precondition(after.isEmpty, "Final log cleanup left \(after.count) files")
         print("PASS: oversized and stale logs, package count, rotation, 20 MB total and incomplete-file cleanup")
     }
+    static func adaptiveLogs() async throws {
+        typealias Retention = DiagnosticLog.Retention
+        let mib: Int64 = 1 << 20
+        let normal = Retention(headroom: 256 * mib)
+        let low = Retention(headroom: 64 * mib)
+        let critical = Retention(headroom: 64 * mib - 1)
+        let unknown = Retention(headroom: nil)
+        precondition(normal.writable && normal.bytes == 20_000_000 && normal.days == 7)
+        precondition(low.writable && low.bytes == 8_000_000 && low.days == 3)
+        precondition(!critical.writable && critical.bytes == 2_000_000 && critical.days == 1)
+        precondition(!unknown.writable && unknown.days == 7 && unknown.bytes == normal.bytes)
+        let root = DiagnosticLog.directory
+        let old = try file(root, "app-\(UUID().uuidString).jsonl", age: 4 * 86400)
+        let recent = try file(root, "share-\(UUID().uuidString).jsonl", age: 2 * 86400)
+        await DiagnosticLog.maintain(policy: normal)
+        precondition(exists(old) && exists(recent))
+        await DiagnosticLog.maintain(policy: low)
+        precondition(!exists(old) && exists(recent))
+        await DiagnosticLog.maintain(policy: critical)
+        precondition(!exists(recent))
+        let packages = try (1...9).map { i in
+            try file(root, "share-\(UUID().uuidString).jsonl", size: 950000, age: Double(i))
+        }
+        await DiagnosticLog.maintain(policy: low)
+        precondition(packages.prefix(6).allSatisfy(exists) && !packages.dropFirst(6).contains(where: exists))
+        let next = try file(root, "app-\(UUID().uuidString).jsonl", size: 950000)
+        await DiagnosticLog.maintain(policy: low)
+        precondition(exists(next) && packages.prefix(6).allSatisfy(exists))
+        await DiagnosticLog.maintain(policy: critical)
+        precondition(exists(next) && !packages.contains(where: exists))
+        let cleared = await DiagnosticLog.clear()
+        precondition(cleared)
+        print("PASS: adaptive log age, pressure floors, newest packages and 75 percent low watermark")
+    }
     static func main() async throws {
         try fm.createDirectory(at: Space.folder, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: Space.folder) }
         try thumbnails()
+        try adaptiveThumbnails()
         try publication()
         try history()
         try scratch()
         try retiredStreams()
         try links()
         try await logs()
+        try await adaptiveLogs()
     }
 }

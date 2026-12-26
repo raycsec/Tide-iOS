@@ -221,7 +221,7 @@ struct BatchBoard {
     private var serial=UUID()
     private var worker:Task<Void,Never>?
     private var started=Date()
-    static let historyUpdated=Notification.Name("TideBatchHistoryUpdated")
+    static let historyUpdated=HistoryItem.historyUpdated
 
     init(_ links:ShareLinks,origin:String) {
         self.input=links;self.origin=origin;self.board=BatchBoard(links)

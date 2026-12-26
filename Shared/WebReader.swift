@@ -15,6 +15,7 @@ enum RenderedMedia {
         var alternatives:[String]?
         var caption: String?
         var captionLimited: Bool?
+        var captionDocument: String?
     }
     static let script = #"""
     (() => {
@@ -48,6 +49,37 @@ enum RenderedMedia {
         seen.add(url);
         push(JSON.stringify({url,kind,...extra}));
       }
+      // Choose one primary document only. A feed, iframe or second story
+      // cannot provide the continuation of the selected article.
+      let article=null, ambiguous=false;
+      function readCaption(root) {
+        const parts=[], lines=document.createTreeWalker(root,NodeFilter.SHOW_ELEMENT);
+        let count=0, clipped=false;
+        for (let i=0; i<2048; ++i) {
+          const line=lines.nextNode();
+          if (!line) break;
+          if (i===2047) {
+            if (line.firstElementChild) clipped=true;
+            for (let node=line; node && node!==root && !clipped; node=node.parentElement) {
+              if (node.nextElementSibling) clipped=true;
+            }
+          }
+          if (!['p','blockquote','h2','h3'].includes(line.localName) ||
+              line.closest('form,nav,aside,button,footer,[hidden],[aria-hidden="true"],[contenteditable]') ||
+              line.parentElement?.closest('blockquote,p,h2,h3')) continue;
+          const raw=line.innerText || '', sep=parts.length?1:0, room=49152-count-sep;
+          if (!raw) continue;
+          if (room<=0) {clipped=true;break}
+          const text=raw.slice(0,room).replace(/[\uD800-\uDBFF]$/,'').replace(/[\uD800-\uDFFF]/gu,'\uFFFD').trim();
+          if (text) {parts.push(text);count+=text.length+sep}
+          if (raw.length>room) {clipped=true;break}
+        }
+        if (parts.length) {
+          seen.add('caption');
+          const captionDocument=(document.URL||'').slice(0,8193);
+          push(JSON.stringify({kind:'caption',url:'caption',captionDocument,captionLimited:clipped,caption:parts.join('\n')}));
+        } else if (clipped) budget.clipped=true;
+      }
       function visit(root,doc,depth) {
         if (!root || depth>7 || visited.has(root) || visited.size>=64) return;
         visited.add(root);
@@ -57,26 +89,11 @@ enum RenderedMedia {
         while ((el=cursor.nextNode())) {
           if (++nodes>32768 || exhausted()) {budget.clipped=true;return}
           const tag=el.localName, attr=k=>el.getAttribute(k);
-          if (doc===document && !seen.has('caption') && (tag==='article' || attr('itemprop')==='articleBody')) {
-            const parts=[];
-            let count=0, clipped=false;
-            const lines=doc.createTreeWalker(el,NodeFilter.SHOW_ELEMENT);
-            for (let i=0; i<2048; ++i) {
-              const line=lines.nextNode();
-              if (!line) break;
-              if (count>=49152) { clipped=true; break }
-              if (i===2047) clipped=true;
-              if (!['p','blockquote','h2','h3'].includes(line.localName) ||
-                  line.closest('form,nav,aside,button,footer,[hidden],[aria-hidden="true"],[contenteditable]')) continue;
-              const raw=line.innerText || '', room=49152-count;
-              if (raw.length>room) clipped=true;
-              const text=raw.slice(0,room).replace(/[\uD800-\uDBFF]$/,'').trim();
-              if (text) {parts.push(text);count+=text.length}
-            }
-            if (parts.length) {
-              seen.add('caption');
-              push(JSON.stringify({kind:'caption',url:'caption',captionLimited:clipped,caption:parts.join('\n')}));
-            }
+          if (root===document && !seen.has('caption') &&
+              (tag==='article' || attr('itemprop')==='articleBody')) {
+            if (!article) article=el;
+            else if (tag!=='article' && article.localName==='article' && article.contains(el)) article=el;
+            else ambiguous=true;
           }
           if (tag==='img') {
             let list=[], scans=0;
@@ -145,6 +162,7 @@ enum RenderedMedia {
         }
       }
       visit(document,document,0);
+      if (article && !ambiguous && nodes<=32768 && !exhausted()) readCaption(article);
       if (budget.clipped && !seen.has('limit')) {
         seen.add('limit');
         out.push(JSON.stringify({kind:'limit',url:'limit'}));
@@ -154,6 +172,39 @@ enum RenderedMedia {
       return globalThis.__tidePages.pop() || ""
     })()
     """#
+    // Only metadata excerpts or explicitly truncated captions are candidates.
+    // Complete source text and short or title-only matches are authoritative.
+    private static func continuation(_ item: Item, of catalog: WebCatalog) -> PageText.Body? {
+        let prior = catalog.post
+        guard let raw = item.caption, !raw.isEmpty, item.captionDocument == prior.source.absoluteString else { return nil }
+        let body = PageText.Body(raw, limited: item.captionLimited == true)
+        guard !prior.text.isEmpty else { return body }
+        guard prior.site == .web, prior.captionLimited == true || catalog.info.captionIsExcerpt else { return nil }
+        func normalized(_ value: String) -> String {
+            var out = "", space = false
+            out.reserveCapacity(value.utf8.count)
+            for scalar in value.unicodeScalars {
+                if scalar.properties.isWhitespace { space = !out.isEmpty; continue }
+                if space { out.append(" "); space = false }
+                out.unicodeScalars.append(scalar)
+            }
+            return out
+        }
+        var prefix = normalized(prior.text)
+        if catalog.info.captionIsExcerpt {
+            if prefix.hasSuffix("…") { prefix.removeLast() }
+            else if prefix.hasSuffix("...") { prefix.removeLast(3) }
+            prefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let title = prior.generatedTitle == true ? "" : normalized(prior.title)
+        let evidence = prefix.dropFirst(!title.isEmpty && prefix.hasPrefix(title) ? title.count : 0)
+        guard evidence.unicodeScalars.lazy.filter({ CharacterSet.alphanumerics.contains($0) }).prefix(12).count == 12 else { return nil }
+        let next = normalized(body.text)
+        guard next.hasPrefix(prefix),
+              next.dropFirst(prefix.count).unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { return nil }
+        return body
+    }
+
     static func merge(_ items:[Item],into post:Post)async throws->Post {
         var c=WebCatalog(post,scope:.dynamic)
         c.info.dynamic=true
@@ -162,8 +213,9 @@ enum RenderedMedia {
             try Task.checkCancellation()
             if item.kind == "limit" { c.info.omitted += 1; continue }
             if item.kind == "caption" {
-                if c.post.text.isEmpty, let caption = item.caption {
-                    c.post.replaceCaption(.init(caption, limited: item.captionLimited == true))
+                if let body = continuation(item, of: c) {
+                    c.post.replaceCaption(body)
+                    c.info.captionIsExcerpt = false
                 }
                 continue
             }

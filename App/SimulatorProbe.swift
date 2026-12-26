@@ -148,7 +148,8 @@ import WebKit
         let queue=Transfers.shared
         let args=ProcessInfo.processInfo.arguments
         let cleanProbe=args.contains("-TideUITest") && args.contains("-URLProbe")
-            && queue.rows.isEmpty && HistoryItem.load().isEmpty
+            && queue.rows.isEmpty
+            && (try? HistoryItem.page(before:nil,limit:1,favoritesOnly:false,search:"",excluding:[]).isEmpty)==true
         var diagnosticFiles:(Transfer,Transfer)?
         let ids=queue.enqueue([request],post:Post(source:remote,site:.web,title:"图像下载测试"),album:false,retries:1)
         var lines=[String]()
@@ -265,20 +266,20 @@ import WebKit
             let short=URL(string:"https://xhslink.cn/o/TestAa19")!
             let other=URL(string:"https://xhslink.cn/o/Testaa19")!
             let coverRecord=HistoryItem(sample)
-            let coverFile=coverRecord.snapshotURL
             let (cover,hit)=await HistoryItem.withPendingSnapshots {
                 HistoryItem.record(sample,input:short)
                 let pending=await HistoryCoverStore.shared.read(coverRecord)
                 return (pending,await HistoryItem.preview(for:short))
             }
-            let simulated=HistoryItem.load()
+            let simulated=try persistedHistory()
+            let stored=try checkedHistoryPage(simulated,record:coverRecord,input:short)
             if let hit,hit.id==sample.id,
-               await HistoryItem.preview(for:other)==nil,
-               let index=try? Data(contentsOf:HistoryItem.path),
-               index.range(of:Data("TestAa19".utf8))==nil {
+               await HistoryItem.preview(for:other)==nil {
                 lines.append("PASS: instant history by case-sensitive share link, no raw short link in index")
+                lines.append("PASS: SQLite history page, cursor and excluded work agree with persisted order")
             }else{lines.append("FAIL: share link lookup") }
             await HistoryItem.waitForSnapshots()
+            let coverFile=stored.snapshotURL
             let warmCover=await HistoryCoverStore.shared.read(coverFile)
             if let cover,cover.item==sample.images.first,cover.item != nil {
                 lines.append("PASS: history row displays the latest pending cover before disk write")
@@ -298,7 +299,8 @@ import WebKit
             if retained && !FileManager.default.fileExists(atPath:temp.path) {
                 lines.append("PASS: active movie preview retained until release")
             }
-            if !simulated.isEmpty && simulated.map(\.id)==HistoryItem.load().map(\.id)
+            let restoredIndex=try persistedHistory()
+            if !simulated.works.isEmpty && simulated==restoredIndex
                 && FileManager.default.fileExists(atPath:item.primary.path)
                 && FileManager.default.fileExists(atPath:movieRecord.primary.path)
                 && !FileManager.default.fileExists(atPath:movieRecord.file("thumbnail.png").path){
@@ -322,10 +324,78 @@ import WebKit
         try? (lines.joined(separator:"\n")+"\n").write(to:URL.documentsDirectory.appendingPathComponent("res.txt"),atomically:true,encoding:.utf8)
     }
 
+    private struct HistoryState: Equatable {
+        struct Work: Equatable {
+            let key:String
+            let updated:Double
+            let fields:[String]
+            let alias:String?
+            let payload:Data
+        }
+        var works=[Work]()
+        var favorites=[String]()
+        var hidden=[String:Double]()
+        var extras=[String:[String]]()
+    }
+
+    // A fresh connection sees committed WAL rows. Physical database bytes
+    // can change during checkpointing even when every logical row is intact.
+    private static func persistedHistory()throws->HistoryState {
+        let db=try HistorySQLite(HistoryItem.path,create:false)
+        return try db.transaction(write:false) {
+            var state=HistoryState()
+            try db.rows("""
+                SELECT key,updated,title,site,source,identity,snapshot,version,alias IS NULL,alias,payload
+                FROM works ORDER BY updated DESC,key DESC
+                """) { row in
+                let fields=try (Int32(2)...7).map{try row.text($0)}
+                let alias=try row.int(8)==1 ? nil:row.text(9)
+                state.works.append(try .init(key:row.text(0),updated:row.real(1),fields:fields,
+                                             alias:alias,payload:row.data(10)))
+                return true
+            }
+            try db.rows("SELECT key FROM favorites ORDER BY key") { row in
+                state.favorites.append(try row.text(0));return true
+            }
+            try db.rows("SELECT key,until FROM hidden") { row in
+                state.hidden[try row.text(0)]=try row.real(1);return true
+            }
+            try db.rows("SELECT key,name FROM extra_files ORDER BY key,name") { row in
+                state.extras[try row.text(0),default:[]].append(try row.text(1));return true
+            }
+            return state
+        }
+    }
+
+    private static func checkedHistoryPage(_ state:HistoryState,record:HistoryItem,input:URL)throws->HistoryItem {
+        let key=HistoryFavorites.key(record),token=input.lastPathComponent
+        // Independent SHA-256 / Base64 test vector for the case-sensitive
+        // TestAa19 URL above. A missing alias must also fail the privacy test.
+        let digest="nH4Cygjte9fO4Vugxt3BWZ/v9H2a4nYe8PbpTCLsFKM="
+        guard state.works.first?.key==key,state.works.first?.alias==digest else{
+            throw Problem("Missing committed short-link digest")
+        }
+        for row in state.works {
+            let strings=[row.key,row.alias ?? ""]+row.fields
+            guard !strings.contains(where:{$0.contains(token)}),row.payload.range(of:Data(token.utf8))==nil
+            else{throw Problem("Raw short link in persisted history")}
+        }
+        let first=try HistoryItem.page(before:nil,limit:1,favoritesOnly:false,search:"",excluding:[])
+        guard first.count==1,let item=first.first,item.id==record.id,HistoryFavorites.key(item)==key
+        else{throw Problem("First history page differs from SQLite")}
+        let next=try HistoryItem.page(before:item,limit:1,favoritesOnly:false,search:"",excluding:[])
+        let skipped=try HistoryItem.page(before:nil,limit:1,favoritesOnly:false,search:"",excluding:[key])
+        let expected=state.works.dropFirst().prefix(1).map(\.key)
+        guard next.map(HistoryFavorites.key)==expected,skipped.map(HistoryFavorites.key)==expected
+        else{throw Problem("History cursor repeated or skipped a row")}
+        return item
+    }
+
     private static func diagnosticFixture(live:Transfer,movie:Transfer)async throws->String {
         // Only the fresh simulator fixture reaches this helper. Keep an exact
         // snapshot of generated media and records across the cache purge.
-        let originals=[HistoryItem.path,live.file("task.json"),movie.file("task.json"),
+        let history=try persistedHistory()
+        let originals=[live.file("task.json"),movie.file("task.json"),
                        live.primary,live.secondary,live.resultURL,live.file("paired.mov"),movie.resultURL]
         let before=try originals.map{try Data(contentsOf:$0)}
         let enabled=DiagnosticLog.isEnabled
@@ -427,7 +497,9 @@ import WebKit
         await LocalStorage.clear()
         let after=await DiagnosticLog.packages()
         let preserved=try originals.map{try Data(contentsOf:$0)}
-        guard after.isEmpty,before==preserved else {throw Problem("Cache cleanup left logs or changed downloads or history")}
+        let restored=try persistedHistory()
+        guard after.isEmpty,before==preserved,!history.works.isEmpty,history==restored
+        else {throw Problem("Cache cleanup left logs or changed downloads or history")}
         return "PASS: diagnostic log records, opt-out, package deletion, redacted TXT in ZIP and cache cleanup preserving history and media\nPASS: cross-package trace lookup, NSError causes, HTTP 200 API rejection and credential redaction\nPASS: HTTP 200 to HTML error landing, platform code and allowlisted hint without redirect tokens\nPASS: task collision filter and redacted synthetic memory exception archive"
     }
     private static func firstByteFixture()throws->String {

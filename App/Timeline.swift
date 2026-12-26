@@ -2,40 +2,35 @@ import SwiftUI
 import QuickLook
 
 struct Timeline:View {
-    @Binding var records:[HistoryItem]
+    let revision:UInt
     let center:Transfers
     let onSubmit:()->Void
-    @State private var groups:[HistoryListing]=[]
-    @State private var favorites=Set<String>()
+    @State private var feed=HistoryFeed()
     @State private var filter=HistoryFilter()
-    @State private var refreshTask:Task<Void,Never>?
-    @State private var projection=TransferProjection()
-    @State private var loaded=false
-    @State private var storageFailure=false
     @State private var search=""
     @State private var depth=ListDepth()
-    @State private var selection:HistoryEntry.ID?
+    @Environment(\.locale) private var locale
+    private var selection:HistoryEntry.ID? {
+        get {feed.selection}
+        nonmutating set {feed.selection=newValue}
+    }
+    private var query:HistoryQuery {
+        let version=HistoryVersion(revision:revision,finished:center.events.summary.finishedRevision,locale:locale.identifier)
+        return HistoryQuery(version:version,filter:filter,search:search)
+    }
     @State private var columns:NavigationSplitViewVisibility = .all
     @Environment(\.horizontalSizeClass) private var horizontalSize
     private var split:Bool {horizontalSize == .regular && UIDevice.current.userInterfaceIdiom == .pad}
     private var path:Binding<[HistoryEntry.ID]> {
         Binding(get:{selection.map{[$0]} ?? []},set:{selection=$0.last})
     }
-    private var visible:[HistoryListing] {
-        groups.filter{item in
-            let record=item.entry.record
-            guard filter.matches(item.coverage,favorite:favorites.contains(item.favoriteKey)) else{return false}
-            return search.isEmpty || record.title.localizedCaseInsensitiveContains(search) || record.site.label.localizedCaseInsensitiveContains(search)
-        }
-    }
-    private func refresh(){
-        refreshTask?.cancel()
-        var items=records
+    private func show(){
+        var fixture:[HistoryItem]?
         #if DEBUG && targetEnvironment(simulator)
         let args=ProcessInfo.processInfo.arguments
         if args.contains("-TideUITest") && args.contains("-LongHistoryProbe"){
             let sample=SimulatorProbe.example()
-            items=(1...84).map{index in
+            fixture=(1...84).map{index in
                 var row=HistoryItem(sample)
                 row.site = .web
                 row.url=URL(string:"https://example.org/items/"+String(index))!
@@ -45,44 +40,23 @@ struct Timeline:View {
             }
         }
         #endif
-        let snapshot=items
-        refreshTask=Task {
-            guard let result=await projection.build(from:center,including:{$0.phase == .finished},using:{
-                HistoryListing.build(records:snapshot,transfers:$0)
-            }) else{return}
-            groups=result
-            loaded=true
-            validateSelection()
-        }
-    }
-    private func validateSelection(){
-        if let selection,!visible.contains(where:{$0.id==selection}) {self.selection=nil}
-    }
-    private func reload(){
-        favorites=HistoryFavorites.load()
-        records=HistoryItem.load()
-        refresh()
+        feed.show(center,query:query,fixture:fixture)
     }
     private func remove(_ item:HistoryListing){
         RequestTrace.action("history.remove",values:TracePrivacy.endpoint(item.entry.record.url))
-        guard HistoryItem.remove(item.entry.record) else{storageFailure=true;return}
-        if selection==item.id {selection=nil}
-        groups.removeAll{$0.id==item.id}
-        reload()
+        feed.remove(item)
     }
     private func favoriteButton(_ item:HistoryListing)->some View {
-        let marked=favorites.contains(item.favoriteKey)
+        let marked=feed.favorites.contains(item.favoriteKey)
         return Button {
             RequestTrace.action(marked ? "history.unfavorite":"history.favorite",values:TracePrivacy.endpoint(item.entry.record.url))
-            guard HistoryItem.setFavorite(item.entry.record,favorite:!marked) else{storageFailure=true;return}
-            reload()
-            validateSelection()
+            feed.toggleFavorite(item)
         } label:{
             Label(tr(marked ? "取消收藏":"收藏"),systemImage:marked ? "star.slash":"star")
         }
     }
     @ViewBuilder private func details(_ id:HistoryEntry.ID?)->some View {
-        if let id,let item=groups.first(where:{$0.id==id}) {
+        if let id,let item=feed.selected,item.id==id {
             HistoryDetail(entry:item.entry,center:center,onSubmit:{
                 selection=nil
                 onSubmit()
@@ -109,25 +83,21 @@ struct Timeline:View {
     var body:some View {
         navigation
         .tabRoot(selection==nil)
-        .alert("写入失败，请检查剩余空间。",isPresented:$storageFailure){}
-        .onAppear{reload()}
-        .onDisappear{refreshTask?.cancel()}
-        .onChange(of:center.events.summary.finishedRevision){_,_ in refresh()}
-        .onChange(of:records.map(\.date)){_,_ in refresh()}
-        .onChange(of:search){_,_ in validateSelection()}
-        .onChange(of:filter){_,_ in validateSelection()}
+        .onAppear{show()}
+        .onDisappear{feed.hide()}
+        .onChange(of:query){_,next in feed.update(next)}
         .onChange(of:selection){_,id in if id==nil {columns = .all}}
         #if DEBUG && targetEnvironment(simulator)
-        .task(id:groups.first?.id) {
+        .task(id:feed.entries.first?.id) {
             let args=ProcessInfo.processInfo.arguments
-            guard !groups.isEmpty,args.contains("-TideUITest") else{return}
+            guard !feed.entries.isEmpty,args.contains("-TideUITest") else{return}
             if args.contains("-FavoritesProbe") {filter.favoritesOnly=true}
             else if args.contains("-PadHistoryProbe") {
-                selection=groups.first?.id
+                selection=feed.entries.first?.id
             }else if args.contains("-DetailProbe") {
                 try? await Task.sleep(for:.milliseconds(450))
                 guard !Task.isCancelled else{return}
-                selection=groups.first(where:{$0.entry.files.count>1})?.id ?? groups.first?.id
+                selection=feed.entries.first(where:{$0.entry.files.count>1})?.id ?? feed.entries.first?.id
                 if await SimulatorProbe.awaitSignal("historyBack") {selection=nil}
             }
         }
@@ -158,12 +128,13 @@ struct Timeline:View {
         }.font(.subheadline.weight(.medium)).foregroundStyle(Color.tide)
     }
     private var sidebar:some View {
-        let entries=visible
-        return List(selection:split ? $selection:nil) {
+        let entries=feed.entries
+        let chosen=Binding<HistoryEntry.ID?>(get:{selection},set:{selection=$0})
+        return List(selection:split ? chosen:nil) {
             if filter.active {Section{activeFilter}}
             ForEach(entries.enumerated(),id:\.element.id){offset,item in
                 Section {
-                    NavigationLink(value:item.id) {HistoryRow(item:item,favorite:favorites.contains(item.favoriteKey))}
+                    NavigationLink(value:item.id) {HistoryRow(item:item,favorite:feed.favorites.contains(item.favoriteKey))}
                         .observeDepth(depth,id:item.id,offset:offset)
                         .swipeActions(edge:.leading,allowsFullSwipe:true){
                             favoriteButton(item).tint(.orange)
@@ -178,7 +149,13 @@ struct Timeline:View {
                             }
                             Button("删除记录",systemImage:"trash",role:.destructive){remove(item)}
                         }
+                        .disabled(feed.writing.contains(item.id))
                 }
+            }
+            if feed.hasMore && !feed.failed {
+                ProgressView().frame(maxWidth:.infinity)
+                    .id(entries.last?.id)
+                    .onAppear{feed.more()}
             }
         }
         .jumpToTop(depth,first:entries.first?.id,last:entries.last?.id,count:entries.count)
@@ -187,19 +164,51 @@ struct Timeline:View {
         .searchable(text:$search,prompt:"搜索标题或平台")
         .overlay{
             Group {
-                if !loaded {ProgressView()}
-                else if groups.isEmpty {ContentUnavailableView("暂无记录",systemImage:"clock")}
-                else if entries.isEmpty {
-                    if !search.isEmpty {ContentUnavailableView.search(text:search)}
-                    else if filter.favoritesOnly && !groups.contains(where:{favorites.contains($0.favoriteKey)}) {
+                if !feed.failed && entries.isEmpty {
+                    if !feed.loaded || feed.loading {ProgressView()}
+                    else if !search.isEmpty {ContentUnavailableView.search(text:search)}
+                    else if filter.favoritesOnly && feed.favorites.isEmpty {
                         ContentUnavailableView("暂无收藏",systemImage:"star",description:Text("向右滑动作品即可收藏。"))
-                    }else{
+                    }else if filter.active {
                         ContentUnavailableView("没有符合筛选条件的作品",systemImage:"line.3.horizontal.decrease.circle")
-                    }
+                    }else{ContentUnavailableView("暂无记录",systemImage:"clock")}
                 }
             }.padding(.top,filter.active ? 58:0).allowsHitTesting(false)
         }
-        .refreshable{reload();await refreshTask?.value}
+        .safeAreaInset(edge:.top,spacing:0){
+            VStack(spacing:0){
+                if !feed.failed {HistoryNoticeBanner()}
+                if feed.failed {
+                    HStack(spacing:8){
+                        Label("无法读取历史记录，请重试。",systemImage:"exclamationmark.triangle")
+                            .font(.footnote).fixedSize(horizontal:false,vertical:true)
+                        Spacer(minLength:0)
+                        Button("重试"){feed.retry()}.frame(minHeight:44)
+                    }.padding(.horizontal).background(.bar)
+                }
+            }
+        }
+        .refreshable{await feed.refresh()}
+    }
+}
+private struct HistoryNoticeBanner:View {
+    @AppStorage(HistoryNotice.key,store:Space.defaults) private var code=""
+    var body:some View {
+        if let notice=HistoryNotice(rawValue:code) {
+            HStack(alignment:.center,spacing:8) {
+                Label(tr(notice.message),systemImage:"exclamationmark.triangle")
+                    .font(.footnote).fixedSize(horizontal:false,vertical:true)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                    .accessibilityIdentifier("history.saveNotice")
+                Button {HistoryNotice.dismiss(notice)} label:{
+                    Image(systemName:"xmark.circle.fill").frame(width:44,height:44)
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .accessibilityLabel("关闭").accessibilityIdentifier("history.dismissNotice")
+            }
+            .padding(.leading,16).padding(.trailing,4).padding(.vertical,4)
+            .background(.bar)
+        }
     }
 }
 private struct DownloadBadge:View {
@@ -278,7 +287,7 @@ private struct HistoryRow:View {
                     HStack(spacing:4) {
                         Text(entry.record.site.label).fixedSize()
                         Spacer(minLength:2)
-                        Text(entry.date,format:.dateTime.month(.twoDigits).day(.twoDigits)).fixedSize()
+                        Text(item.sortDate,format:.dateTime.month(.twoDigits).day(.twoDigits)).fixedSize()
                     }
                     Text(entry.record.site.label).lineLimit(1)
                 }.font(.caption).foregroundStyle(.secondary)
@@ -397,7 +406,7 @@ struct HistoryDetail:View {
                 error=tr("刷新失败，已保留上次结果。");return
             }
             stored=result
-            record.updateSnapshot(result)
+            await record.updateSnapshotAsync(result)
         }catch let failure{
             if !Task.isCancelled {error=stored==nil ? failure.localizedDescription:tr("刷新失败，已保留上次结果。")}
         }

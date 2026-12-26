@@ -214,7 +214,8 @@ struct Detail:View {
         }
         updated=value
         onRefresh?(value)
-        (history?.record ?? HistoryItem(value)).updateSnapshot(value)
+        let matchingRecord = history?.record ?? HistoryItem(value)
+        Task { await matchingRecord.updateSnapshotAsync(value) }
     }
     var body:some View {
         GeometryReader {viewport in content(in:viewport)}
@@ -277,9 +278,9 @@ struct Detail:View {
             guard !ready else{return};ready=true
             if history==nil {
                 #if DEBUG && targetEnvironment(simulator)
-                if !ProcessInfo.processInfo.arguments.contains("-TideUITest"){HistoryItem.record(post,input:input)}
+                if !ProcessInfo.processInfo.arguments.contains("-TideUITest"){HistoryItem.enqueue(post,input:input)}
                 #else
-                HistoryItem.record(post,input:input)
+                HistoryItem.enqueue(post,input:input)
                 #endif
             }
             withText=Space.defaults.bool(forKey:"copy") && hasCaption && hasMedia

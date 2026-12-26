@@ -605,7 +605,7 @@
 "操作" = "Action";
 "收到响应" = "Response received";
 "数据校验失败" = "Validation failed";
-"本机保留 7 天，最多 20 MB。分享前请检查请求、操作和系统报告。" = "Kept locally for 7 days, up to 20 MB. Review requests, actions and system reports before sharing.";
+"本机最多保留 7 天、20 MB，空间不足时会提前清理。分享前请检查请求、操作和系统报告。" = "Logs stay on this device for up to 7 days or 20 MB. They may be cleared sooner when storage is low. Review requests, actions and system reports before sharing.";
 "正在查看所有日志包中的关联事件。" = "Showing related events from all log packages.";
 "点按事件查看原始字段。ZIP 含 TXT、JSONL 和可用的系统报告。" = "Tap an event for its fields. ZIP includes TXT, JSONL and available system reports.";
 "磁盘写入异常" = "Disk write exception";
@@ -759,3 +759,16 @@
 "允许通知后，每批只在完成或出错时提醒一次。" = "With notifications enabled, each batch sends one alert when it finishes or reports an error.";
 "部分文案" = "Partial text";
 "正文过长，仅显示和导出已解析的部分。" = "This post is too long. Only the text shown here will be exported.";
+"历史写入达到安全上限，请稍后重试或分批处理。" = "History reached its write limit. Try again later or use smaller batches.";
+"历史记录未能更新，请稍后重试。" = "History couldn’t be updated. Try again later.";
+"收藏更改未能保存，请重试。" = "Changes to favorites couldn’t be saved. Try again.";
+"作品详情未能保存，下次打开时可能需要重新解析。" = "Item details couldn’t be saved. You may need to reload them next time.";
+"暂时无法读取历史记录，请稍后重试。" = "History is temporarily unavailable. Try again later.";
+"历史更改未能保存，请检查设备剩余空间。" = "History changes couldn’t be saved. Check the available storage on your device.";
+"无法读取历史记录，请重试。" = "Couldn’t read history. Try again.";
+"记录与收藏" = "History and Favorites";
+"离线详情与文案" = "Offline Details and Captions";
+"旧版历史文件" = "Previous History File";
+"旧版文件迁移成功满 7 天后，校验通过才会自动回收。" = "Seven days after migration, Tide verifies the new history before removing the previous file.";
+"其他数据" = "Other Data";
+"可用空间减少时，拾流会主动缩减缩略图和日志。清除缓存会保留相册、下载文件、历史、文案和账号。" = "Tide trims thumbnails and logs as space runs low. Clearing caches keeps photos, downloads, history, captions and accounts.";

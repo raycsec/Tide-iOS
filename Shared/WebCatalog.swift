@@ -32,6 +32,9 @@ struct WebSummary:Codable,Sendable {
     // Only valid for this scan. A new resolve can pick up a repaired link.
     // Omit failures and protected addresses from snapshots and intent output.
     var rejected=Set<URL>()
+    // A metadata excerpt may be extended by the same document during this scan.
+    // Do not infer this from the length of a saved or structured article.
+    var captionIsExcerpt = false
     var supplementalBytes = 0
     var manifestReads = 0
     var fetched = Set<URL>()

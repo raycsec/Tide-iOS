@@ -44,7 +44,7 @@ enum IntentResolver {
         try Task.checkCancellation()
         // A text-only preview can omit deferred media and must not replace
         // a previously saved full gallery in the user's history.
-        if !captionOnly {await MainActor.run {HistoryItem.record(post,input:url)}}
+        if !captionOnly {await HistoryItem.recordAsync(post,input:url)}
         return post
     }
 }

@@ -1,0 +1,448 @@
+import Foundation
+
+/// One database for the app and share extension. The caller serializes the
+/// connection in this process. SQLite arbitrates read/write transactions
+/// across processes. Heavy work (JSON archives and media) stays outside SQL.
+final class HistoryDatabase {
+    typealias SQL = HistorySQLite
+    typealias Value = SQL.Value
+    typealias Failure = SQL.Failure
+    typealias Stamp = StorageMaintenance.Stamp
+
+    let sql: SQL
+    private let fileNumber: UInt64?
+    private let identifier: String
+    private static var marker: URL { Space.root.appendingPathComponent("history.ready") }
+    private static var journal: URL { Space.root.appendingPathComponent("history.sqlite-wal") }
+    private static let mib: Int64 = 1 << 20
+    private static let schema = """
+        CREATE TABLE meta(id TEXT NOT NULL PRIMARY KEY, firstOpen REAL NOT NULL,
+                          oldSize INTEGER, oldDate REAL, oldNumber TEXT);
+        CREATE TABLE works(
+            key TEXT NOT NULL PRIMARY KEY, updated REAL NOT NULL, title TEXT NOT NULL,
+            site TEXT NOT NULL, source TEXT NOT NULL, alias TEXT, identity TEXT NOT NULL,
+            snapshot TEXT NOT NULL, version TEXT NOT NULL, payload BLOB NOT NULL
+        );
+        CREATE INDEX recent ON works(updated DESC,key DESC);
+        CREATE INDEX original ON works(source);
+        CREATE INDEX short_link ON works(alias) WHERE alias IS NOT NULL;
+        CREATE INDEX same_id ON works(identity);
+        CREATE INDEX cover ON works(snapshot);
+        CREATE TABLE extra_files(key TEXT NOT NULL REFERENCES works(key) ON DELETE CASCADE,
+                                  name TEXT NOT NULL, PRIMARY KEY(key,name)) WITHOUT ROWID;
+        CREATE INDEX extras ON extra_files(name);
+        CREATE TABLE favorites(key TEXT NOT NULL PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE hidden(key TEXT NOT NULL PRIMARY KEY, until REAL NOT NULL) WITHOUT ROWID;
+        PRAGMA user_version=1;
+        """
+
+    /// Missing, unavailable and malformed files have different meanings.
+    /// Never create a second empty library over unreadable data.
+    private static func checkedFile(_ file: URL) throws -> Stamp? {
+        if let stamp = Stamp(file) { return stamp }
+        do { _ = try FileManager.default.attributesOfItem(atPath: file.path); throw Failure.invalid }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        catch CocoaError.fileNoSuchFile { return nil }
+    }
+
+    init() throws {
+        guard StorageMaintenance.directory(Space.root) else { throw Failure.invalid }
+        let file = HistoryItem.path
+        let stamp = try Self.checkedFile(file)
+        let marker = try Self.checkedFile(Self.marker)
+        if marker != nil && (stamp?.bytes ?? 0) < 512 { throw Failure.invalid }
+        if stamp == nil {
+            guard DownloadBudget.permitsWrite(256 * 1024, at: Space.root),
+                  try Self.checkedFile(Self.journal) == nil,
+                  try Self.checkedFile(Space.root.appendingPathComponent("history.sqlite-shm")) == nil
+            else { throw Failure.space }
+        }
+        let db = try SQL(file, create: stamp == nil)
+        let version = try db.int("PRAGMA user_version")
+        guard version == 1 || (version == 0 && marker == nil) else { throw Failure.invalid }
+        if version == 0 {
+            guard try db.int("SELECT count(*) FROM sqlite_master") == 0 ||
+                    db.int("PRAGMA user_version") == 1 else { throw Failure.invalid }
+            try db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        }
+        guard try db.first("PRAGMA journal_mode=WAL") == "wal" else { throw Failure.invalid }
+        try db.execute("""
+            PRAGMA synchronous=FULL;
+            PRAGMA journal_size_limit=2097152;
+            PRAGMA wal_autocheckpoint=256;
+            """)
+        if version == 0 {
+            // A second process can finish an import while this process is
+            // waiting for the writer. Recheck under the transaction lock.
+            try db.transaction {
+                if try db.int("PRAGMA user_version") == 0 { try Self.install(db) }
+            }
+            // Reclaim the initial bulk journal as soon as readers permit.
+            try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        }
+        guard try db.int("PRAGMA user_version") == 1,
+              let id = try db.first("SELECT id FROM meta"), UUID(uuidString: id) != nil,
+              let installed = Stamp(file) else { throw Failure.invalid }
+        if try Self.checkedFile(Self.marker) == nil {
+            guard try db.first("PRAGMA quick_check(1)") == "ok" else { throw Failure.invalid }
+            try Data(id.utf8).write(to: Self.marker, options: .atomic)
+        }
+        guard StorageMaintenance.read(Self.marker, limit: 64) == Data(id.utf8) else { throw Failure.invalid }
+        sql = db
+        fileNumber = installed.fileNumber
+        identifier = id
+    }
+
+    func verifyFile() throws {
+        guard StorageMaintenance.directory(Space.root),
+              let stamp = Stamp(HistoryItem.path), stamp.bytes >= 512,
+              stamp.fileNumber == fileNumber,
+              StorageMaintenance.read(Self.marker, limit: 64) == Data(identifier.utf8)
+        else { throw Failure.invalid }
+    }
+
+    /// Parse one top-level object at a time so migration never builds both
+    /// a decoded copy of the entire old library and a second encoded index.
+    /// JSONDecoder validates every object, the delimiters are strict here.
+    static func legacyRows(_ stamp: Stamp, _ accept: (HistoryItem, Data) throws -> Void) throws {
+        let path = HistoryItem.legacyPath
+        guard stamp.bytes >= 2 else { throw Failure.invalid }
+        let data = try Data(contentsOf: path, options: .mappedIfSafe)
+        guard data.count == stamp.bytes, Stamp(path) == stamp else { throw Failure.invalid }
+        let decoder = JSONDecoder()
+        try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+            let bytes = buffer.bindMemory(to: UInt8.self)
+            var p = 0
+            func skipSpaces() {
+                while p < bytes.count {
+                    switch bytes[p] {
+                    case 32, 9, 10, 13: p += 1
+                    default: return
+                    }
+                }
+            }
+            if bytes.count >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 { p = 3 }
+            skipSpaces()
+            guard p < bytes.count, bytes[p] == 91 else { throw Failure.invalid }
+            p += 1
+            skipSpaces()
+            if p < bytes.count && bytes[p] != 93 {
+                while true {
+                    guard p < bytes.count, bytes[p] == 123 else { throw Failure.invalid }
+                    let start = p
+                    var depth = 0, quoted = false, escaped = false
+                    repeat {
+                        let byte = bytes[p]
+                        p += 1
+                        if escaped { escaped = false }
+                        else if quoted && byte == 92 { escaped = true }
+                        else if byte == 34 { quoted.toggle() }
+                        else if !quoted {
+                            if byte == 123 { depth += 1 }
+                            else if byte == 125 { depth -= 1 }
+                        }
+                    } while p < bytes.count && depth > 0
+                    guard depth == 0 && !quoted else { throw Failure.invalid }
+                    let blob = data.subdata(in: start..<p)
+                    try accept(decoder.decode(HistoryItem.self, from: blob), blob)
+                    skipSpaces()
+                    if p == bytes.count || bytes[p] != 44 { break }
+                    p += 1
+                    skipSpaces()
+                }
+            }
+            guard p < bytes.count, bytes[p] == 93 else { throw Failure.invalid }
+            p += 1
+            skipSpaces()
+            guard p == bytes.count else { throw Failure.invalid }
+        }
+        guard Stamp(path) == stamp else { throw Failure.invalid }
+    }
+
+    // Small legacy rows can cost many times their JSON size after indexing.
+    // Count actual dirty pages while importing. Both WAL and main file can
+    // exist at their full size until the first successful checkpoint.
+    private static func checkImportSpace(_ db: SQL) throws {
+        let pages = try db.int("PRAGMA page_count")
+        let size = try db.int("PRAGMA page_size")
+        guard pages >= 0, (512...65536).contains(size),
+              pages <= DownloadBudget.maximumTransferBytes / (size * 3) else { throw Failure.space }
+        let remainingMain = max(0, pages * size - (Stamp(HistoryItem.path)?.bytes ?? 0))
+        let remainingLog = max(0, pages * (size + 24) + 32 - (Stamp(journal)?.bytes ?? 0))
+        guard DownloadBudget.permitsWrite(remainingMain + remainingLog + 256 * 1024, at: Space.root)
+        else { throw Failure.space }
+    }
+
+    private static func install(_ db: SQL) throws {
+        let old = try checkedFile(HistoryItem.legacyPath)
+        let cost = old?.bytes ?? 0
+        // Account for the B-tree, lookup indexes and WAL together. The old
+        // file stays untouched while a transaction is prepared and verified.
+        guard cost <= DownloadBudget.maximumTransferBytes / 4,
+              DownloadBudget.permitsWrite(256 * 1024 + cost * 3, at: Space.root)
+        else { throw Failure.space }
+        try db.execute(schema)
+        let oldNumber = old?.fileNumber.map { String($0) }
+        try db.run("INSERT INTO meta VALUES(?,?,?,?,?)",
+                   [.text(UUID().uuidString), .real(Date().timeIntervalSinceReferenceDate),
+                    old.map { .number($0.bytes) } ?? .null,
+                    old.map { .real($0.modified.timeIntervalSinceReferenceDate) } ?? .null,
+                    .optional(oldNumber)])
+        let add = try db.prepare("INSERT INTO favorites VALUES(?)")
+        for key in HistoryFavorites.legacy() { try add.run([.text(key)]) }
+        guard let old else { return }
+        let insert = try db.prepare("INSERT OR IGNORE INTO works " + columns)
+        let extra = try db.prepare("INSERT OR IGNORE INTO extra_files VALUES(?,?)")
+        var count: Int64 = 0, scanned: Int64 = 0
+        try legacyRows(old) { item, blob in
+            scanned += 1
+            if blob.count > 512 * 1024 {
+                guard DownloadBudget.permitsWrite(Int64(blob.count) * 3, at: Space.root) else { throw Failure.space }
+            }
+            let values = try bindings(for: item, payload: blob, snapshot: item.hashKey, version: "")
+            try insert.run(values)
+            if try db.int("SELECT changes()") == 1 { count += 1 }
+            else { try extra.run([values[0], .text(item.hashKey)]) }
+            if scanned % 128 == 0 { try checkImportSpace(db) }
+        }
+        try checkImportSpace(db)
+        guard try db.int("SELECT count(*) FROM works") == count,
+              try db.first("PRAGMA quick_check(1)") == "ok",
+              Stamp(HistoryItem.legacyPath) == old else { throw Failure.invalid }
+    }
+
+    private static let columns = """
+        (key,updated,title,site,source,alias,identity,snapshot,version,payload)
+        VALUES(?,?,?,?,?,?,?,?,?,?)
+        """
+    private static func bindings(for item: HistoryItem, payload: Data, snapshot: String, version: String) throws -> [Value] {
+        guard StorageMaintenance.digest(snapshot) else { throw Failure.invalid }
+        return [.text(HistoryFavorites.key(item)), .real(item.date.timeIntervalSinceReferenceDate),
+                .text(item.title), .text(item.site.rawValue), .text(HistoryItem.digest(item.url)),
+                .optional(item.inputDigest), .text(item.hashKey), .text(snapshot), .text(version), .bytes(payload)]
+    }
+
+    /// A large old index does not block new records. Bound the work a single
+    /// incoming post can cause, and leave room for both new and checkpointed
+    /// pages. Explicit removals can still be attempted below the reserve.
+    func ensureSpace(_ cost: Int64 = 0) throws {
+        guard cost >= 0, cost <= DownloadBudget.maximumTransferBytes / 2,
+              DownloadBudget.permitsWrite(128 * 1024 + cost * 2, at: Space.root)
+        else { throw Failure.space }
+    }
+
+    func write<T>(removing: Bool = false, _ body: () throws -> T) throws -> T {
+        try verifyFile()
+        // A stalled reader can prevent automatic checkpoints indefinitely.
+        // Do not keep appending a full journal while waiting for that reader.
+        if (Stamp(Self.journal)?.bytes ?? 0) > 16 * Self.mib {
+            try sql.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if (Stamp(Self.journal)?.bytes ?? 0) > 16 * Self.mib { throw Failure.full }
+        }
+        if !removing { try ensureSpace() }
+        return try sql.transaction {
+            let result = try body()
+            if !removing { try ensureSpace() }
+            return result
+        }
+    }
+
+    func upsert(_ item: HistoryItem, version: UUID, budget: inout Int64) throws {
+        let payload = try JSONEncoder().encode(item)
+        guard payload.count <= DownloadBudget.maximumRecordBytes else { throw Failure.full }
+        budget += Int64(payload.count + item.title.utf8.count) + 8192
+        guard budget <= 32 * Self.mib else { throw Failure.full }
+        try ensureSpace(budget)
+        let values = try Self.bindings(for: item, payload: payload, snapshot: item.snapshotName,
+                                       version: version.uuidString)
+        try sql.run("INSERT INTO works " + Self.columns + """
+             ON CONFLICT(key) DO UPDATE SET updated=excluded.updated, title=excluded.title,
+             site=excluded.site, source=excluded.source, alias=excluded.alias, identity=excluded.identity,
+             snapshot=excluded.snapshot, version=excluded.version, payload=excluded.payload
+            """, values)
+        try sql.run("DELETE FROM hidden WHERE key=?", [values[0]])
+    }
+
+    func isCurrent(_ key: String, version: UUID) throws -> Bool {
+        try sql.first("SELECT version FROM works WHERE key=?", [.text(key)]) == version.uuidString
+    }
+
+    private static let select = "SELECT key,snapshot,payload FROM works"
+    private static func decode(_ row: SQL.Statement) throws -> HistoryItem {
+        let key = try row.text(0), name = try row.text(1)
+        var item = try JSONDecoder().decode(HistoryItem.self, from: row.data(2))
+        guard StorageMaintenance.digest(name), key == HistoryFavorites.key(item) else { throw Failure.invalid }
+        item.workKey = key
+        item.savedSnapshot = name
+        return item
+    }
+
+    func item(_ key: String) throws -> HistoryItem? {
+        var result: HistoryItem?
+        try sql.rows(Self.select + " WHERE key=?", [.text(key)]) { row in
+            result = try Self.decode(row)
+            return false
+        }
+        return result
+    }
+
+    /// Seek by date and stable key. Localized Unicode matching is performed
+    /// only on title and platform; unmatched rows never decode payloads.
+    func page(before: HistoryItem?, limit: Int, favoritesOnly: Bool,
+              search: String, excluding: Set<String>) throws -> [HistoryItem] {
+        guard limit > 0 else { return [] }
+        let matchingSites = Set(Site.allCases.filter { $0.label.localizedCaseInsensitiveContains(search) }.map(\.rawValue))
+        var values: [Value] = [], filters = [String]()
+        if let before {
+            filters.append("(updated,key) < (?,?)")
+            values = [.real(before.date.timeIntervalSinceReferenceDate), .text(HistoryFavorites.key(before))]
+        }
+        if favoritesOnly { filters.append("key IN (SELECT key FROM favorites)") }
+        let searchColumns = search.isEmpty ? "" : ",title,site"
+        let clause = filters.isEmpty ? "" : " WHERE " + filters.joined(separator: " AND ")
+        let query = "SELECT key,snapshot,payload" + searchColumns + " FROM works" + clause +
+            " ORDER BY updated DESC,key DESC"
+        var result = [HistoryItem]()
+        try sql.rows(query, values) { row in
+            try Task.checkCancellation()
+            if !excluding.isEmpty, excluding.contains(try row.text(0)) { return true }
+            if !search.isEmpty {
+                let site = try row.text(4)
+                if !matchingSites.contains(site), !(try row.text(3)).localizedCaseInsensitiveContains(search) {
+                    return true
+                }
+            }
+            result.append(try Self.decode(row))
+            return result.count < limit
+        }
+        return result
+    }
+
+    private func keyed(_ keys: Set<String>, query: String, visit: (SQL.Statement) throws -> Void) throws {
+        guard !keys.isEmpty else { return }
+        let items = Array(keys)
+        try sql.transaction(write: false) {
+            for start in stride(from: 0, to: items.count, by: 400) {
+                try Task.checkCancellation()
+                let values = items[start..<min(items.count, start + 400)].map(Value.text)
+                let params = Array(repeating: "?", count: values.count).joined(separator: ",")
+                try sql.rows(query + " WHERE key IN (" + params + ")", values) { row in
+                    try Task.checkCancellation()
+                    try visit(row)
+                    return true
+                }
+            }
+        }
+    }
+
+    func records(_ keys: Set<String>) throws -> [HistoryItem] {
+        var items = [HistoryItem]()
+        try keyed(keys, query: Self.select) { items.append(try Self.decode($0)) }
+        return items
+    }
+
+    func hiddenDates(_ keys: Set<String>) throws -> [String: Date] {
+        var items = [String: Date]()
+        try keyed(keys, query: "SELECT key,until FROM hidden") { row in
+            items[try row.text(0)] = Date(timeIntervalSinceReferenceDate: try row.real(1))
+        }
+        return items
+    }
+
+    func lookup(input: URL, site: Site, id: String) throws -> HistoryItem? {
+        let digest = HistoryItem.digest(input)
+        let condition = site == .web ? "" : " OR (identity=? AND site=?)"
+        var values: [Value] = [.text(digest), .text(digest)]
+        if site != .web { values += [.text(HistoryItem.hexDigest(id)), .text(site.rawValue)] }
+        var result: HistoryItem?
+        try sql.rows(Self.select + " WHERE alias=? OR source=?" + condition +
+                     " ORDER BY updated DESC,key DESC LIMIT 1", values) { row in
+            result = try Self.decode(row)
+            return false
+        }
+        return result
+    }
+
+    func favorites() throws -> Set<String> {
+        var result = Set<String>()
+        try sql.rows("SELECT key FROM favorites") { row in
+            result.insert(try row.text(0))
+            return true
+        }
+        return result
+    }
+
+    func favorite(_ key: String, enabled: Bool) throws {
+        try sql.run(enabled ? "INSERT OR IGNORE INTO favorites VALUES(?)" : "DELETE FROM favorites WHERE key=?",
+                    [.text(key)])
+        if enabled { try sql.run("DELETE FROM hidden WHERE key=?", [.text(key)]) }
+    }
+
+    func remove(_ key: String) throws {
+        try favorite(key, enabled: false)
+        try sql.run("DELETE FROM works WHERE key=?", [.text(key)])
+        try sql.run("INSERT OR REPLACE INTO hidden VALUES(?,?)",
+                    [.text(key), .real(Date().timeIntervalSinceReferenceDate)])
+    }
+
+    func referenced(_ name: String) throws -> Bool {
+        try sql.int("""
+            SELECT EXISTS(SELECT 1 FROM works WHERE snapshot=?)
+                OR EXISTS(SELECT 1 FROM extra_files WHERE name=?)
+            """, [.text(name), .text(name)]) != 0
+    }
+
+    func references(_ names: [String]) throws -> Set<String> {
+        guard !names.isEmpty else { return [] }
+        let slots = Array(repeating: "?", count: names.count).joined(separator: ",")
+        let keys = names.map(Value.text)
+        let query = "SELECT snapshot FROM works WHERE snapshot IN (" + slots + ")" +
+                    " UNION ALL SELECT name FROM extra_files WHERE name IN (" + slots + ")"
+        var used = Set<String>()
+        try sql.rows(query, keys + keys) { row in
+            try Task.checkCancellation()
+            used.insert(try row.text(0))
+            return true
+        }
+        return used
+    }
+
+    /// Drop free pages in bounded increments, never rewrite the live database.
+    /// One verified legacy copy is kept for a grace period. If it changes
+    /// externally, it no longer belongs to this migration and is left alone.
+    func maintain() throws {
+        try verifyFile()
+        let free = try sql.int("PRAGMA freelist_count")
+        let low = !DownloadBudget.permitsWrite(512 * Self.mib, at: Space.root)
+        if free >= (low ? 1 : 128) {
+            try sql.execute(low ? "PRAGMA incremental_vacuum(512)" : "PRAGMA incremental_vacuum(128)")
+        }
+        if (Stamp(Self.journal)?.bytes ?? 0) > 2 * Self.mib {
+            try sql.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        }
+        let file = HistoryItem.legacyPath
+        guard let stamp = Stamp(file), let number = stamp.fileNumber else { return }
+        let matches = try sql.int("""
+            SELECT count(*) FROM meta WHERE oldSize=? AND oldDate=? AND oldNumber=? AND firstOpen<?
+            """, [.number(stamp.bytes), .real(stamp.modified.timeIntervalSinceReferenceDate),
+                  .text(String(number)), .real(Date().timeIntervalSinceReferenceDate - 7 * 86400)])
+        guard matches == 1 else { return }
+        // SQLite can verify a structurally sound B-tree without recognizing
+        // a damaged Codable payload. Before retiring the only legacy copy,
+        // check both layers and reject a concurrent cross-process change.
+        let revision = try sql.int("PRAGMA data_version")
+        guard try sql.first("PRAGMA quick_check(1)") == "ok",
+              try sql.first("PRAGMA foreign_key_check") == nil else { return }
+        try sql.rows(Self.select) { row in
+            try Task.checkCancellation()
+            _ = try Self.decode(row)
+            return true
+        }
+        try sql.transaction {
+            try Task.checkCancellation()
+            try verifyFile()
+            guard try sql.int("PRAGMA data_version") == revision else { return }
+            StorageMaintenance.remove(file, ifUnchanged: stamp)
+        }
+    }
+}

@@ -141,7 +141,7 @@ struct DiagnosticLogView:View {
                     .onChange(of:enabled){_,value in DiagnosticLog.setEnabled(value)}
                 LabeledContent("日志缓存",value:DiskReport.bytes(total)+" / 20 MB")
             } footer:{
-                Text("本机保留 7 天，最多 20 MB。分享前请检查请求、操作和系统报告。")
+                Text("本机最多保留 7 天、20 MB，空间不足时会提前清理。分享前请检查请求、操作和系统报告。")
             }
             if !loaded {
                 ProgressView()

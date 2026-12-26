@@ -321,6 +321,37 @@ enum DiagnosticLog {
     static let maximumBytes=20_000_000
     static let retentionDays=7
     private static let maximumPackages=128
+    /// The reserve belongs to real downloads. Below it, only remove older
+    /// packages and stop appending or rewriting partially expired files.
+    struct Retention:Sendable {
+        let bytes:Int
+        let days:Int
+        let writable:Bool
+
+        init(headroom:Int64?) {
+            guard let headroom else {
+                bytes=maximumBytes;days=retentionDays;writable=false
+                return
+            }
+            if headroom < 64 << 20 {
+                bytes=2_000_000;days=1;writable=false
+            } else if headroom < 256 << 20 {
+                bytes=8_000_000;days=3;writable=true
+            } else {
+                bytes=maximumBytes;days=retentionDays;writable=true
+            }
+        }
+
+        static func current(at root:URL)->Self {
+            #if os(iOS)
+            return Self(headroom:DownloadBudget.freeBytes(at:root).map{max(0,$0-DownloadBudget.reserve)})
+            #else
+            // Command-line checks inject pressure instead of depending on
+            // how much space the host running those checks happens to have.
+            return Self(headroom:.max)
+            #endif
+        }
+    }
     // Rotate before the whole cache fills. Rewriting a 20 MB active log for
     // every few new lines would multiply disk writes during long downloads.
     private static let rotationBytes=4_000_000
@@ -346,6 +377,7 @@ enum DiagnosticLog {
     private static var pending=[DiagnosticEntry]()
     // Accessed only on queue. The extension has its own process and run ID.
     private static var current:UUID?
+    private static var retryWritesAfter:ContinuousClock.Instant?
     private static var summaries=[UUID:DiagnosticPackage]()
     private static let encoder=JSONEncoder()
     private static let decoder=JSONDecoder()
@@ -392,12 +424,14 @@ enum DiagnosticLog {
         let id:UUID
         let url:URL
         let size:Int
+        let cost:Int
         let modified:Date
         let created:Date
         let isExtension:Bool
     }
     private static func files(_ root:URL)throws->[File] {
-        let keys:[URLResourceKey]=[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey,.creationDateKey]
+        let keys:[URLResourceKey]=[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.totalFileAllocatedSizeKey,
+                                   .contentModificationDateKey,.creationDateKey]
         let paths=try FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:keys,options:.skipsHiddenFiles)
         return paths.compactMap {url -> File? in
             guard url.pathExtension=="jsonl" else{return nil}
@@ -408,7 +442,8 @@ enum DiagnosticLog {
             guard let info=try? url.resourceValues(forKeys:Set(keys)),
                   info.isRegularFile==true,info.isSymbolicLink != true,
                   let bytes=info.fileSize,bytes>=0,let date=info.contentModificationDate else{return nil}
-            return File(id:id,url:url,size:bytes,modified:date,created:info.creationDate ?? date,isExtension:share)
+            return File(id:id,url:url,size:bytes,cost:max(bytes,info.totalFileAllocatedSize ?? 0),
+                        modified:date,created:info.creationDate ?? date,isExtension:share)
         }.sorted{$0.modified<$1.modified}
     }
     private static func coordinated<T>(_ fallback:T,_ body:@escaping (URL)throws->T)->T {
@@ -441,10 +476,10 @@ enum DiagnosticLog {
     }
     // A failed atomic write or an old format can leave files which are not
     // valid packages. This private cache contains no account or media files.
-    private static func cleanDebris(_ root:URL,all:Bool)throws {
+    private static func cleanDebris(_ root:URL,all:Bool,days:Int=retentionDays)throws {
         let fm=FileManager.default
         let packages=Set(try files(root).map{$0.url.lastPathComponent})
-        let cutoff=Date(timeIntervalSinceNow:-Double(retentionDays)*86400)
+        let cutoff=Date(timeIntervalSinceNow:-Double(days)*86400)
         for url in try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) {
             guard !packages.contains(url.lastPathComponent),
                   let info=try? fm.attributesOfItem(atPath:url.path),
@@ -483,18 +518,19 @@ enum DiagnosticLog {
         }
         return rows
     }
-    private static func trim(_ root:URL,reserving bytes:Int=0)throws->[File] {
+    private static func trim(_ root:URL,reserving bytes:Int=0,policy:Retention?=nil)throws->[File] {
+        let limits=policy ?? Retention.current(at:root)
         var list=try files(root)
-        let cutoff=Date(timeIntervalSinceNow:-Double(retentionDays)*86400)
+        let cutoff=Date(timeIntervalSinceNow:-Double(limits.days)*86400)
         var changedFiles=false
         for file in list {
-            if file.modified<cutoff || file.size==0 || file.size>maximumBytes {
+            if file.modified<cutoff || file.size==0 || file.cost>limits.bytes {
                 try removeFile(file)
                 changedFiles=true
             }else if file.created<cutoff && (summaries[file.id]?.start ?? .distantPast)<cutoff {
                 let rows=try read(file)
                 let kept=rows.filter{$0.date>=cutoff}
-                if kept.isEmpty {try removeFile(file)}
+                if kept.isEmpty || (!limits.writable && kept.count<rows.count) {try removeFile(file)}
                 else if kept.count<rows.count {
                     try write(encode(kept.reversed()),to:file.url)
                     summaries[file.id]=nil
@@ -504,13 +540,23 @@ enum DiagnosticLog {
         }
         if changedFiles {list=try files(root)}
         if bytes>0,let active=list.first(where:{$0.id==current}),
-           active.size+bytes>rotationBytes {current=nil}
+           active.cost+bytes>min(rotationBytes,limits.bytes/2) {current=nil}
         let appending=bytes>0 ? list.first(where:{$0.id==current}):nil
-        var slots=maximumPackages-(bytes>0 ? 1:0)
-        var remaining=maximumBytes-bytes-(appending?.size ?? 0)
+        let newPackage=bytes>0 && appending==nil
+        let overCount=list.count>maximumPackages-(newPackage ? 1:0)
+        var slots=(overCount ? maximumPackages*3/4:maximumPackages)-(bytes>0 ? 1:0)
+        // Run down to 75% only after crossing a ceiling. Include the next
+        // append once, even when it continues an existing package.
+        var remaining=limits.bytes-bytes
+        for file in list {
+            remaining-=file.cost
+            if remaining<0 {break}
+        }
+        let target=remaining<0 ? limits.bytes*3/4:limits.bytes
+        remaining=target-bytes-(appending?.cost ?? 0)
         for file in list.reversed() where file.url != appending?.url {
-            if slots>0 && file.size<=remaining {
-                remaining-=file.size
+            if slots>0 && file.cost<=remaining {
+                remaining-=file.cost
                 slots-=1
             }else{
                 try removeFile(file)
@@ -530,10 +576,18 @@ enum DiagnosticLog {
             return rows
         }
         guard !batch.isEmpty else{return}
+        if let deadline=retryWritesAfter,ContinuousClock.now<deadline {return}
         let saved=coordinated(false){root in
+            let limits=Retention.current(at:root)
+            guard limits.writable else {
+                if retryWritesAfter==nil {_=try? trim(root,policy:limits)}
+                retryWritesAfter=ContinuousClock.now.advanced(by:.seconds(5))
+                return false
+            }
+            retryWritesAfter=nil
             let added=try encode(batch)
-            guard added.count<=maximumBytes else{return false}
-            let list=try trim(root,reserving:added.count)
+            guard added.count<=limits.bytes else{return false}
+            let list=try trim(root,reserving:added.count,policy:limits)
             let active=list.first{$0.id==current}
             let id=active?.id ?? UUID()
             let path=root.appendingPathComponent(prefix+id.uuidString+".jsonl")
@@ -563,8 +617,13 @@ enum DiagnosticLog {
             }
         }
     }
-    static func maintain()async {
-        _=await access(false){root in _=try trim(root);try cleanDebris(root,all:false);return true}
+    static func maintain(policy:Retention?=nil)async {
+        _=await access(false){root in
+            let limits=policy ?? Retention.current(at:root)
+            _=try trim(root,policy:limits)
+            try cleanDebris(root,all:false,days:limits.days)
+            return true
+        }
     }
     static func packages()async->[DiagnosticPackage] {
         await access([DiagnosticPackage]()){root in

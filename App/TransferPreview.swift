@@ -14,6 +14,8 @@ actor RecordCoverStore {
     private var addedBytes=0
     private var addedCount=0
     private var trimming=false
+    private var lowSpace=false
+    private var pressureTrim=false
     init(){memory.totalCostLimit=18*1024*1024;memory.countLimit=128}
     func purge(){epoch=UUID();work.values.forEach{$0.cancel()};work.removeAll();memory.removeAllObjects()}
     private func remember(_ image:UIImage,key:NSString){
@@ -22,19 +24,30 @@ actor RecordCoverStore {
     }
     // Commit on this actor so purge() fences off all previous writers. Check
     // the disk budget during long sessions as well as on the next launch.
-    private func store(_ data:Data,for item:Transfer,ticket:UUID) {
-        guard ticket==epoch,!Task.isCancelled,!data.isEmpty,data.count<=1024*1024,
-              StorageMaintenance.directory(Space.root),StorageMaintenance.directory(item.folder) else{return}
+    private func store(_ data:Data,for item:Transfer,ticket:UUID) async {
+        guard ticket==epoch,!Task.isCancelled,!data.isEmpty,data.count<=1024*1024 else{return}
+        let promised=await MainActor.run {Transfers.shared.monitor.reserved}
+        guard ticket==epoch,!Task.isCancelled else{return}
+        let budget=LocalStorage.thumbnailBudget(promised:promised)
+        guard budget.writable else {
+            // Sweep once on entering critical pressure. Repeated scrolls
+            // should neither repopulate disk nor schedule a fresh walk.
+            if budget.bytes==0,!lowSpace {lowSpace=true;pressureTrim=true;scheduleTrim()}
+            return
+        }
+        lowSpace=false
+        guard StorageMaintenance.directory(Space.root),StorageMaintenance.directory(item.folder) else{return}
         do {try data.write(to:item.file("thumbnail.png"),options:.atomic)} catch {return}
         addedBytes+=data.count
         addedCount+=1
         scheduleTrim()
     }
     private func scheduleTrim() {
-        guard !trimming,addedBytes>=1024*1024 || addedCount>=32 else{return}
-        addedCount=0;addedBytes=0;trimming=true
+        guard !trimming,pressureTrim || addedBytes>=1024*1024 || addedCount>=32 else{return}
+        addedCount=0;addedBytes=0;pressureTrim=false;trimming=true
         Task {
-            await Task.detached(priority:.utility) {StorageMaintenance.trimThumbnails(in:Space.root,all:false)}.value
+            let context=await LocalStorage.thumbnailContext()
+            await Task.detached(priority:.utility) {LocalStorage.trimThumbnails(all:false,context:context)}.value
             trimming=false
             scheduleTrim()
         }

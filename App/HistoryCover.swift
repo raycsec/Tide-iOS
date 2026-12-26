@@ -56,7 +56,8 @@ actor HistoryCoverStore {
               StorageMaintenance.directory(file.deletingLastPathComponent()),
               let stamp = Stamp(file), stamp.bytes > 0, stamp.bytes <= StorageMaintenance.snapshotLimit else { return nil }
         if let entry = recent.object(forKey: file as NSURL), entry.stamp == stamp { return entry.value }
-        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+        guard let bytes = try? Data(contentsOf: file, options: .mappedIfSafe),
+              !Task.isCancelled, let data = HistoryArchive.load(bytes),
               !Task.isCancelled,
               let cover = try? JSONDecoder().decode(HistoryCover.self, from: data),
               !Task.isCancelled else { return nil }

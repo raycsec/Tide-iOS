@@ -55,29 +55,78 @@ enum StorageMaintenance {
         do { try fm.removeItem(at: url); return true } catch { return false }
     }
 
+    /// Only disposable previews may spend this much of the space left after
+    /// reserving the download floor and the bytes already promised to transfers.
+    struct ThumbnailBudget: Sendable {
+        private static let mib: Int64 = 1 << 20
+        let bytes: Int64
+        let count: Int
+        let writable: Bool
+
+        init(available: Int64?, reserve: Int64, promised: Int64) {
+            guard let available, available >= 0, reserve >= 0, promised >= 0 else {
+                // A failed capacity query is not evidence of an empty disk.
+                bytes = 48 * Self.mib
+                count = 1_024
+                writable = false
+                return
+            }
+            let room = max(0, max(0, available - reserve) - promised)
+            // Leave a gap before resuming new writes after emergency eviction.
+            writable = room >= 96 * Self.mib
+            bytes = room < 64 * Self.mib ? 0 : min(48 * Self.mib, room / 32)
+            count = Int(bytes / (48 * 1024))
+        }
+    }
+
     static func trimThumbnails(in root: URL, all: Bool, now: Date = Date(),
-                               maxBytes: Int64 = 48 * 1024 * 1024, maxCount: Int = 1_024) {
+                               maxBytes: Int64 = 48 * 1024 * 1024, maxCount: Int = 1_024,
+                               keeping protected: Set<UUID> = []) {
         guard directory(root),
+              maxBytes >= 0, maxCount >= 0,
               let dirs = fm.enumerator(at: root, includingPropertiesForKeys: nil,
                                        options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return }
         var candidates = [(URL, Stamp, Int64)]()
+        var remaining = maxBytes
+        var overBytes = false, overCount = false
+        let countTarget = maxCount - maxCount / 4
         for case let folder as URL in dirs {
             if Task.isCancelled { return }
-            guard UUID(uuidString: folder.lastPathComponent) != nil, directory(folder) else { continue }
+            guard let id = UUID(uuidString: folder.lastPathComponent), !protected.contains(id),
+                  directory(folder) else { continue }
             let file = folder.appendingPathComponent("thumbnail.png")
             guard let stamp = Stamp(file) else { continue }
             let age = now.timeIntervalSince(stamp.modified)
-            if all || stamp.bytes == 0 || stamp.bytes > maxBytes || age > 14 * 86400 || age < -86400 {
+            if all || maxCount == 0 || stamp.bytes == 0 || stamp.bytes > maxBytes ||
+                age > 14 * 86400 || age < -86400 {
                 remove(file, ifUnchanged: stamp)
                 continue
             }
             let allocated = (try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
-            candidates.append((file, stamp, max(stamp.bytes, Int64(allocated))))
+            let cost = max(stamp.bytes, Int64(allocated))
+            if cost > remaining { overBytes = true } else { remaining -= cost }
+            candidates.append((file, stamp, cost))
+            // Bound the sort buffer even when recovering a legacy cache with
+            // many more files than the current limit. Keep the newest entries.
+            if candidates.count > maxCount, candidates.count - maxCount >= max(maxCount, 128) {
+                overCount = true
+                candidates.sort { $0.1.modified > $1.1.modified }
+                for (old, version, _) in candidates.dropFirst(countTarget) {
+                    if Task.isCancelled { return }
+                    remove(old, ifUnchanged: version)
+                }
+                candidates.removeLast(candidates.count - countTarget)
+            }
         }
-        var remaining = maxBytes, count = 0
-        for (file, stamp, size) in candidates.sorted(by: { $0.1.modified > $1.1.modified }) {
+        overCount = overCount || candidates.count > maxCount
+        guard overBytes || overCount else { return }
+        remaining = overBytes ? maxBytes - maxBytes / 4 : maxBytes
+        let limit = overCount ? countTarget : maxCount
+        candidates.sort { $0.1.modified > $1.1.modified }
+        var count = 0
+        for (file, stamp, size) in candidates {
             if Task.isCancelled { return }
-            if count < maxCount && size <= remaining {
+            if count < limit && size <= remaining {
                 count += 1
                 remaining -= size
             } else { remove(file, ifUnchanged: stamp) }
@@ -135,25 +184,35 @@ enum StorageMaintenance {
         }
     }
 
-    /// This pass must be supplied with a successfully decoded history index.
-    /// The index and the candidate are checked again immediately before unlink.
-    static func trimSnapshots(in folder: URL, keeping names: Set<String>, now: Date = Date(),
-                              lock: NSLock? = nil, indexIsCurrent: () -> Bool) {
+    struct SnapshotCandidate {
+        let file: URL
+        let name: String
+        let stamp: Stamp
+        let pending: Bool
+    }
+
+    /// Only pass bounded groups of old app-owned files to the caller. It
+    /// must recheck index ownership and the original stamp before removal.
+    static func inspectSnapshots(in folder: URL, now: Date = Date(),
+                                 inspect: ([SnapshotCandidate]) throws -> Void) rethrows {
         guard directory(folder),
               let files = fm.enumerator(at: folder, includingPropertiesForKeys: nil,
-                                        options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return }
+                                        options: [.skipsSubdirectoryDescendants]) else { return }
+        var candidates = [SnapshotCandidate]()
+        let cutoff = now.addingTimeInterval(-86400)
         for case let file as URL in files {
             if Task.isCancelled { return }
-            guard file.pathExtension == "json", !names.contains(file.lastPathComponent),
-                  digest(file.deletingPathExtension().lastPathComponent),
-                  let stamp = Stamp(file), now.timeIntervalSince(stamp.modified) > 86400 else { continue }
-            // Readers and writers can run during enumeration. Fence only the
-            // final index comparison and unlink against local index changes.
-            lock?.lock()
-            defer { lock?.unlock() }
-            guard indexIsCurrent() else { return }
-            remove(file, ifUnchanged: stamp)
+            let name = file.deletingPathExtension().lastPathComponent
+            let pending = file.pathExtension == "pending" && UUID(uuidString: name)?.uuidString == name
+            guard pending || (file.pathExtension == "json" && digest(name)),
+                  let stamp = Stamp(file), stamp.modified < cutoff else { continue }
+            candidates.append(SnapshotCandidate(file: file, name: name, stamp: stamp, pending: pending))
+            if candidates.count == 240 {
+                try inspect(candidates)
+                candidates.removeAll(keepingCapacity: true)
+            }
         }
+        if !candidates.isEmpty && !Task.isCancelled { try inspect(candidates) }
     }
 
     /// Movie and image players reserve their unique working directory before

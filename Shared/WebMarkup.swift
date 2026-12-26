@@ -57,6 +57,17 @@ enum PageText {
         }
     }
 
+    // Only needed once for a large article. Return a scalar-safe UTF-16
+    // offset for the HTML scanner, without copying the rest of the page.
+    static func articleBoundary(in html: String, from start: Int) -> Int {
+        let bytes = html.utf8
+        let begin = String.Index(utf16Offset: start, in: html)
+        guard var end = bytes.index(begin, offsetBy: 3 * WebLimits.captionBytes,
+                                    limitedBy: bytes.endIndex) else { return html.utf16.count }
+        while end.samePosition(in: html.utf16) == nil { bytes.formIndex(before: &end) }
+        return end.utf16Offset(in: html)
+    }
+
     static func html(_ raw: String) -> String { article(raw).text }
 
     static func article(_ raw: String, limited: Bool = false) -> Body {
@@ -212,7 +223,9 @@ extension WebCatalog {
             let text = row.firstText("articleBody","text","reviewBody","description")
             if !text.isEmpty && (post.text.isEmpty || (article && !structuredBody)) {
                 post.replaceCaption(PageText.article(text))
-                structuredBody = article && !row.firstText("articleBody","text","reviewBody").isEmpty
+                let excerpt = row.firstText("articleBody","text","reviewBody").isEmpty
+                structuredBody = article && !excerpt
+                info.captionIsExcerpt = excerpt
             }
             var author = row.obj("author").str("name")
             if author.isEmpty { author = row.rows("author").first?.str("name") ?? row.str("author") }
@@ -320,7 +333,7 @@ extension WebCatalog {
         var openGraphType=""
         var openGraphMeta=Object()
         var openTag:HTMLTag?,start=0
-        var article: (name: String, start: Int, level: Int, explicit: Bool)?, articleText = PageText.Body(""), tags = 0
+        var article: (name: String, start: Int, level: Int, explicit: Bool, end: Int?)?, articleText = PageText.Body(""), tags = 0
         // A plain static article may use only one h1 followed by paragraphs.
         // Restrict the fallback to simple text documents without navigation,
         // controls, media, hidden content or unrelated page sections.
@@ -345,6 +358,13 @@ extension WebCatalog {
                 catalog.info.omitted += 1
                 stop.pointee=true
                 return
+            }
+            // Walk complete tags already identified by the parser. If the
+            // byte limit splits one, exclude just that tag. Plain '<' and
+            // encoded markup in the body must remain ordinary source text.
+            if let active = article, NSMaxRange(m.range) - active.start > WebLimits.captionBytes {
+                let end = active.end ?? PageText.articleBoundary(in: body, from: active.start)
+                article?.end = m.range.location < end && end < NSMaxRange(m.range) ? m.range.location : end
             }
             if let open=openTag {
                 guard m.range(at:1).length>0,text.substring(with:m.range(at:2)).lowercased()==open.name else{return}
@@ -394,13 +414,13 @@ extension WebCatalog {
                 if !tag.closing && (article == nil || (explicit && article?.explicit != true) ||
                                     (name == "article" && article?.name == "main" && article?.explicit != true)),
                    explicit || name == "article" || name == "main" {
-                    article = (name, NSMaxRange(m.range), 1, explicit)
+                    article = (name, NSMaxRange(m.range), 1, explicit, nil)
                 } else if let active = article, name == active.name {
                     if !tag.closing { article?.level += 1 }
                     else if active.level > 1 { article?.level -= 1 }
                     else {
                         let length = m.range.location - active.start
-                        let count = min(length, WebLimits.captionBytes * 3)
+                        let count = min(length, (active.end ?? m.range.location) - active.start)
                         if count > 0 {
                             let raw = text.substring(with: NSRange(location: active.start, length: count))
                             if active.explicit || active.name != "main" || raw.localizedCaseInsensitiveContains("<p") {
@@ -454,9 +474,13 @@ extension WebCatalog {
                     if depth == 0 && !catalog.structuredBody {
                         catalog.post.replaceCaption(.init(value))
                         catalog.structuredBody = true
+                        catalog.info.captionIsExcerpt = false
                     }
                 case "description","og:description","twitter:description":
-                    if depth==0 && !catalog.structuredBody && (catalog.post.text.isEmpty || field=="og:description") {catalog.post.replaceCaption(.init(value))}
+                    if depth==0 && !catalog.structuredBody && (catalog.post.text.isEmpty || field=="og:description") {
+                        catalog.post.replaceCaption(.init(value))
+                        catalog.info.captionIsExcerpt = true
+                    }
                 case "og:image","og:image:url","og:image:secure_url","twitter:image","twitter:image:src","image","thumbnailurl":
                     if let u=link("content") {catalog.image([u],origin:origin)}
                 case "og:video:type","twitter:player:stream:content_type":openGraphType=value.lowercased()
@@ -526,7 +550,10 @@ extension WebCatalog {
         }
         if let picture {catalog.image(picture.sorted{$0.1>$1.1}.map(\.0),origin:origin)}
         saveOpenGraphVideo()
-        if !catalog.structuredBody && !articleText.text.isEmpty { catalog.post.replaceCaption(articleText) }
+        if !catalog.structuredBody && !articleText.text.isEmpty {
+            catalog.post.replaceCaption(articleText)
+            catalog.info.captionIsExcerpt = false
+        }
         if simple, catalog.post.text.isEmpty,
            let a=headingStart,let b=headingEnd,let c=proseStart,let d=proseEnd,
            a < b, b <= c, c < d {

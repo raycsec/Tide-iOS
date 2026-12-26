@@ -8,9 +8,12 @@ struct DiskReport:Sendable {
     var previews:Int64=0
     var network:Int64=0
     var logs:Int64=0
+    var index:Int64=0
+    var details:Int64=0
+    var legacy:Int64=0
     var other:Int64=0
     var cache:Int64 {previews+network+logs}
-    var total:Int64 {bundle+downloads+cache+other}
+    var total:Int64 {bundle+downloads+cache+index+details+legacy+other}
     var deviceFree:Int64=0
     static func bytes(_ value:Int64)->String {
         if value==0 {return "0 KB"}
@@ -36,7 +39,30 @@ enum LocalStorage {
             each(url,max(0,Int64(info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0)))
         }
     }
-    static func report()->DiskReport {
+    struct ThumbnailContext:Sendable {
+        var protected=Set<UUID>()
+        var promised:Int64=0
+    }
+    // Capture just the IDs, never pin an entire queue during disk enumeration.
+    @MainActor static func thumbnailContext()->ThumbnailContext {
+        let center=Transfers.shared
+        var result=ThumbnailContext(promised:center.monitor.reserved)
+        guard center.activeCount>0 else{return result}
+        result.protected.reserveCapacity(center.activeCount)
+        let rows=center.rows
+        for i in rows.indices where rows[i].active {result.protected.insert(rows[i].id)}
+        return result
+    }
+    static func thumbnailBudget(promised:Int64)->StorageMaintenance.ThumbnailBudget {
+        StorageMaintenance.ThumbnailBudget(available:DownloadBudget.freeBytes(at:Space.root),
+            reserve:DownloadBudget.reserve,promised:promised)
+    }
+    static func trimThumbnails(all:Bool,context:ThumbnailContext) {
+        let budget=thumbnailBudget(promised:context.promised)
+        StorageMaintenance.trimThumbnails(in:Space.root,all:all,maxBytes:budget.bytes,
+            maxCount:budget.count,keeping:context.protected)
+    }
+    static func report(keeping protected:Set<UUID>=[])->DiskReport {
         var r=DiskReport()
         // Enumerate each physical tree once even without an App Group. iOS
         // exposes the same home through /var and /private/var aliases.
@@ -73,19 +99,30 @@ enum LocalStorage {
             }
         }
         let depth=Space.root.pathComponents.count
+        let indexFiles:Set<String>=["history.sqlite","history.sqlite-wal","history.sqlite-shm",
+                                    "history.sqlite-journal","history.ready"]
         scan(Space.root){url,n in
             let parts=url.pathComponents
-            guard parts.count>depth+1,UUID(uuidString:parts[depth]) != nil else{r.other+=n;return}
-            if parts.count==depth+2 && url.lastPathComponent=="thumbnail.png" {r.previews+=n}
+            if parts.count==depth+1 {
+                if indexFiles.contains(url.lastPathComponent) {r.index+=n}
+                else if url.lastPathComponent=="history.json" {r.legacy+=n}
+                else {r.other+=n}
+                return
+            }
+            if parts.count>depth+1 && parts[depth]=="Details" {r.details+=n;return}
+            guard parts.count>depth+1,let id=UUID(uuidString:parts[depth]) else{r.other+=n;return}
+            if parts.count==depth+2 && url.lastPathComponent=="thumbnail.png" {
+                if protected.contains(id) {r.other+=n} else {r.previews+=n}
+            }
             else if url.lastPathComponent=="task.json" || url.lastPathComponent=="plan.json" {r.other+=n}
             else {r.downloads+=n}
         }
         r.deviceFree=(try? home.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? 0
         return r
     }
-    static func trim(all:Bool) {
+    static func trim(all:Bool,context:ThumbnailContext=ThumbnailContext()) {
         StreamRetirement.sweep(in:Space.root)
-        StorageMaintenance.trimThumbnails(in:Space.root,all:all)
+        trimThumbnails(all:all,context:context)
         for name in scratch {
             let root=URL.temporaryDirectory.appendingPathComponent(name,isDirectory:true)
             StorageMaintenance.trimScratch(in:root) { folder in
@@ -142,16 +179,18 @@ enum LocalStorage {
         await MediaSize.shared.purge()
         await PhotoInspector.shared.purge()
         await recoverScratch(force:true)
+        let context=await thumbnailContext()
         await Task.detached(priority:.utility){
             URLCache.shared.removeAllCachedResponses()
-            trim(all:true)
+            trim(all:true,context:context)
         }.value
     }
     static func maintain() async {
         await DiagnosticLog.maintain()
         await PairCache.shared.trim()
         await recoverScratch(force:false)
-        await Task.detached(priority:.background){trim(all:false)}.value
+        let context=await thumbnailContext()
+        await Task.detached(priority:.background){trim(all:false,context:context)}.value
     }
 }
 struct StorageView:View {
@@ -183,8 +222,17 @@ struct StorageView:View {
                     amount("图片与视频缓存","photo.on.rectangle",r.previews)
                     amount("网络缓存","network",r.network)
                     amount("日志缓存","doc.zipper",r.logs)
-                    amount("历史与其他数据","clock",r.other)
+                    amount("其他数据","ellipsis.circle",r.other)
                 }header:{Text("应用占用")}
+                Section {
+                    amount("记录与收藏","clock",r.index)
+                    amount("离线详情与文案","doc.text",r.details)
+                    if r.legacy>0 {amount("旧版历史文件","archivebox",r.legacy)}
+                }header:{Text("历史")}footer:{
+                    if r.legacy>0 {
+                        Text("旧版文件迁移成功满 7 天后，校验通过才会自动回收。")
+                    }
+                }
                 gallery
                 Section{
                     Button(role:.destructive){confirm=true}label:{
@@ -199,7 +247,7 @@ struct StorageView:View {
                     }.tint(clearInk).disabled(working)
                     if !result.isEmpty {Text(result).font(.footnote).foregroundStyle(.secondary)}
                 }footer:{
-                    Text("清除缓存和日志包。保留相册、下载文件、历史和账号。")
+                    Text("可用空间减少时，拾流会主动缩减缩略图和日志。清除缓存会保留相册、下载文件、历史、文案和账号。")
                 }
             }else{ProgressView("正在统计…")}
         }.navigationTitle("储存空间").navigationBarTitleDisplayMode(.inline)
@@ -264,8 +312,9 @@ struct StorageView:View {
         scan?.cancel()
         if library?.access != PHPhotoLibrary.authorizationStatus(for:.readWrite) {library=nil}
         while !Task.isCancelled {
+            let context=await MainActor.run {LocalStorage.thumbnailContext()}
             let worker=Task.detached(priority:.utility){
-                async let files=LocalStorage.report()
+                async let files=LocalStorage.report(keeping:context.protected)
                 async let photos=PhotoIndex.inspect()
                 return await (files,photos)
             }
