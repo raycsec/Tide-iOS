@@ -74,6 +74,8 @@ jobs:
             out/WebGallery.png
             out/ActivityDark.png
             out/ActivityLight.png
+            out/ActivityIsland.png
+            out/EmptyLaunch.png
           retention-days: 14
       - name: Check iPhone and Duo screens
         if: ${{ !contains(github.event.head_commit.message, 'share-check') }}

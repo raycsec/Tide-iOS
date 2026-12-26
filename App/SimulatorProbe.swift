@@ -398,10 +398,11 @@ import WebKit
                 lines.append("PASS: active movie preview retained until release")
             }
             let restoredIndex=try persistedHistory()
+            let remainingFiles=try FileManager.default.contentsOfDirectory(atPath:movieRecord.folder.path)
             if !simulated.works.isEmpty && simulated==restoredIndex
                 && FileManager.default.fileExists(atPath:item.primary.path)
                 && FileManager.default.fileExists(atPath:movieRecord.primary.path)
-                && StorageMaintenance.Thumbnail.allCases.allSatisfy({ !FileManager.default.fileExists(atPath:movieRecord.file($0.rawValue).path) }){
+                && !remainingFiles.contains(where:StorageMaintenance.Thumbnail.owns){
                 lines.append("PASS: clear cache kept history, JPEG and movie")
             }
             await queue.reload(requireFresh:true)

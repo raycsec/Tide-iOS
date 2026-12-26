@@ -194,6 +194,8 @@ struct Root:View {
     @State private var lastChange = -1
     @State private var lookup:Task<Void,Never>?
     @State private var clipTask:Task<Void,Never>?
+    @State private var clipboardPreview=ClipboardPreview<Post>()
+    @State private var resumeClipboard=false
     @State private var permissionsReady=false
     @State private var queueReady=false
     @State private var queueFailed=false
@@ -287,16 +289,18 @@ struct Root:View {
             if now == .active {activate()}
             if now == .background {
                 foreground?.cancel()
+                if !busy {stopClipboardPreview(resume:true)}
                 center.requireRefreshOnActivation()
             }
         }
         .onChange(of:tab){_,current in
             if current != 1 {downloadDestination=nil}
             if current==0 {readPasteboard()}
+            else if !busy {stopClipboardPreview(resume:true)}
         }
         .onChange(of:autoClip){_,on in
             lastChange = -1
-            if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil;clipboardInput=ShareLinks()}
+            if on {readPasteboard()} else {stopClipboardPreview();link=nil;card=nil;clipboardInput=ShareLinks()}
         }
         .onChange(of:showActivity){_,enabled in center.activityPreferenceChanged(enabled)}
         .onChange(of:showActivityCover){_,_ in center.liveDownloads.coverPreferenceChanged(rows:center.rows)}
@@ -469,7 +473,8 @@ struct Root:View {
             }.padding(.bottom,6)
             Button {
                 incoming.takeControl()
-                if let post=card {present(post,input:u)} else {open(u.absoluteString)}
+                let input=clipboardInput.first==u && !clipboardInput.multiple ? clipboardInput:ShareLinks(u.absoluteString)
+                openLinks(input,origin:"clipboard")
             } label:{Label("直接预览",systemImage:"eye").foregroundStyle(Color.onAction).frame(maxWidth:.infinity)}
             .buttonStyle(.glassProminent).controlSize(.large).tint(.action).disabled(busy)
         }.panel()
@@ -605,8 +610,11 @@ struct Root:View {
         lookup?.cancel();focused=false;busy=true;tab=0;hint=""
         lookup=Task {
             defer{if !Task.isCancelled {busy=false}}
-            if url==link,card==nil,let clipTask {
-                await clipTask.value
+            guard !Task.isCancelled else{return}
+            // A clipboard tap may race a cached or network result. Recheck
+            // after queue recovery, but keep explicit manual refreshes fresh.
+            if url==link,card==nil || origin=="clipboard" {
+                if card==nil {await clipboardPreview.waitForCandidate()}
                 guard !Task.isCancelled else{return}
                 if url==link,let card {present(card,input:url);return}
             }
@@ -637,7 +645,7 @@ struct Root:View {
         }
     }
     private func showDownloads(_ destination:DownloadDestination) {
-        clipTask?.cancel();lookup?.cancel();busy=false
+        stopClipboardPreview(resume:true);lookup?.cancel();busy=false
         closePreview();focused=false
         downloadDestination=destination
         tab=1
@@ -674,38 +682,60 @@ struct Root:View {
     }
     static func clipboardParts()->[String] {
         let board=UIPasteboard.general
-        var text=board.strings ?? []
-        if board.hasURLs {
-            for url in board.urls ?? [] where !text.contains(where:{$0.contains(url.absoluteString)}) {
-                text.append(url.absoluteString)
-            }
-        }
-        return text
+        return ShareLinks.clipboardParts(board.strings ?? [],urls:board.hasURLs ? (board.urls ?? []):[])
+    }
+    private var canReadClipboard:Bool {
+        permissionsReady && sceneActive && incoming.pending==nil && autoClip && tab==0 && preview==nil && !busy
+    }
+    private func stopClipboardPreview(resume:Bool=false) {
+        if !resume {resumeClipboard=false}
+        else if link != nil,card==nil,clipboardPreview.isLoading {resumeClipboard=true}
+        clipTask?.cancel()
+        clipTask=nil
+        clipboardPreview.cancel()
     }
     func readPasteboard(){
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-TideUITest") || ProcessInfo.processInfo.arguments.contains("-GalleryProbe"){return}
         #endif
-        guard permissionsReady,sceneActive,incoming.pending==nil,autoClip,tab==0,preview==nil,!busy else{return}
+        guard canReadClipboard else{return}
         let pb=UIPasteboard.general
-        guard lastChange != pb.changeCount else{return}
-        lastChange=pb.changeCount
-        clipTask?.cancel();link=nil;card=nil;clipboardInput=ShareLinks()
-        guard pb.hasStrings || pb.hasURLs else{return}
+        let change=pb.changeCount
+        if lastChange==change {
+            // Continue only an interrupted preview. Reuse the parsed URL
+            // without reading clipboard contents a second time.
+            if resumeClipboard,let link,!clipboardInput.multiple {startClipboardPreview(link)}
+            return
+        }
+        stopClipboardPreview();link=nil;card=nil;clipboardInput=ShareLinks()
+        guard pb.hasStrings || pb.hasURLs else{lastChange=change;return}
         clipTask=Task {
-            guard !Task.isCancelled else{return}
-            let links=await ShareLinks.scan(Self.clipboardParts())
-            guard !Task.isCancelled,let u=links.first else{return}
+            guard !Task.isCancelled,canReadClipboard,pb.changeCount==change else{return}
+            let links=await ShareLinks.scan(pb.strings ?? [],representations:pb.hasURLs ? (pb.urls ?? []):[])
+            guard !Task.isCancelled,canReadClipboard,pb.changeCount==change else{return}
+            lastChange=change
+            guard let u=links.first else{return}
             clipboardInput=links
             if links.multiple {link=u;return}
-            let direct=["mp4","mov","m4v","jpg","jpeg","webp","png","heic"].contains(u.pathExtension.lowercased())
             link=u
-            // Reuse the saved cover before the network response. Refresh the
-            // card in place without replacing a viewer the user already opened.
-            if let last=await HistoryItem.preview(for:u),!Task.isCancelled {card=last;RequestTrace.action("clipboard.snapshot",trace:last.id,values:TracePrivacy.endpoint(u))}
-            guard !Task.isCancelled,Site.detect(u) != .web || direct || u.host?.lowercased()=="t.cn" else{return}
-            if let post=try? await Resolver.resolve(u,retries:0,origin:"clipboard"),!Task.isCancelled,
-               card==nil || !post.images.isEmpty || !post.videos.isEmpty {card=post}
+            startClipboardPreview(u)
+        }
+    }
+    private func startClipboardPreview(_ u:URL) {
+        resumeClipboard=false
+        let direct=["mp4","mov","m4v","jpg","jpeg","webp","png","heic"].contains(u.pathExtension.lowercased())
+        let allowed=Site.detect(u) != .web || direct || u.host?.lowercased()=="t.cn"
+        let remote:ClipboardPreview<Post>.Load?
+        if allowed {
+            remote={try? await Resolver.resolve(u,retries:0,origin:"clipboard")}
+        } else {remote=nil}
+        clipboardPreview.start(cached:{await HistoryItem.preview(for:u)},remote:remote,
+                               containsMedia:{!$0.images.isEmpty || !$0.videos.isEmpty}) { post,source in
+            guard autoClip, link==u else{return}
+            card=post
+            if source == .history {
+                RequestTrace.action("clipboard.snapshot",trace:post.id,values:TracePrivacy.endpoint(u))
+            }
         }
     }
 }

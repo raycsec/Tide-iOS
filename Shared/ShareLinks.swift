@@ -53,7 +53,7 @@ struct ShareLinks:Equatable,Sendable {
     }
 
     init(_ text:String=""){self.init(parts:[text])}
-    init(parts:[String]) {
+    init(parts:[String],representations:[URL]=[]) {
         var found=Set<String>(), values=[URL](), duplicateCount=0
         for part in parts where !part.isEmpty {
             if Task.isCancelled {break}
@@ -64,12 +64,44 @@ struct ShareLinks:Equatable,Sendable {
                 if found.insert(Self.key(url)).inserted {values.append(url)} else {duplicateCount+=1}
             }
         }
+        // Extra pasteboard representations do not count as repeated
+        // links typed by the user. Compare entire links, including queries.
+        for item in representations {
+            if Task.isCancelled {break}
+            guard let parsed=Self.representation(item) else{continue}
+            if found.insert(Self.key(parsed)).inserted {values.append(parsed)}
+        }
         urls=values;repeats=duplicateCount
     }
 
+    private static func representation(_ url:URL)->URL? {
+        guard let scheme=url.scheme?.lowercased(),scheme=="https" || scheme=="http" else{return nil}
+        return parse(url.absoluteString[...])
+    }
+
+    // Some apps publish both text and URL representations. Only the
+    // original text can contain an embedded URL. Appended URL strings
+    // are deduplicated by exact value, never by a signed URL prefix.
+    static func clipboardParts(_ text:[String],urls:[URL])->[String] {
+        guard !urls.isEmpty else{return text}
+        var output=text
+        var seen=Set(text)
+        var detected=Set(ShareLinks(parts:text).urls.map(Self.key))
+        for url in urls {
+            if Task.isCancelled {return []}
+            let raw=url.absoluteString
+            guard seen.insert(raw).inserted else{continue}
+            if let parsed=Self.representation(url), !detected.insert(Self.key(parsed)).inserted {continue}
+            output.append(raw)
+        }
+        return output
+    }
+
     /// Pasting a long file should not block keyboard events on the main actor.
-    static func scan(_ parts:[String])async->ShareLinks {
-        let worker=Task.detached(priority:.userInitiated){ ShareLinks(parts:parts) }
+    static func scan(_ parts:[String],representations:[URL]=[])async->ShareLinks {
+        let worker=Task.detached(priority:.userInitiated){
+            ShareLinks(parts:parts,representations:representations)
+        }
         return await withTaskCancellationHandler {
             await worker.value
         } onCancel:{worker.cancel()}

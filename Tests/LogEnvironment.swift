@@ -23,6 +23,25 @@ enum LogChecks {
         let response=TracePrivacy.response(body,mime:"application/json")
         precondition(response["server.code"]=="10008" && response["server.message"]?.contains("permission denied")==true)
         precondition(!response.values.joined().contains("OMIT"))
+        for fragment in ["sig", "sign", "auth_key", "item_id"] {
+            precondition(!TracePrivacy.text("failed \(fragment)=OMIT").contains("OMIT"))
+        }
+        precondition(!TracePrivacy.text("redirect #!/article/OMIT").contains("OMIT"))
+        let unsafe:[String:Any]=[
+            "success":false,"code":"-8","message":"permission denied sig=OMIT",
+            "reason":"redirect #/story/OMIT","status":"OMIT","error_description":"unknown user OMIT",
+            "error":["detail":"https%253A%252F%252Fexample.org%252Fwatch%253Fsig%253DOMIT","msg":"OMIT"]
+        ]
+        let hidden=TracePrivacy.response(try JSONSerialization.data(withJSONObject:unsafe),mime:"application/json")
+        precondition(hidden["server.code"]=="-8" && hidden["server.success"]=="0")
+        precondition(hidden["server.message"]=="permission denied" && hidden["server.msg"] != nil)
+        precondition(hidden["server.detail"] != nil && !hidden.values.joined().contains("OMIT"))
+        let transport=NSError(domain:NSURLErrorDomain,code:-1001,userInfo:[
+            NSLocalizedDescriptionKey:"Operation timed out sig=OMIT",
+            NSLocalizedFailureReasonErrorKey:"sign=OMIT", NSDebugDescriptionErrorKey:"auth_key=OMIT"])
+        let details=RequestTrace.error(transport)
+        precondition(details["error.message"]=="timed out" && details["error.code"]=="-1001")
+        precondition(!details.values.joined().contains("OMIT"))
         let blocked=URL(string:"https://example.org/404?error_code=300031&redirectPath=OMIT&error_msg=当前笔记暂时无法浏览%20OMIT")!
         let redirect=RequestTrace.http(request,HTTPURLResponse(url:blocked,statusCode:200,httpVersion:"1.1",headerFields:["Content-Type":"text/html"])!)
         precondition(redirect["server.error_code"]=="300031" && redirect["final.route"]=="/404" && redirect["landing"]=="error")

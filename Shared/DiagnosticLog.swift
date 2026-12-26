@@ -148,7 +148,7 @@ struct DiagnosticEntry:Codable,Identifiable,Sendable {
             return domain+" · fallback="+fallback
         }
         let keys=["operation","progress_origin","method","status","server.code","server.error_code","server.errno","server.message","error.domain","error.code","error.message","reason","host","route","stage","platform","failure","media","resolution","signal","hang_ms","outcome"]
-        return keys.compactMap{fields[$0]}.filter{!$0.isEmpty}.joined(separator:" · ")
+        return keys.compactMap{fields[$0]}.filter{!$0.isEmpty && $0 != "[redacted]"}.joined(separator:" · ")
     }
     var category:String {
         switch event {

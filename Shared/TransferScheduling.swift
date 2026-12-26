@@ -186,6 +186,7 @@ enum QueuedRecords {
 
     struct Batch: Sendable {
         let staging: URL
+        let remaining: Int64
         let records: [Record]
         let lease: StorageMaintenance.ExportLease?
 
@@ -201,14 +202,19 @@ enum QueuedRecords {
         await withCheckedContinuation { continuation in
             worker.async {
                 let staging = previous?.staging ?? root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                let lease = previous?.lease ?? (StorageMaintenance.directory(Space.root)
+                // One capacity query per slice. Deduct each encoded row,
+                // including the workspace allocation, before opening its file.
+                var remaining = min(previous?.remaining ?? .max, Transfer.recordRoom())
+                if previous == nil { remaining = max(0, remaining - Transfer.recordOverhead) }
+                let lease = previous?.lease ?? (remaining > Transfer.recordOverhead && StorageMaintenance.directory(Space.root)
                     ? try? StorageMaintenance.ExportLease(staging) : nil)
                 let records = rows.map { row -> Record in
                     let folder = staging.appendingPathComponent(row.id.uuidString, isDirectory: true)
-                    let failure: DownloadBudget.Failure? = lease == nil ? .space : row.writeFailure(in: folder)
+                    let failure: DownloadBudget.Failure? = lease == nil || remaining <= Transfer.recordOverhead
+                        ? .space : row.stageRecord(in: folder, remaining: &remaining)
                     return Record(id: row.id, generation: row.generation, folder: folder, failure: failure)
                 }
-                continuation.resume(returning: Batch(staging: staging, records: records, lease: lease))
+                continuation.resume(returning: Batch(staging: staging, remaining: remaining, records: records, lease: lease))
             }
         }
     }

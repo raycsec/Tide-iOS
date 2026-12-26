@@ -1,4 +1,7 @@
 import Foundation
+#if MAIN_APP && os(iOS) && canImport(os.proc)
+import os.proc
+#endif
 
 /// One database for the app and share extension. The caller serializes the
 /// connection in this process. SQLite arbitrates read/write transactions
@@ -15,6 +18,13 @@ final class HistoryDatabase {
     private static var marker: URL { Space.root.appendingPathComponent("history.ready") }
     private static var journal: URL { Space.root.appendingPathComponent("history.sqlite-wal") }
     private static let mib: Int64 = 1 << 20
+    // Only fixed-width, nonunique digests can be sorted in bulk. Keep
+    // the unique key, variable-length aliases and references live on insert.
+    private static let digestIndexes = [
+        "CREATE INDEX original ON works(source)",
+        "CREATE INDEX same_id ON works(identity)",
+        "CREATE INDEX cover ON works(snapshot)"
+    ]
     private static let schema = """
         CREATE TABLE meta(id TEXT NOT NULL PRIMARY KEY, firstOpen REAL NOT NULL,
                           oldSize INTEGER, oldDate REAL, oldNumber TEXT);
@@ -24,10 +34,7 @@ final class HistoryDatabase {
             snapshot TEXT NOT NULL, version TEXT NOT NULL, payload BLOB NOT NULL
         );
         CREATE INDEX recent ON works(updated DESC,key DESC);
-        CREATE INDEX original ON works(source);
         CREATE INDEX short_link ON works(alias) WHERE alias IS NOT NULL;
-        CREATE INDEX same_id ON works(identity);
-        CREATE INDEX cover ON works(snapshot);
         CREATE TABLE extra_files(key TEXT NOT NULL REFERENCES works(key) ON DELETE CASCADE,
                                   name TEXT NOT NULL, PRIMARY KEY(key,name)) WITHOUT ROWID;
         CREATE INDEX extras ON extra_files(name);
@@ -85,6 +92,7 @@ final class HistoryDatabase {
         if version == 0 {
             guard try db.int("SELECT count(*) FROM sqlite_master") == 0 ||
                     (1...2).contains(db.int("PRAGMA user_version")) else { throw Failure.invalid }
+            try db.execute("PRAGMA temp_store=FILE")
             try db.configureVacuum(importProgress: progress)
         }
         let journalMode = maintenanceOnly ? "PRAGMA journal_mode" : "PRAGMA journal_mode=WAL"
@@ -241,15 +249,32 @@ final class HistoryDatabase {
     // Small legacy rows can cost many times their JSON size after indexing.
     // Count actual dirty pages while importing. Both WAL and main file can
     // exist at their full size until the first successful checkpoint.
-    private static func checkImportSpace(_ db: SQL) throws {
+    private static func checkImportSpace(_ db: SQL, indexing rows: Int64 = 0) throws {
         let pages = try db.int("PRAGMA page_count")
         let size = try db.int("PRAGMA page_size")
         guard pages >= 0, (512...65536).contains(size),
               pages <= DownloadBudget.maximumTransferBytes / (size * 3) else { throw Failure.space }
         let remainingMain = max(0, pages * size - (Stamp(HistoryItem.path)?.bytes ?? 0))
         let remainingLog = max(0, pages * (size + 24) + 32 - (Stamp(journal)?.bytes ?? 0))
-        guard DownloadBudget.permitsWrite(remainingMain + remainingLog + 256 * 1024, at: Space.root)
+        // One index at a time. Reserve the index in both files, external
+        // sort runs and at most one dirty page cache for the statement.
+        guard rows >= 0, rows <= DownloadBudget.maximumTransferBytes / 384 else { throw Failure.space }
+        let scratch = rows == 0 ? 0 : rows * 384 + min(pages * size, 6 * mib)
+        guard DownloadBudget.permitsWrite(remainingMain + remainingLog + scratch + 256 * 1024, at: Space.root)
         else { throw Failure.space }
+    }
+
+    private static func raiseImportCache(_ db: SQL, bytes: Int64) throws -> Int64? {
+        #if MAIN_APP && os(iOS) && canImport(os.proc)
+        if bytes >= 8 * mib, os_proc_available_memory() >= 64 * 1024 * 1024 {
+            let current = try db.int("PRAGMA cache_size")
+            if current == -2048 {
+                try db.execute("PRAGMA cache_size=-6144")
+                return current
+            }
+        }
+        #endif
+        return nil
     }
 
     private static func install(_ db: SQL) throws {
@@ -261,6 +286,11 @@ final class HistoryDatabase {
               DownloadBudget.permitsWrite(256 * 1024 + cost * 3, at: Space.root)
         else { throw Failure.space }
         try db.execute(schema)
+        // Fall back to incremental updates on memory-only SQLite builds.
+        let bulk = old != nil && (try? db.int("SELECT sqlite_compileoption_used('TEMP_STORE=3')")) == 0
+        if !bulk {
+            for index in digestIndexes { try db.execute(index) }
+        }
         let oldNumber = old?.fileNumber.map { String($0) }
         try db.run("INSERT INTO meta VALUES(?,?,?,?,?)",
                    [.text(UUID().uuidString), .real(Date().timeIntervalSinceReferenceDate),
@@ -271,6 +301,10 @@ final class HistoryDatabase {
         let favorites = HistoryFavorites.legacy()
         for key in favorites { try add.run([.text(key)]) }
         guard let old else { return }
+        var savedCache = try raiseImportCache(db, bytes: cost)
+        defer {
+            if let savedCache { try? db.execute("PRAGMA cache_size=\(savedCache)") }
+        }
         let insert = try db.prepare("INSERT OR IGNORE INTO works " + columns)
         let extra = try db.prepare("INSERT OR IGNORE INTO extra_files VALUES(?,?)")
         var count: Int64 = 0, scanned: Int64 = 0
@@ -291,6 +325,18 @@ final class HistoryDatabase {
             else { try extra.run([values[0], .text(item.hashKey)]) }
             if scanned % 128 == 0 { try checkImportSpace(db) }
         }
+        if let current = savedCache {
+            try db.execute("PRAGMA cache_size=\(current)")
+            savedCache = nil
+        }
+        if bulk {
+            for index in digestIndexes {
+                try Task.checkCancellation()
+                try checkImportSpace(db, indexing: count)
+                try db.execute(index)
+            }
+        }
+        try Task.checkCancellation()
         try checkImportSpace(db)
         guard try db.int("SELECT count(*) FROM works") == count,
               try db.first("PRAGMA quick_check(1)") == "ok",

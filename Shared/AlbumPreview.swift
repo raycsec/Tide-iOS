@@ -207,11 +207,8 @@ extension PreviewSource {
 
 enum PreviewPoster {
     private struct Key: Hashable, Sendable {
-        let url: URL
+        let source: String
         let pixels: Int
-        let modified: Date
-        let bytes: Int64
-        let number: UInt64?
     }
 
     #if MAIN_APP
@@ -225,7 +222,12 @@ enum PreviewPoster {
               let stamp = StorageMaintenance.Stamp(url), stamp.bytes > 0,
               FileManager.default.isReadableFile(atPath: url.path) else { return nil }
         let side = min(PreviewLimits.displaySide, max(1, pixels))
-        let key = Key(url: url, pixels: side, modified: stamp.modified, bytes: stamp.bytes, number: stamp.fileNumber)
+        let source = stamp.cacheKey(url)
+        let key = Key(source: source, pixels: side)
+        let lookup = await ImagePipeline.shared.poster(source, pixels: side)
+        if let hit = lookup.image {
+            return !Task.isCancelled && StorageMaintenance.Stamp(url) == stamp ? hit : nil
+        }
         let frame = await frames.value(for: key, urgent: side <= 192 || side > 640) {
             guard !Task.isCancelled, StorageMaintenance.Stamp(url) == stamp else { return nil }
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
@@ -235,7 +237,10 @@ enum PreviewPoster {
                 for seconds in [1.0, 0.0] {
                     guard !Task.isCancelled else { return nil }
                     if let image = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)) {
-                        return Task.isCancelled ? nil : UIImage(cgImage: image.image)
+                        guard !Task.isCancelled, StorageMaintenance.Stamp(url) == stamp else { return nil }
+                        let result = UIImage(cgImage: image.image)
+                        await ImagePipeline.shared.rememberPoster(result, source: source, pixels: side, version: lookup.version)
+                        return result
                     }
                 }
                 return nil

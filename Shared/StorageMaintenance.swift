@@ -14,8 +14,27 @@ enum StorageMaintenance {
 
     struct Stamp: Equatable {
         let modified: Date
+        let created: Date?
         let bytes: Int64
         let fileNumber: UInt64?
+
+        func cacheKey(_ url: URL) -> String {
+            url.absoluteString + "@\(fileNumber ?? 0):\(bytes):\(modified.timeIntervalSinceReferenceDate.bitPattern):\(created?.timeIntervalSinceReferenceDate.bitPattern ?? 0)"
+        }
+
+        func permitsThumbnail(now: Date = Date()) -> Bool {
+            (fileNumber ?? 0) != 0 && modified <= now && (created ?? modified) <= now
+        }
+
+        // Exact metadata, with no path or container alias in the identifier.
+        // A file prepared before the previous poster may have older dates.
+        var thumbnailKey: String {
+            [fileNumber ?? 0, UInt64(bytes), modified.timeIntervalSinceReferenceDate.bitPattern,
+             created?.timeIntervalSinceReferenceDate.bitPattern ?? 0].map {
+                let value = String($0, radix: 16)
+                return String(repeating: "0", count: 16 - value.utf8.count) + value
+            }.joined()
+        }
 
         init?(_ url: URL, type: FileAttributeType = .typeRegular) {
             guard url.isFileURL, let attributes = try? fm.attributesOfItem(atPath: url.path),
@@ -23,6 +42,7 @@ enum StorageMaintenance {
                   let modified = attributes[.modificationDate] as? Date,
                   let size = attributes[.size] as? NSNumber, size.int64Value >= 0 else { return nil }
             self.modified = modified
+            created = attributes[.creationDate] as? Date
             bytes = size.int64Value
             fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
         }
@@ -83,11 +103,30 @@ enum StorageMaintenance {
     enum Thumbnail: String, CaseIterable, Sendable {
         case jpeg = "thumbnail.jpg", png = "thumbnail.png"
         static let limit = 1 << 20
-        var alternate: Self { self == .jpeg ? .png : .jpeg }
+
+        func name(for movie: URL, stamp: Stamp) -> String {
+            "thumbnail.v1.\(movie.lastPathComponent).\(stamp.thumbnailKey)." + (self == .jpeg ? "jpg" : "png")
+        }
+
+        // Only names for the app's own fixed movie outputs are disposable.
+        static func source(_ name: String) -> String? {
+            guard name.hasPrefix("thumbnail.v1.") else { return nil }
+            let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 6, parts[5] == "jpg" || parts[5] == "png",
+                  digest(String(parts[4])) else { return nil }
+            let movie = String(parts[2]) + "." + parts[3]
+            if movie == "motion.mp4" || movie == "merged.mov" { return movie }
+            guard parts[2] == "video", (1...12).contains(parts[3].utf8.count),
+                  parts[3].utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) }) else { return nil }
+            return movie
+        }
+
+        static func owns(_ name: String) -> Bool {
+            Self(rawValue: name) != nil || source(name) != nil
+        }
     }
 
-    /// A poster may outlive a retry of the same transfer. Only consult it
-    /// while the local movie is readable and no newer than the poster.
+    /// A poster may outlive a retry of the same transfer.
     static func thumbnailSource(_ movies: [URL]) -> (URL, Stamp)? {
         for movie in movies {
             let folder = movie.deletingLastPathComponent()
@@ -100,10 +139,11 @@ enum StorageMaintenance {
     }
 
     static func thumbnailCandidates(for movie: URL, stamp: Stamp) -> [URL] {
+        guard stamp.permitsThumbnail() else { return [] }
         let folder = movie.deletingLastPathComponent()
         var files = [(URL, Date)]()
         for type in Thumbnail.allCases {
-            let file = folder.appendingPathComponent(type.rawValue)
+            let file = folder.appendingPathComponent(type.name(for: movie, stamp: stamp))
             guard let version = Stamp(file), version.bytes > 0, version.bytes <= Thumbnail.limit,
                   version.modified >= stamp.modified else { continue }
             files.append((file, version.modified))
@@ -111,18 +151,36 @@ enum StorageMaintenance {
         return files.sorted { $0.1 > $1.1 }.map(\.0)
     }
 
-    /// Publish before retiring the other format. A replacement written by a
-    /// concurrent worker must survive the cleanup of the previously seen file.
+    /// Lookups use two direct paths. Only a cold publication and scheduled
+    /// maintenance inspect siblings, never stream parts or nested downloads.
+    private static func entries(in folder: URL) -> FileManager.DirectoryEnumerator? {
+        fm.enumerator(at: folder, includingPropertiesForKeys: nil,
+                      options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles])
+    }
+
+    /// Publish before retiring legacy names, old versions and the other format.
     static func writeThumbnail(_ data: Data, as type: Thumbnail, for movie: URL, stamp: Stamp) -> Bool {
         let folder = movie.deletingLastPathComponent()
-        guard !Task.isCancelled, !data.isEmpty, data.count <= Thumbnail.limit, stamp.bytes > 0,
-              Thumbnail(rawValue: movie.lastPathComponent) == nil,
+        let name = type.name(for: movie, stamp: stamp)
+        guard !Task.isCancelled, !data.isEmpty, data.count <= Thumbnail.limit, stamp.bytes > 0, stamp.permitsThumbnail(),
+              Thumbnail.source(name) == movie.lastPathComponent,
               UUID(uuidString: folder.lastPathComponent) != nil, directory(folder),
               directory(folder.deletingLastPathComponent()), Stamp(movie) == stamp else { return false }
-        let destination = folder.appendingPathComponent(type.rawValue)
-        let other = folder.appendingPathComponent(type.alternate.rawValue)
-        let previous = Stamp(other)
+        let destination = folder.appendingPathComponent(name)
         guard !fm.fileExists(atPath: destination.path) || Stamp(destination) != nil else { return false }
+        var previous = [(URL, Stamp)]()
+        if let files = entries(in: folder) {
+            for case let file as URL in files {
+                if Task.isCancelled { return false }
+                let other = file.lastPathComponent
+                guard other != name, Thumbnail.owns(other), let old = Stamp(file) else { continue }
+                // A late primary-track frame must not retire a completed merge.
+                if movie.lastPathComponent != "merged.mov", Thumbnail.source(other) == "merged.mov" { continue }
+                previous.append((file, old))
+                if previous.count == 8 { break } // Remaining debris is handled by the bounded sweep.
+            }
+        }
+        guard !Task.isCancelled, Stamp(movie) == stamp else { return false }
         do {
             #if os(iOS)
             try data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -131,7 +189,10 @@ enum StorageMaintenance {
             #endif
         } catch { return false }
         guard Stamp(movie) == stamp, Stamp(destination)?.bytes == Int64(data.count) else { return false }
-        if let previous { remove(other, ifUnchanged: previous) }
+        for (file, old) in previous {
+            guard !Task.isCancelled, Stamp(movie) == stamp else { break }
+            remove(file, ifUnchanged: old)
+        }
         return true
     }
 
@@ -140,19 +201,33 @@ enum StorageMaintenance {
                                keeping protected: Set<UUID> = []) {
         guard directory(root),
               maxBytes >= 0, maxCount >= 0,
-              let dirs = fm.enumerator(at: root, includingPropertiesForKeys: nil,
-                                       options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return }
-        var candidates = [(URL, Stamp, Int64)]()
+              let dirs = entries(in: root) else { return }
+        typealias Candidate = (url: URL, stamp: Stamp, cost: Int64, bound: Bool)
+        func preferred(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
+            if lhs.bound != rhs.bound { return lhs.bound }
+            return lhs.stamp.modified > rhs.stamp.modified
+        }
+        var candidates = [Candidate]()
         var remaining = maxBytes
         var overBytes = false, overCount = false
         let countTarget = maxCount - maxCount / 4
         for case let folder as URL in dirs {
             if Task.isCancelled { return }
             guard let id = UUID(uuidString: folder.lastPathComponent), !protected.contains(id),
-                  directory(folder) else { continue }
-            for type in Thumbnail.allCases {
-                let file = folder.appendingPathComponent(type.rawValue)
-                guard let stamp = Stamp(file) else { continue }
+                  directory(folder), let files = entries(in: folder) else { continue }
+            for case let file as URL in files {
+                if Task.isCancelled { return }
+                let name = file.lastPathComponent
+                let source = Thumbnail.source(name)
+                guard source != nil || Thumbnail(rawValue: name) != nil, let stamp = Stamp(file) else { continue }
+                if !all, let source {
+                    let movie = folder.appendingPathComponent(source)
+                    guard let current = Stamp(movie), current.bytes > 0,
+                          Thumbnail.allCases.contains(where: { $0.name(for: movie, stamp: current) == name }) else {
+                        remove(file, ifUnchanged: stamp)
+                        continue
+                    }
+                }
                 let age = now.timeIntervalSince(stamp.modified)
                 if all || maxCount == 0 || stamp.bytes == 0 || stamp.bytes > min(maxBytes, Int64(Thumbnail.limit)) ||
                     age > 14 * 86400 || age < -86400 {
@@ -162,13 +237,13 @@ enum StorageMaintenance {
                 let allocated = (try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
                 let cost = max(stamp.bytes, Int64(allocated))
                 if cost > remaining { overBytes = true } else { remaining -= cost }
-                candidates.append((file, stamp, cost))
+                candidates.append((file, stamp, cost, source != nil))
                 // Bound the sort buffer even when recovering a legacy cache with
                 // many more files than the current limit. Keep the newest entries.
                 if candidates.count > maxCount, candidates.count - maxCount >= max(maxCount, 128) {
                     overCount = true
-                    candidates.sort { $0.1.modified > $1.1.modified }
-                    for (old, version, _) in candidates.dropFirst(countTarget) {
+                    candidates.sort(by: preferred)
+                    for (old, version, _, _) in candidates.dropFirst(countTarget) {
                         if Task.isCancelled { return }
                         remove(old, ifUnchanged: version)
                     }
@@ -180,9 +255,9 @@ enum StorageMaintenance {
         guard overBytes || overCount else { return }
         remaining = overBytes ? maxBytes - maxBytes / 4 : maxBytes
         let limit = overCount ? countTarget : maxCount
-        candidates.sort { $0.1.modified > $1.1.modified }
+        candidates.sort(by: preferred)
         var count = 0
-        for (file, stamp, size) in candidates {
+        for (file, stamp, size, _) in candidates {
             if Task.isCancelled { return }
             if count < limit && size <= remaining {
                 count += 1

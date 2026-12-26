@@ -108,10 +108,46 @@ struct Transfer:Identifiable,Codable {
     func write() -> Bool { writeFailure() == nil }
 
     func writeFailure() -> DownloadBudget.Failure? {
-        return writeFailure(in: folder)
+        return writeFailure(replacingOnly: false)
     }
 
-    func writeFailure(in folder: URL) -> DownloadBudget.Failure? {
+    fileprivate func writeFailure(replacingOnly: Bool) -> DownloadBudget.Failure? {
+        let room = Self.recordRoom()
+        // A new failure on a full device has no stale record to retire.
+        // Skip re-encoding the same potentially large payload on MainActor.
+        if room <= Self.recordOverhead && !StorageMaintenance.directory(folder) { return .space }
+        return saveRecord(in: folder, unpublished: false, replacingOnly: replacingOnly) { bytes in
+            if bytes <= room { return true }
+            // A failed or cancelled transfer must be able to replace its own
+            // active metadata even when the reserve is all that remains.
+            guard !active else { return false }
+            return Checkpoint(file("task.json"))?.read(id) != nil || Self.recover(folder, id: id) != nil
+        }
+    }
+
+    // Allow for block rounding and directory entries in addition to JSON.
+    static let recordOverhead: Int64 = 16 * 1024
+
+    static func recordRoom() -> Int64 {
+        guard let free = DownloadBudget.freeBytes(at: Space.root), free > DownloadBudget.reserve else { return 0 }
+        return free - DownloadBudget.reserve
+    }
+
+    func stageRecord(in folder: URL, remaining: inout Int64) -> DownloadBudget.Failure? {
+        let staging = folder.deletingLastPathComponent()
+        guard phase == .waiting, pendingStart == .start, session == Space.own,
+              folder.lastPathComponent == id.uuidString,
+              staging.deletingLastPathComponent() == Space.root.appendingPathComponent(StorageMaintenance.queuedRecords, isDirectory: true),
+              StorageMaintenance.ExportLease.active(staging) else { return .invalid }
+        return saveRecord(in: folder, unpublished: true) { bytes in
+            guard remaining >= bytes else { return false }
+            remaining -= bytes
+            return true
+        }
+    }
+
+    private func saveRecord(in folder: URL, unpublished: Bool, replacingOnly: Bool = false,
+                            permits: (Int64) -> Bool) -> DownloadBudget.Failure? {
         guard safeRecord else{return .invalid}
         guard StorageMaintenance.directory(Space.root) else{return .space}
         do {
@@ -146,8 +182,19 @@ struct Transfer:Identifiable,Codable {
                 }
                 guard data.count<=DownloadBudget.maximumRecordBytes else{return .tooLarge}
             }
-            try StorageMaintenance.ensureDirectory(folder)
-            try data.write(to:folder.appendingPathComponent("task.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            guard permits(Int64(data.count) + Self.recordOverhead) else { return .space }
+            let target = folder.appendingPathComponent("task.json")
+            if unpublished {
+                // This directory is private until the main actor publishes
+                // the complete row with an exclusive same-volume rename.
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                try data.write(to: target, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+            } else {
+                if replacingOnly {
+                    guard StorageMaintenance.directory(folder) else { return .space }
+                } else { try StorageMaintenance.ensureDirectory(folder) }
+                try data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
             return nil
         } catch {return .space}
     }
@@ -265,6 +312,20 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     var rows: [Transfer] { store.rows }
     var activeCount: Int { store.activeCount }
     func transfer(_ id: UUID) -> Transfer? { store.transfer(id) }
+    // Protected files can be temporarily inaccessible without being deleted.
+    private static func confirmedMissing(_ folder:URL)->Bool {
+        do { _ = try FileManager.default.attributesOfItem(atPath:folder.path);return false }
+        catch CocoaError.fileReadNoSuchFile {return true}
+        catch CocoaError.fileNoSuchFile {return true}
+        catch {return false}
+    }
+    func retainsFailedRecord(_ id:UUID)->Bool {
+        if dirtyRecords.contains(id) && !deferredFolders.contains(id) {return true}
+        return !Self.confirmedMissing(Space.root.appendingPathComponent(id.uuidString,isDirectory:true))
+    }
+    private func clearDeferred(_ id:UUID) {
+        if dirtyRecords.remove(id) != nil { deferredFolders.remove(id) }
+    }
     func canHandoff(_ ids:Set<UUID>)->Bool {
         guard ids.isDisjoint(with:dirtyRecords) else { return false }
         return uncheckpointed.isEmpty || ids.allSatisfy { uncheckpointed[$0] == nil }
@@ -292,6 +353,9 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     var draining=Set<String>()
     var uncheckpointed=[UUID:UUID]()
     private var dirtyRecords=Set<UUID>()
+    // A peer can remove a prior interrupted record, never a memory-only row.
+    private var deferredFolders=Set<UUID>()
+    private var recordRetry:Task<Void,Never>?
     private var retryWaiters=Set<UUID>()
     var monitor=DownloadBudget.Monitor()
     var responseBudgets=[ObjectIdentifier:DownloadBudget.Body]()
@@ -430,11 +494,39 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     private func refreshInventory(requireFresh: Bool) async {
         // A previous write may have failed on a full volume. A newer in-memory
         // terminal state must take precedence over a stale running record.
-        for id in Array(dirtyRecords) {
-            guard let item=transfer(id) else{dirtyRecords.remove(id);continue}
-            if item.write() {dirtyRecords.remove(id);inventory.changed(id)}
-        }
+        await retryDeferredRecords()
         await inventory.read(initialOnly:false, requireFresh:requireFresh) { [self] in install($0,changed:$1) }
+    }
+
+    /// Foreground refresh, manual cache reclaim and a background wake can
+    /// overlap. Share one bounded pass. Never retry a deleted or replaced row.
+    func retryDeferredRecords() async {
+        if let recordRetry {await recordRetry.value;return}
+        guard !dirtyRecords.isEmpty else{return}
+        let ids=Array(dirtyRecords)
+        let retry=Task { @MainActor in
+            defer {recordRetry=nil}
+            var yieldAt=ContinuousClock.now.advanced(by:.milliseconds(2))
+            for id in ids {
+                if ContinuousClock.now >= yieldAt {
+                    await Task.yield()
+                    yieldAt=ContinuousClock.now.advanced(by:.milliseconds(2))
+                }
+                guard dirtyRecords.contains(id) else{continue}
+                guard let item=transfer(id) else{clearDeferred(id);continue}
+                let replacing=deferredFolders.contains(id)
+                if item.writeFailure(replacingOnly:replacing)==nil {
+                    clearDeferred(id)
+                    inventory.changed(id)
+                } else if replacing && Self.confirmedMissing(item.folder) {
+                    clearDeferred(id)
+                    // The peer already removed it. Retire only the local row.
+                    rejectDuplicate(item)
+                }
+            }
+        }
+        recordRetry=retry
+        await retry.value
     }
 
     func reload(requireFresh: Bool = false, ifCurrent: @MainActor () -> Bool = {true}) async {
@@ -498,7 +590,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     func put(_ t:Transfer,persist:Bool=true,progressOrigin:String="state_update") -> Bool {
         // Do not start a task whose identity cannot survive a relaunch.
         // A terminal error is still visible in memory on a full volume.
-        let failure=persist ? t.writeFailure():nil
+        let failure=persist ? (deferredFolders.contains(t.id) ? t.writeFailure(replacingOnly:true) : t.writeFailure()) : nil
         if let failure,t.active {
             stopForBudget(t,failure:failure)
             return false
@@ -506,10 +598,13 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         let committed=failure==nil
         if persist {
             uncheckpointed[t.id]=nil
-            if committed {dirtyRecords.remove(t.id)}
+            if committed {clearDeferred(t.id)}
             else {
                 dirtyRecords.insert(t.id)
-                t.quarantineStaleRecord()
+                if !Self.confirmedMissing(t.folder) {
+                    deferredFolders.insert(t.id)
+                    t.quarantineStaleRecord()
+                }
             }
         }
         let before=transfer(t.id)
@@ -1034,6 +1129,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         notices.removed(removed,in:self)
         previewSnapshot=nil
         dirtyRecords.subtract(removed)
+        deferredFolders.subtract(removed)
         for id in removed {uncheckpointed[id]=nil;inventory.changed(id)}
         let change=store.remove(removed)
         events.send(change,activeCount:store.activeCount)

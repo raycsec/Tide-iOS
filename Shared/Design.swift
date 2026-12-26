@@ -114,7 +114,7 @@ actor ImagePipeline {
     private func sourceKey(_ url: URL) -> String {
         guard url.isFileURL, let stamp = StorageMaintenance.Stamp(url) else { return url.absoluteString }
         // A retry can replace a file at exactly the same path.
-        return url.absoluteString + "@\(stamp.fileNumber ?? 0):\(stamp.bytes):\(stamp.modified.timeIntervalSinceReferenceDate.bitPattern)"
+        return stamp.cacheKey(url)
     }
 
     private func cached(_ source: String, pixels: Int) -> UIImage? {
@@ -125,6 +125,26 @@ actor ImagePipeline {
 
     func cached(_ url: URL, pixels: Int) -> UIImage? {
         cached(sourceKey(url), pixels: pixels)
+    }
+
+    // Native video frames spend the existing image budget. Never substitute
+    // a 300 px download cover for the gallery's 640 px rendition.
+    func poster(_ source: String, pixels: Int) -> (image: UIImage?, version: UUID) {
+        guard pixels <= 640 else { return (nil, cacheVersion) }
+        let key = "poster:" + source
+        let hit = cached(key, pixels: pixels) ?? (pixels == 280 ? cached(key, pixels: 300) : nil)
+        return (hit, cacheVersion)
+    }
+
+    func rememberPoster(_ image: UIImage, source: String, pixels: Int, version: UUID) {
+        guard !Task.isCancelled, version == cacheVersion, pixels <= 640 else { return }
+        remember(image, key: "poster:" + source + "#\(pixels)")
+    }
+
+    private func remember(_ image: UIImage, key: String) {
+        guard let cg = image.cgImage else { return }
+        let cost = cg.bytesPerRow * cg.height
+        if cost <= cache.totalCostLimit { cache.setObject(image, forKey: key as NSString, cost: cost) }
     }
 
     /// Prefer an already visible mirror to waiting for the first CDN. If a
@@ -250,11 +270,8 @@ actor ImagePipeline {
            job.ticket == ticket, job.pixels == 640 { return false }
         guard flights[key]?.ticket == ticket, let job = flights.removeValue(forKey: key) else { return true }
         let latest = job.url.isFileURL && sourceKey(job.url) != job.source ? Result.unavailable : result
-        if cacheVersion == job.cacheVersion, case let .ready(image) = latest, let cg = image.cgImage {
-            let cost = cg.bytesPerRow * cg.height
-            if cost <= cache.totalCostLimit {
-                cache.setObject(image, forKey: (job.source + "#\(rendered)") as NSString, cost: cost)
-            }
+        if cacheVersion == job.cacheVersion, case let .ready(image) = latest {
+            remember(image, key: job.source + "#\(rendered)")
         }
         for reader in job.subscribers.values { reader.reply.resume(returning: latest) }
         return true

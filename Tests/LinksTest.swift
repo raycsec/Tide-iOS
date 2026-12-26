@@ -1,6 +1,15 @@
 import Foundation
 
 func testLinkList() {
+    let shortClipURL=URL(string:"https://example.org/clip?id=1")!
+    let longClipURL=URL(string:"https://example.org/clip?id=12")!
+    let clipParts=ShareLinks.clipboardParts([],urls:[longClipURL,shortClipURL,shortClipURL])
+    precondition(clipParts==[longClipURL.absoluteString,shortClipURL.absoluteString])
+    let sharedText="Watch "+longClipURL.absoluteString
+    precondition(ShareLinks.clipboardParts([sharedText],urls:[longClipURL])==[sharedText])
+    let mixedClip=ShareLinks(parts:[sharedText],representations:[longClipURL,shortClipURL])
+    precondition(mixedClip.urls==[longClipURL,shortClipURL] && mixedClip.repeats==0)
+    precondition(ShareLinks.clipboardParts([sharedText],urls:[shortClipURL])==[sharedText,shortClipURL.absoluteString])
     let input="""
     1. 一段文字 https://xhslink.com/o/A9Bcd 复制后打开
     2. http://XHSLINK.com/o/A9Bcd

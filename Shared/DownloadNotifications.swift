@@ -130,7 +130,7 @@ extension Transfer {
             // The app can delete a failed row while the extension still owns
             // its siblings. Check only prior errors in that marked batch.
             results.discardMissingErrors(in: item.resultBatch) {
-                StorageMaintenance.directory(Space.root.appendingPathComponent($0.uuidString, isDirectory: true))
+                center.retainsFailedRecord($0)
             }
         }
         guard let notice = results.finish(item.id, in: item.resultBatch, as: outcome, silenceSuccess: silent, metadata: { id in

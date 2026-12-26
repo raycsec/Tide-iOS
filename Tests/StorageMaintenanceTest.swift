@@ -86,8 +86,7 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         typealias Cache = StorageMaintenance
         let root = try folder(Space.folder, "Poster formats"), task = try folder(root)
         let video = try file(task, "video.mp4", age: 60)
-        let png = try file(task, "thumbnail.png", age: 30)
-        let jpg = task.appendingPathComponent("thumbnail.jpg")
+        let legacy = try file(task, "thumbnail.png", age: 30)
         let unrelated = try file(task, "cover.jpg")
         let inside = try file(folder(task), "thumbnail.jpg")
         let state = try file(task, "task.json")
@@ -95,30 +94,32 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         guard let (source, stamp) = Cache.thumbnailSource([task.appendingPathComponent("absent.mov"), video])
         else { preconditionFailure("Missing movie") }
         func candidates() -> [URL] { Cache.thumbnailCandidates(for: source, stamp: stamp) }
-        precondition(candidates() == [png] && source == video)
+        precondition(candidates().isEmpty && source == video, "Legacy covers have no source identity")
+        let jpg = task.appendingPathComponent(Cache.Thumbnail.jpeg.name(for: video, stamp: stamp))
+        let png = task.appendingPathComponent(Cache.Thumbnail.png.name(for: video, stamp: stamp))
         let encoded = Data(repeating: 1, count: 192)
         precondition(!Cache.writeThumbnail(Data(), as: .jpeg, for: video, stamp: stamp))
         precondition(!Cache.writeThumbnail(Data(count: Cache.Thumbnail.limit + 1), as: .jpeg, for: video, stamp: stamp))
         try fm.createDirectory(at: jpg, withIntermediateDirectories: false)
-        precondition(!Cache.writeThumbnail(encoded, as: .jpeg, for: video, stamp: stamp) && exists(png))
+        precondition(!Cache.writeThumbnail(encoded, as: .jpeg, for: video, stamp: stamp) && exists(legacy))
         try fm.removeItem(at: jpg)
         precondition(Cache.writeThumbnail(encoded, as: .jpeg, for: video, stamp: stamp))
-        precondition(!exists(png) && candidates() == [jpg])
-        _ = try file(task, "thumbnail.png", age: 5)
+        precondition(!exists(legacy) && candidates() == [jpg])
+        _ = try file(task, png.lastPathComponent, age: 5)
         precondition(candidates() == [jpg, png])
         Cache.trimThumbnails(in: root, all: false, maxCount: 1)
         precondition(exists(jpg) && !exists(png), "Both formats must count toward the same limit")
         precondition(Cache.writeThumbnail(encoded, as: .png, for: video, stamp: stamp))
         precondition(!exists(jpg) && candidates() == [png])
-        _ = try file(task, "thumbnail.jpg", size: Cache.Thumbnail.limit + 1)
+        _ = try file(task, jpg.lastPathComponent, size: Cache.Thumbnail.limit + 1)
         precondition(candidates() == [png])
         Cache.trimThumbnails(in: root, all: false)
         precondition(!exists(jpg) && exists(png))
-        _ = try file(task, "thumbnail.jpg", age: 15 * 86400)
+        _ = try file(task, jpg.lastPathComponent, age: 15 * 86400)
         precondition(candidates() == [png])
         Cache.trimThumbnails(in: root, all: false, now: now)
         precondition(!exists(jpg), "Expired JPEG was not reclaimed")
-        _ = try file(task, "thumbnail.jpg", age: 20)
+        _ = try file(task, jpg.lastPathComponent, age: 20)
         try fm.setAttributes([.modificationDate: now.addingTimeInterval(10)], ofItemAtPath: video.path)
         let newer = Cache.Stamp(video)!
         precondition(Cache.thumbnailCandidates(for: video, stamp: newer).isEmpty)
@@ -131,6 +132,47 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         let preserved = try Data(contentsOf: video)
         precondition(preserved == original && [inside, unrelated, state].allSatisfy(exists))
         print("PASS: JPEG and PNG publication, fallback, replacement, limits, expiry and protected cleanup")
+    }
+
+    static func stagedReplacement() throws {
+        typealias Cache = StorageMaintenance
+        let root = try folder(Space.folder, "Staged"), task = try folder(root)
+        let incoming = try file(task, "video.mp4.incoming", age: 60)
+        let video = try file(task, "video.mp4", age: 60)
+        let initial = Cache.Stamp(video)!
+        let data = Data([1, 2, 3])
+        precondition(Cache.writeThumbnail(data, as: .jpeg, for: video, stamp: initial))
+        let first = Cache.thumbnailCandidates(for: video, stamp: initial).first!
+        try fm.removeItem(at: video)
+        try fm.moveItem(at: incoming, to: video)
+        let current = Cache.Stamp(video)!
+        precondition(current.bytes == initial.bytes && current.fileNumber != initial.fileNumber)
+        precondition(Cache.thumbnailCandidates(for: video, stamp: current).isEmpty)
+        precondition(!Cache.writeThumbnail(data, as: .png, for: video, stamp: initial))
+        precondition(exists(first), "A stale writer retired another version")
+        let unknown = try file(task, first.lastPathComponent.replacingOccurrences(of: ".v1.", with: ".v2."))
+        let document = try file(task, first.lastPathComponent.replacingOccurrences(of: "video.mp4", with: "notes.txt"))
+        let invalid = try file(task, first.lastPathComponent.replacingOccurrences(of: initial.thumbnailKey, with: "123"))
+        let nested = try file(folder(task, "parts"), first.lastPathComponent)
+        precondition(Cache.writeThumbnail(data, as: .png, for: video, stamp: current))
+        let latest = Cache.thumbnailCandidates(for: video, stamp: current).first!
+        precondition(latest != first && !exists(first))
+        // A late publication with a newer timestamp must not evict the only usable cover.
+        _ = try file(task, first.lastPathComponent, age: -120)
+        let legacy = try file(task, "thumbnail.jpg", age: -60)
+        Cache.trimThumbnails(in: root, all: false, maxCount: 1)
+        precondition(!exists(first) && !exists(legacy) && exists(latest))
+        let merged = try file(task, "merged.mov", age: 30)
+        let output = Cache.Stamp(merged)!
+        precondition(Cache.writeThumbnail(data, as: .jpeg, for: merged, stamp: output))
+        let completed = Cache.thumbnailCandidates(for: merged, stamp: output).first!
+        precondition(!exists(latest) && exists(completed))
+        precondition(Cache.writeThumbnail(data, as: .png, for: video, stamp: current))
+        precondition(exists(completed), "A delayed primary frame removed the merged movie poster")
+        Cache.trimThumbnails(in: root, all: true)
+        precondition(!exists(latest) && !exists(completed))
+        precondition([video, merged, unknown, document, invalid, nested].allSatisfy(exists))
+        print("PASS: pre-staged same-size replacement, late obsolete poster, strict cache ownership")
     }
 
     static func adaptiveThumbnails() throws {
@@ -450,6 +492,7 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         defer { try? fm.removeItem(at: Space.folder) }
         try thumbnails()
         try thumbnailFormats()
+        try stagedReplacement()
         try adaptiveThumbnails()
         try publication()
         try history()

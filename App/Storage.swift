@@ -112,7 +112,7 @@ enum LocalStorage {
             }
             if parts.count>depth+1 && parts[depth]=="Details" {r.details+=n;return}
             guard parts.count>depth+1,let id=UUID(uuidString:parts[depth]) else{r.other+=n;return}
-            if parts.count==depth+2 && StorageMaintenance.Thumbnail(rawValue:url.lastPathComponent) != nil {
+            if parts.count==depth+2 && StorageMaintenance.Thumbnail.owns(url.lastPathComponent) {
                 if protected.contains(id) {r.other+=n} else {r.previews+=n}
             }
             else if url.lastPathComponent=="task.json" || url.lastPathComponent=="plan.json" {r.other+=n}
@@ -174,6 +174,7 @@ enum LocalStorage {
         await Transfers.shared.prepare()
         guard await Transfers.shared.inventoryCurrent else {return false}
         await StorageSchedule.shared.clear { await clearNow() }
+        await Transfers.shared.retryDeferredRecords()
         return true
     }
 

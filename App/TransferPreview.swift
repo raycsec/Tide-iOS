@@ -47,6 +47,7 @@ actor RecordCoverStore {
         let generation:UUID
         let completed:Bool
         let album:Bool
+        let version:String
     }
     private let work = PreviewWorkQueue<Key, UIImage>(limit: 4)
     private var epoch=UUID()
@@ -107,10 +108,12 @@ actor RecordCoverStore {
         // access check. A deleted or newly restricted asset must not survive
         // in the unversioned download thumbnail cache.
         let album=item.saved && item.phase == .finished
-        let cacheKey:NSString? = !album && item.phase == .finished
-            ? (item.id.uuidString+item.generation.uuidString) as NSString : nil
+        let persistent = !album && item.phase == .finished
+        let version = persistent ? Self.localVersion(item) : ""
+        let cacheKey:NSString? = persistent
+            ? (item.id.uuidString+item.generation.uuidString+version) as NSString : nil
         if let cacheKey,let image=memory.object(forKey:cacheKey){return image}
-        let key=Key(id:item.id,generation:item.generation,completed:item.phase == .finished,album:album)
+        let key=Key(id:item.id,generation:item.generation,completed:item.phase == .finished,album:album,version:version)
         let ticket=epoch
         let result=await work.value(for:key) { [self] in
             let fm=FileManager.default
@@ -141,7 +144,9 @@ actor RecordCoverStore {
             if let (url, stamp)=available {
                 if let image=await PreviewPoster.frame(url,pixels:300), !Task.isCancelled,
                    StorageMaintenance.Stamp(url)==stamp {
-                    if let encoded=RecordThumbnail.encode(image) {
+                    // A clock correction can leave the movie dated in the
+                    // future. Such a poster would be stale at the first read.
+                    if stamp.permitsThumbnail(), let encoded=RecordThumbnail.encode(image) {
                         await self.store(encoded,for:item,ticket:ticket,movie:url,stamp:stamp)
                     }
                     return image
@@ -156,6 +161,19 @@ actor RecordCoverStore {
         guard !Task.isCancelled,epoch==ticket else{return nil}
         if let cacheKey,let image=result {remember(image,key:cacheKey)}
         return result
+    }
+
+    private static func localVersion(_ item: Transfer) -> String {
+        let first = item.asset.kind == .video ? item.resultURL : item.primary
+        if let stamp = StorageMaintenance.Stamp(first) { return stamp.cacheKey(first) }
+        if item.asset.kind == .live {
+            for url in [item.resultURL, item.secondary] {
+                if let stamp = StorageMaintenance.Stamp(url) { return stamp.cacheKey(url) }
+            }
+        } else if first != item.primary, let stamp = StorageMaintenance.Stamp(item.primary) {
+            return stamp.cacheKey(item.primary)
+        }
+        return ""
     }
 }
 struct TransferPreview:View {
