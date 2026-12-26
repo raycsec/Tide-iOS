@@ -24,6 +24,7 @@ struct BatchReview:View {
     @State private var corrected=""
     @State private var message=""
     @State private var preparing=false
+    @State private var preparingCaptions=false
     @State private var prepareTask:Task<Void,Never>?
     @State private var confirmation:BatchDownload?
     @AppStorage("album",store:Space.defaults) private var toAlbum=true
@@ -33,9 +34,6 @@ struct BatchReview:View {
 
     private var board:BatchBoard {session.board}
     private var canRetry:Bool {!session.running && !preparing}
-    private var captionPosts:[Post] {
-        board.chosen.compactMap { $0.result?.hasCaption==true ? $0.post:nil }
-    }
     private var explanation:String {
         if session.running {return fmt("正在解析 %ld / %ld",board.done,board.rows.count)}
         let failed=board.failed.count
@@ -276,7 +274,7 @@ struct BatchReview:View {
         if preparing {
             HStack {
                 ProgressView()
-                Text("正在核对下载项目…").font(.subheadline)
+                Text(preparingCaptions ? tr("准备分享…"):tr("正在核对下载项目…")).font(.subheadline)
                 Spacer()
                 Button("取消"){cancelPreparation()}.buttonStyle(.glass)
             }.padding(.horizontal).padding(.vertical,6)
@@ -332,24 +330,50 @@ struct BatchReview:View {
     }
     private func retry(_ index:Int){onlyFailed=false;session.retry(index)}
     private func copyFailed(){copy(board.rows.filter(\.failed).map{$0.url.absoluteString},kind:"failed")}
-    private func copyCaptions(){
-        copy(captionPosts.map(\.caption).filter(CaptionExport.hasText),kind:"captions")
-    }
-    private func saveCaptions(){
+    private func copyCaptions(){prepareCaptions(copying:true)}
+    private func saveCaptions(){prepareCaptions(copying:false)}
+    private func prepareCaptions(copying:Bool){
         guard !preparing,confirmation==nil,captionExport==nil else{return}
-        let posts=captionPosts
-        guard let first=posts.first else{return}
-        let title=posts.count>1 ? tr("所选文案"):(first.generatedTitle==true ? tr("文案"):first.title)
-        captionExport=CaptionExport(title:title,captions:posts.lazy.map(\.caption))
+        // Capture the checkmarks once. Rows added or edited while this runs
+        // must not change a file or clipboard selection already requested.
+        let rows=board.rows
+        preparingCaptions=true
+        preparing=true
+        prepareTask=Task { @MainActor in
+            defer {if !Task.isCancelled {preparingCaptions=false;preparing=false;prepareTask=nil}}
+            do {
+                let worker=Task.detached(priority:.userInitiated) { () throws -> CaptionExport? in
+                    let posts=rows.lazy.compactMap { row -> Post? in
+                        guard row.picked,row.selectable,row.result?.hasCaption==true else{return nil}
+                        return row.post
+                    }
+                    guard let first=posts.first else{return nil}
+                    let title=posts.dropFirst().isEmpty ? (first.generatedTitle==true ? tr("文案"):first.title):tr("所选文案")
+                    return try CaptionExport.checked(title:title,captions:posts.lazy.map(\.caption))
+                }
+                let file=try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {worker.cancel()}
+                try Task.checkCancellation()
+                guard let file else{message=tr("没有可导出的文案。");return}
+                if copying {
+                    UIPasteboard.general.string=file.text
+                    RequestTrace.action("batch.copy",values:["batch_id":session.key,"kind":"captions","count":String(file.count)])
+                    message=fmt("已复制 %ld 项",file.count)
+                } else {captionExport=file}
+            } catch {
+                if !Task.isCancelled {message=error.localizedDescription}
+            }
+        }
     }
     private func copy(_ texts:[String],kind:String){
         guard !texts.isEmpty else{return}
-        UIPasteboard.general.string=texts.joined(separator:kind=="captions" ? "\n\n":"\n")
+        UIPasteboard.general.string=texts.joined(separator:"\n")
         RequestTrace.action("batch.copy",values:["batch_id":session.key,"kind":kind,"count":String(texts.count)])
         message=fmt("已复制 %ld 项",texts.count)
     }
     private func cancelPreparation(){
-        prepareTask?.cancel();prepareTask=nil;preparing=false
+        prepareTask?.cancel();prepareTask=nil;preparing=false;preparingCaptions=false
     }
 
     private func prepare() {

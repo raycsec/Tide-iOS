@@ -4,8 +4,9 @@ import Foundation
 /// indexes. No input or previously exported file is used for scratch space.
 enum MediaAssembly {
     /// Local writers share a small, fair queue across previews, imports and
-    /// downloads. An expensive writer runs alone. No cross-process lock is
-    /// held while waiting for PhotoKit or while an extension is suspended.
+    /// downloads. One slot stays available for smaller files beside a large
+    /// writer. No cross-process lock is held while waiting for PhotoKit or
+    /// while an extension is suspended.
     actor Writers {
         static let large: Int64 = 64 * DownloadBudget.mib
         private struct Waiter {
@@ -18,21 +19,42 @@ enum MediaAssembly {
         private var pending = [UUID:Waiter]()
         private var order = [UUID]()
         private var head = 0
+        private var heavy = false
+        private var shortCursor = 0
         var queued: Int { pending.count }
+
+        private func start(_ id: UUID, _ waiter: Waiter) {
+            pending[id] = nil
+            used += waiter.cost
+            if waiter.cost == 3 { heavy = true }
+            targets.insert(waiter.target)
+            waiter.ready.resume()
+        }
 
         private func wake() {
             while head < order.count {
                 let id = order[head]
                 guard let next = pending[id] else { head += 1; continue }
-                guard used + next.cost <= 4, !targets.contains(next.target) else { break }
+                if used + next.cost > 4 || targets.contains(next.target) {
+                    // A queued large file cannot use the last slot. Skip
+                    // ahead only while another large writer already runs.
+                    guard heavy, used == 3 else { break }
+                    shortCursor = max(shortCursor, head + 1)
+                    while shortCursor < order.count {
+                        let candidate = order[shortCursor]
+                        shortCursor += 1
+                        guard let quick = pending[candidate], quick.cost == 1, !targets.contains(quick.target) else { continue }
+                        start(candidate, quick)
+                        break
+                    }
+                    break
+                }
                 head += 1
-                pending[id] = nil
-                used += next.cost
-                targets.insert(next.target)
-                next.ready.resume()
+                start(id, next)
             }
             if head == order.count || (head >= 128 && head > order.count/2) {
                 order.removeFirst(head)
+                shortCursor = max(0, shortCursor - head)
                 head = 0
             }
         }
@@ -43,9 +65,9 @@ enum MediaAssembly {
             wake()
         }
 
-        func run(bytes: Int64, at destination: URL, operation: @Sendable () async throws -> Void) async throws {
+        func run<T: Sendable>(bytes: Int64, at destination: URL, operation: @Sendable () async throws -> T) async throws -> T {
             try Task.checkCancellation()
-            let cost = bytes >= Self.large ? 4 : 1
+            let cost = bytes >= Self.large ? 3 : 1
             let id = UUID(), target = destination.standardizedFileURL
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void,Error>) in
@@ -57,12 +79,17 @@ enum MediaAssembly {
             } onCancel: {
                 Task { await self.cancel(id) }
             }
-            defer { used -= cost; targets.remove(target); wake() }
+            defer {
+                used -= cost
+                if cost == 3 { heavy = false; shortCursor = head }
+                targets.remove(target)
+                wake()
+            }
             try Task.checkCancellation()
-            try await operation()
+            return try await operation()
         }
     }
-    private static let writers = Writers()
+    static let writers = Writers()
 
     static func perform(_ inputs: [URL], at destination: URL, prepare: @Sendable () throws -> Void = {},
                         operation: @Sendable (Int64) async throws -> Void) async throws {

@@ -98,7 +98,7 @@ shot() {
   fi
   # Wait out the native tab and navigation transitions on loaded runners.
   case "$flag" in
-    -LogsProbe|-LogDetailProbe|-QueuePauseProbe|-ConfigProbe|-PrefsProbe|-StorageProbe|-PhotoProbe) sleep 7 ;;
+    -LogsProbe|-LogDetailProbe|-QueuePauseProbe|-ConfigProbe|-PrefsProbe|-StorageProbe|-PhotoProbe|-FormatsProbe|-AccountProbe) sleep 7 ;;
     -MixedProbe|-PreviewProbe|-LinkBatchProbe|-ClipboardBatchProbe|-QueueFilterProbe) sleep 6 ;;
   esac
   if [ "$device" = "$DUO" ]; then

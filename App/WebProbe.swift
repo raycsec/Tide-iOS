@@ -155,6 +155,45 @@ import AVFoundation
             else {throw Problem("Unexpected diagnostic field")}
             try archive.write(to:root.appendingPathComponent("DiagnosticsSample.zip"),options:.atomic)
             report("PASS: exported HTTP 503, isolated segment retry and completed transfer in diagnostic archive")
+            let group = (0..<12).map { index in
+                Resource(kind:.image, urls:[host.appendingPathComponent(
+                    index == 10 ? "oversized-error.png" : "queued-\(index).png")])
+            }
+            let demo=Post(source:url,site:.web,title:"Bounded gallery",images:group)
+            let batch=queue.enqueue(group,post:demo,album:false,retries:1)
+            ids.append(contentsOf:batch)
+            let selected=Set(batch)
+            let started=queue.transfers(matching:selected)
+            guard batch.count==12,started.filter(\.pendingAdmission).count==4,
+                  started.filter({$0.phase == .running}).count==8,
+                  let last=queue.transfer(batch[11]),last.pendingAdmission else{
+                throw Problem("Gallery was not admitted in bounded order")
+            }
+            queue.cancel(last)
+            let deadline=ContinuousClock.now.advanced(by:.seconds(75))
+            while ContinuousClock.now<deadline {
+                let rows=queue.transfers(matching:selected)
+                guard rows.filter({$0.active && !$0.pendingAdmission}).count<=8 else{
+                    throw Problem("Gallery concurrency limit exceeded")
+                }
+                if !rows.contains(where:\.active) {break}
+                try await Task.sleep(for:.milliseconds(100))
+            }
+            let gallery=Transfer.readAll().filter{selected.contains($0.id)}
+            let reference=try Data(contentsOf:root.appendingPathComponent("image.png"))
+            guard gallery.count==12,gallery.filter({$0.phase == .finished}).count==10,
+                  gallery.first(where:{$0.id==last.id})?.phase == .cancelled,
+                  let rejected=gallery.first(where:{$0.id==batch[10]}),rejected.phase == .failed,
+                  rejected.responseIssueCode==URLError.Code.dataLengthExceedsMaximum.rawValue,
+                  rejected.attempt==0,rejected.exportFiles.isEmpty,queue.canHandoff(selected) else{
+                throw Problem("Rejected body, cancellation or gallery handoff mismatch")
+            }
+            for entry in gallery where entry.phase == .finished {
+                guard entry.expectedBytes==Int64(reference.count),try Data(contentsOf:entry.resultURL)==reference else{
+                    throw Problem("Original bytes changed while waiting")
+                }
+            }
+            report("PASS: bounded 12-item gallery, 8 active, 4 deferred, 10 intact images, one rejected without retry, one cancelled before registration")
             report("PASS: web transfer suite complete")
             var result=post
             result.title="城市影像 · 夏日特辑"

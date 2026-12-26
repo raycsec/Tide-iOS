@@ -2,34 +2,51 @@
 set -euo pipefail
 export HOMEBREW_NO_AUTO_UPDATE=1
 mkdir -p build/Payload out Generated
+# Run independent regressions and compile the iOS targets in one pass.
+# A failed check blocks packaging, even when the SDK build succeeded.
+: > build/activity-result.txt
+check_status=0
+check_model() {
+  local binary="$1" status=0
+  "$binary" >> build/activity-result.txt 2>&1 || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "::error::$binary failed with status $status"
+    tail -30 build/activity-result.txt
+    check_status=1
+  fi
+}
 swiftc -swift-version 5 App/YouTubeNavigation.swift Tests/YouTubeNavigationTest.swift -o build/check-youtube
 build/check-youtube
 xcrun --sdk iphoneos --show-sdk-version | grep '^27\.'
 swiftc -parse-as-library -swift-version 5 Shared/Language.swift Shared/ActivityModel.swift Tests/ActivityTest.swift -o build/check-activity
-build/check-activity > build/activity-result.txt
+check_model build/check-activity
 swiftc -parse-as-library -swift-version 5 Shared/Language.swift Shared/ActivityModel.swift Shared/DownloadResults.swift Tests/DownloadResultsTest.swift -o build/check-results
-build/check-results >> build/activity-result.txt
+check_model build/check-results
 swiftc -swift-version 5 -O Shared/TransferStore.swift Tests/TransferStoreTest.swift -o build/check-store
-build/check-store >> build/activity-result.txt
+check_model build/check-store
 swiftc -parse-as-library -swift-version 5 Shared/DownloadBudget.swift Tests/DownloadBudgetTest.swift -o build/check-budget
-build/check-budget >> build/activity-result.txt
+check_model build/check-budget
 swiftc -parse-as-library -swift-version 5 Shared/CaptionExport.swift Tests/CaptionExportTest.swift -o build/check-caption
-build/check-caption >> build/activity-result.txt
+check_model build/check-caption
 swiftc -parse-as-library -swift-version 5 Shared/StorageMaintenance.swift Shared/DiagnosticLog.swift Tests/StorageMaintenanceTest.swift -o build/check-storage
-build/check-storage >> build/activity-result.txt
+check_model build/check-storage
 swiftc -parse-as-library -swift-version 5 Shared/DownloadBudget.swift Shared/Ranges.swift Shared/MediaAssembly.swift Tests/MediaAssemblyTest.swift -o build/check-media
-build/check-media >> build/activity-result.txt
+check_model build/check-media
 for target in APP SHARE; do
   swiftc -parse-as-library -swift-version 5 -D "MAIN_$target" Shared/TransferAdmission.swift Tests/TransferAdmissionTest.swift -o build/check-admission
-  build/check-admission >> build/activity-result.txt
+  check_model build/check-admission
   swiftc -parse-as-library -swift-version 5 -D "MAIN_$target" Shared/StorageMaintenance.swift Shared/PreviewLimits.swift Tests/PreviewLimitsTest.swift -o build/check-preview
-  build/check-preview >> build/activity-result.txt
+  check_model build/check-preview
 done
 cat build/activity-result.txt
 swift Scripts/icon.swift
 command -v xcodegen || brew install xcodegen
 xcodegen generate
 xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/DD CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf-with-dsym GCC_GENERATE_DEBUGGING_SYMBOLS=YES -quiet build
+if [ "$check_status" -ne 0 ]; then
+  echo 'Source checks failed. Release packaging stopped.'
+  exit 1
+fi
 ditto build/DD/Build/Products/Release-iphoneos/Tide.app build/Payload/Tide.app
 python3 - <<'PY'
 from pathlib import Path

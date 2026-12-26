@@ -84,6 +84,50 @@ enum StorageMaintenance {
         }
     }
 
+    /// Reap abandoned work files only for completed transfers whose final
+    /// assets are still present. A paused or failed row is never supplied.
+    static func trimCompleted(_ folder: URL, outputs: [URL], generation: UUID,
+                              finishedPhase: String, now: Date = Date()) {
+        struct Checkpoint: Decodable { let id: UUID; let generation: UUID; let phase: String }
+        guard let id = UUID(uuidString: folder.lastPathComponent),
+              directory(folder), !outputs.isEmpty,
+              let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return }
+        func generated(_ name: String, prefix: String, suffix: String) -> Bool {
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { return false }
+            let ext = name.dropFirst(prefix.count).dropLast(suffix.count).utf8
+            return (1...12).contains(ext.count) && ext.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+            }
+        }
+        let candidates = names.filter { name in
+            if name == "assembled.tmp" || name == "merged.mov.building.mov" || name == "paired.mov.building.mov" { return true }
+            if generated(name, prefix: "paired.", suffix: ".building.jpg") ||
+                generated(name, prefix: "paired.", suffix: ".previous.jpg") { return true }
+            guard name.hasSuffix(".incoming") else { return false }
+            let base = String(name.dropLast(9))
+            return base == "motion.mp4" || base == "audio.m4a" ||
+                generated(name, prefix: "image.", suffix: ".incoming") ||
+                generated(name, prefix: "video.", suffix: ".incoming") ||
+                (0...8).contains(where: { base == "part-\($0)" })
+        }
+        guard !candidates.isEmpty else { return }
+        let metadata = folder.appendingPathComponent("task.json")
+        guard let record = Stamp(metadata),
+              let data = read(metadata, limit: 4 * 1024 * 1024),
+              let current = try? JSONDecoder().decode(Checkpoint.self, from: data),
+              current.id == id, current.generation == generation, current.phase == finishedPhase else { return }
+        let originals = outputs.compactMap { Stamp($0) }
+        guard originals.count == outputs.count, originals.allSatisfy({ $0.bytes > 0 }) else { return }
+        for name in candidates {
+            let candidate = folder.appendingPathComponent(name)
+            guard !outputs.contains(candidate), let stamp = Stamp(candidate),
+                  now.timeIntervalSince(stamp.modified) > 86400 else { continue }
+            guard !Task.isCancelled, Stamp(metadata) == record,
+                  zip(outputs, originals).allSatisfy({ Stamp($0.0) == $0.1 }) else { return }
+            remove(candidate, ifUnchanged: stamp)
+        }
+    }
+
     /// This pass must be supplied with a successfully decoded history index.
     /// The index and the candidate are checked again immediately before unlink.
     static func trimSnapshots(in folder: URL, keeping names: Set<String>, now: Date = Date(),
@@ -107,17 +151,23 @@ enum StorageMaintenance {
 
     /// Movie and image players reserve their unique working directory before
     /// creating it. Once unreserved there is no reusable content in these dirs.
-    static func trimScratch(in root: URL, active: (URL) -> Bool) {
+    static func trimScratch(in root: URL, onError: ((URL, Error) -> Void)? = nil, active: (URL) -> Bool) {
         guard scratchRoots.contains(root.lastPathComponent),
-              directory(root), let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+              directory(root), let names = try? fm.contentsOfDirectory(atPath: root.path)
         else { return }
-        for child in children {
+        for name in names {
             if Task.isCancelled { return }
-            guard UUID(uuidString: child.lastPathComponent) != nil, !active(child), directory(child) else { continue }
+            guard UUID(uuidString: name) != nil else { continue }
+            // Foundation may enumerate /var as /private/var or return a
+            // relative URL. Preserve the root handed to the active check.
+            let child = root.appendingPathComponent(name, isDirectory: true)
+            guard !active(child), directory(child) else { continue }
             // A second process may still own the folder even when it isn't
             // registered by the local preview player or share sheet.
-            guard let lease = try? ExportLease(child, create: false) else { continue }
-            lease.discard()
+            do {
+                let lease = try ExportLease(child, create: false)
+                try lease.remove()
+            } catch { onError?(child, error) }
         }
     }
 
@@ -125,62 +175,99 @@ enum StorageMaintenance {
     /// on the private staging directory expire automatically on a crash.
     final class ExportLease: @unchecked Sendable {
         private static let lock = NSLock()
-        private static var held = Set<String>()
+        // The stable identity is the private scratch namespace plus the UUID.
+        // Path spellings can change between launch, enumeration and release.
+        private struct Key: Hashable {
+            let namespace: String
+            let id: UUID
+            init?(_ url: URL) {
+                let name = url.deletingLastPathComponent().lastPathComponent
+                guard url.isFileURL, scratchRoots.contains(name),
+                      let id = UUID(uuidString: url.lastPathComponent) else { return nil }
+                namespace = name
+                self.id = id
+            }
+        }
+        private static var held = Set<Key>()
         private let folder: URL
-        private let key: String
+        private let key: Key
         private var released = true
         #if canImport(Darwin)
         private var descriptor: Int32 = -1
         #endif
 
         init(_ folder: URL, create: Bool = true) throws {
+            guard let key = Key(folder) else { throw CocoaError(.fileWriteInvalidFileName) }
             self.folder = folder
-            key = folder.standardizedFileURL.path
+            self.key = key
             let root = folder.deletingLastPathComponent()
-            guard scratchRoots.contains(root.lastPathComponent), UUID(uuidString: folder.lastPathComponent) != nil
-            else { throw CocoaError(.fileWriteInvalidFileName) }
-            try Self.lock.withLock {
-                guard !Self.held.contains(key) else { throw CocoaError(.fileWriteFileExists) }
-                if create {
-                    try ensureDirectory(root)
-                    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-                }
-                guard directory(root), directory(folder) else { throw CocoaError(.fileWriteNoPermission) }
-                #if canImport(Darwin)
-                let path = folder.appendingPathComponent(".lease").path
-                descriptor = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_EXLOCK, mode_t(0o600))
-                guard descriptor >= 0 else {
-                    // Never recursively remove a directory which another
-                    // process claimed. rmdir succeeds only while still empty.
-                    if create { _ = rmdir(folder.path) }
-                    throw CocoaError(.fileWriteNoPermission)
-                }
-                #endif
-                Self.held.insert(key)
-                released = false
+            // Reserve without holding the registry lock across filesystem
+            // calls. A failed second claimant must not release the first.
+            guard Self.lock.withLock({ Self.held.insert(key).inserted }) else {
+                throw CocoaError(.fileWriteFileExists)
             }
+            #if canImport(Darwin)
+            var created = false
+            #endif
+            defer {
+                if released {
+                    #if canImport(Darwin)
+                    if descriptor >= 0 { close(descriptor) }
+                    // Never recursively remove a directory another process
+                    // claimed. rmdir succeeds only while still empty.
+                    if created { _ = rmdir(folder.path) }
+                    #endif
+                    Self.lock.withLock { _ = Self.held.remove(key) }
+                }
+            }
+            if create {
+                try ensureDirectory(root)
+                try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+                #if canImport(Darwin)
+                created = true
+                #endif
+            }
+            guard directory(root), directory(folder) else { throw CocoaError(.fileWriteNoPermission) }
+            #if canImport(Darwin)
+            let file = folder.appendingPathComponent(".lease", isDirectory: false)
+            descriptor = open(file.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode_t(0o600))
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            var info = stat(), named = stat()
+            guard fstat(descriptor, &info) == 0, lstat(file.path, &named) == 0,
+                  info.st_dev == named.st_dev, info.st_ino == named.st_ino,
+                  (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { throw CocoaError(.fileWriteNoPermission) }
+            #endif
+            released = false
         }
 
         static func active(_ folder: URL) -> Bool {
-            lock.withLock { held.contains(folder.standardizedFileURL.path) }
+            guard let key = Key(folder) else { return false }
+            return lock.withLock { held.contains(key) }
         }
 
-        func discard() {
+        fileprivate func remove() throws {
             let shouldRemove = Self.lock.withLock {
                 if released { return false }
                 released = true
                 return true
             }
             guard shouldRemove else { return }
-            if directory(folder.deletingLastPathComponent()), directory(folder) {
-                try? fm.removeItem(at: folder)
+            defer {
+                #if canImport(Darwin)
+                if descriptor >= 0 { close(descriptor) }
+                #endif
+                Self.lock.withLock { _ = Self.held.remove(key) }
             }
-            #if canImport(Darwin)
-            if descriptor >= 0 { close(descriptor) }
-            #endif
-            Self.lock.withLock { _ = Self.held.remove(key) }
+            guard directory(folder.deletingLastPathComponent()), directory(folder) else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try fm.removeItem(at: folder)
         }
 
+        func discard() { try? remove() }
         deinit { discard() }
     }
 }

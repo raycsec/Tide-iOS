@@ -754,3 +754,4 @@
 "分享内容过长，请分批处理。" = "The shared text is too long. Split it into smaller batches.";
 "每次最多导出 %ld 条链接的文案，请分批处理。" = "Export captions for up to %ld links at a time. Split the links into smaller batches.";
 "没有可导出的文案。" = "No captions to export.";
+"文案超过 %ld MiB，请减少所选条目后重试。" = "The text exceeds %ld MiB. Select fewer items and try again.";

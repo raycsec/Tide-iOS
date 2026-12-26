@@ -116,7 +116,7 @@ extension Transfers {
     func enforceBudget(_ item: Transfer, task: URLSessionDownloadTask, written: Int64,
                        expected: Int64, final: Bool = false) -> Bool {
         let id = ObjectIdentifier(task)
-        if budgetOwners[id] == nil {
+        if budgetOwners[id]?.transfer != item.id {
             let generation = item.ownsCompanion(task) ? item.companion?.generation ?? item.generation : item.generation
             budgetOwners[id] = (item.session, item.id, generation)
         }
@@ -156,6 +156,12 @@ extension Transfers {
                     }
                 }
                 if !final { responseBudgets[id] = body }
+            } else if expected > 0 {
+                // Some URLSession implementations report a length on the
+                // callback before exposing the HTTP response. This value
+                // never comes from countOfBytesClientExpectsToReceive.
+                // Re-evaluate headers on the next callback when available.
+                body.responseLength = expected
             }
         }
         let sibling: Int64
@@ -178,6 +184,35 @@ extension Transfers {
             if !final { task.cancel() }
             stopForBudget(item, failure: error as? DownloadBudget.Failure ?? .invalid)
             return false
+        }
+    }
+
+    // A background daemon may deliver progress before a row can be matched.
+    // Bound its writes without turning a temporary lookup miss into a user
+    // failure, and never install a file or publish state from this path.
+    func guardUnclaimed(_ task: URLSessionDownloadTask, in session: URLSession,
+                        written: Int64, expected: Int64) {
+        guard task.state == .running else { return }
+        let name = session.configuration.identifier ?? Space.own
+        guard sessions[name] === session else { return }
+        let id = ObjectIdentifier(task)
+        if budgetOwners[id] == nil { budgetOwners[id] = (name, UUID(), UUID()) }
+        let http = task.response as? HTTPURLResponse
+        let bad = http.map { !(200..<300).contains($0.statusCode) } ?? false
+        let kind: DownloadBudget.Kind = bad ? .errorBody : .movie
+        let declared = max(expected, http?.expectedContentLength ?? -1)
+        do {
+            guard max(written, declared) <= kind.maximum(known: declared > 0) else {
+                throw DownloadBudget.Failure.tooLarge
+            }
+            let remaining = max(0, declared) - min(max(0, written), max(0, declared))
+            try monitor.check(id, written: written, remaining: remaining,
+                              now: ProcessInfo.processInfo.systemUptime) {
+                DownloadBudget.freeBytes(at: Space.root)
+            }
+        } catch {
+            releaseBudget(id)
+            task.cancel()
         }
     }
 

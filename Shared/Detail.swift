@@ -251,7 +251,12 @@ struct Detail:View {
                     showPhoto(arguments.contains("-GalleryPagesProbe") ? 1:0)
                 }
             }
-            if ProcessInfo.processInfo.arguments.contains("-FormatsProbe") {tracks=true}
+            if !ready,arguments.contains("-FormatsProbe") {
+                Task { @MainActor in
+                    try? await Task.sleep(for:.milliseconds(1100))
+                    tracks=true
+                }
+            }
             #if MAIN_APP
             if ProcessInfo.processInfo.arguments.contains("-DuplicateProbe"),!ready {
                 picked=Set(post.images.map(\.id))
@@ -473,16 +478,21 @@ struct Detail:View {
         }.frame(maxWidth:.infinity,alignment:.leading).panel()
     }
     private func saveCaption(){
-        guard !saving,pending==nil,captionExport==nil,hasCaption,
-              let file=CaptionExport(title:post.generatedTitle==true ? tr("文案"):post.title,caption:post.caption) else{return}
-        notice=""
-        captionExport=file
+        guard !saving,pending==nil,captionExport==nil,hasCaption else{return}
+        do {
+            let title=post.generatedTitle==true ? tr("文案"):post.title
+            guard let file=try CaptionExport.checked(title:title,caption:post.caption) else{return}
+            notice=""
+            captionExport=file
+        } catch {notice=error.localizedDescription}
     }
     private func copy(_ s:String){
-        guard CaptionExport.hasText(s) else{return}
-        RequestTrace.action("caption.copy",trace:post.id)
-        UIPasteboard.general.string=s
-        notice=tr("文案已复制")
+        do {
+            guard let file=try CaptionExport.checked(title:"",caption:s) else{return}
+            RequestTrace.action("caption.copy",trace:post.id)
+            UIPasteboard.general.string=file.text
+            notice=tr("文案已复制")
+        } catch {notice=error.localizedDescription}
     }
     var selectionCount:Int {picked.count+(usesClipGroups ? clipSelection.selected.count:(movie ? 1:0))}
     var dock:some View {

@@ -52,13 +52,36 @@ enum SizeHeader { static func condition(for value: String) -> String? { nil } }
         try await first.value
         try await second.value
         try await until { await barrier.blocked(4) }
+        try await until { await barrier.blocked(5) }
         let pending = await gate.queued
-        precondition(pending == 1)
+        precondition(pending == 0)
         await barrier.release(4)
         try await large.value
-        try await until { await barrier.blocked(5) }
         await barrier.release(5)
         try await small.value
+
+        // A second large job waits while the spare slot serves an unrelated
+        // small file. The bypass must respect both target and size limits.
+        let bigA = submit(6, MediaAssembly.Writers.large, "A")
+        try await until { await barrier.blocked(6) }
+        let bigB = submit(7, MediaAssembly.Writers.large, "B")
+        try await until { await gate.queued == 1 }
+        let sameTarget = submit(8, 1, "A")
+        try await until { await gate.queued == 2 }
+        let quick = submit(9, 1, "C")
+        try await until { await barrier.blocked(9) }
+        let blocked = await gate.queued
+        precondition(blocked == 2)
+        sameTarget.cancel()
+        do { try await sameTarget.value; preconditionFailure("duplicate writer admitted") }
+        catch is CancellationError {}
+        await barrier.release(6)
+        try await bigA.value
+        try await until { await barrier.blocked(7) }
+        await barrier.release(7)
+        await barrier.release(9)
+        try await bigB.value
+        try await quick.value
         let remaining = await gate.queued
         precondition(remaining == 0)
     }

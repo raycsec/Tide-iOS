@@ -94,6 +94,22 @@ enum LocalStorage {
         HistoryItem.maintainSnapshots()
         PhotoIndex.maintain()
     }
+    static func recoverScratch(force:Bool) async {
+        let key="storage.lastCompletedTransferCleanup"
+        let now=Date()
+        if !force,let last=Space.defaults.object(forKey:key) as? Date,
+           (0..<86400).contains(now.timeIntervalSince(last)){return}
+        let finished=await MainActor.run {Transfers.shared.rows.filter{$0.phase == .finished}}
+        await Task.detached(priority:.background) {
+            for item in finished {
+                if Task.isCancelled {return}
+                let results=item.asset.kind == .live ? [item.resultURL,item.file("paired.mov")]:[item.resultURL]
+                StorageMaintenance.trimCompleted(item.folder,outputs:results,generation:item.generation,
+                                                finishedPhase:Transfer.Phase.finished.rawValue,now:now)
+            }
+        }.value
+        Space.defaults.set(now,forKey:key)
+    }
     static func clear() async {
         _=await DiagnosticLog.clear()
         await ImagePipeline.shared.purge()
@@ -105,6 +121,7 @@ enum LocalStorage {
         await PairCache.shared.purge()
         await MediaSize.shared.purge()
         await PhotoInspector.shared.purge()
+        await recoverScratch(force:true)
         await Task.detached(priority:.utility){
             URLCache.shared.removeAllCachedResponses()
             trim(all:true)
@@ -113,6 +130,7 @@ enum LocalStorage {
     static func maintain() async {
         await DiagnosticLog.maintain()
         await PairCache.shared.trim()
+        await recoverScratch(force:false)
         await Task.detached(priority:.background){trim(all:false)}.value
     }
 }

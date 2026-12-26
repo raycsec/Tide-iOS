@@ -4,11 +4,38 @@ import Foundation
 /// visible. The sole destination belongs to the user. There is no staging URL.
 struct CaptionExport: Sendable {
     let filename: String
-    private let entries: [String]
-    var count: Int { entries.count }
+    let text: String
+    let count: Int
+
+    #if MAIN_APP || !canImport(UIKit)
+    static let maximumMiB = 8
+    #else
+    static let maximumMiB = 2
+    #endif
+    static let maximumBytes = maximumMiB * 1024 * 1024
+    struct TooLarge: LocalizedError {
+        var errorDescription: String? {
+            #if os(iOS)
+            return fmt("文案超过 %ld MiB，请减少所选条目后重试。", CaptionExport.maximumMiB)
+            #else
+            return String(format: "文案超过 %ld MiB，请减少所选条目后重试。", CaptionExport.maximumMiB)
+            #endif
+        }
+    }
+
+    private init(title: String, text: String, count: Int) {
+        filename = Self.stem(title) + ".txt"
+        self.text = text
+        self.count = count
+    }
 
     init?(title: String, caption: String) {
         self.init(title: title, captions: CollectionOfOne(caption))
+    }
+
+    init?<S: Sequence>(title: String, captions: S) where S.Element == String {
+        guard let item = try? Self.checked(title: title, captions: captions) else { return nil }
+        self = item
     }
 
     static func hasText(_ value: String) -> Bool {
@@ -18,24 +45,55 @@ struct CaptionExport: Sendable {
         }
     }
 
-    init?<S: Sequence>(title: String, captions: S) where S.Element == String {
-        let values = captions.filter(Self.hasText)
-        guard !values.isEmpty else { return nil }
-        entries = values
-        filename = Self.stem(title) + ".txt"
+    private static func unsafeControl(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 9, 10, 13: return false
+        case 0...31, 127...159, 0x202A...0x202E, 0x2066...0x2069: return true
+        default: return false
+        }
     }
 
-    // Encoded on demand by the system export callback, never by a view refresh.
-    var data: Data {
-        if entries.count == 1 { return Data(entries[0].utf8) }
-        var bytes = Data()
-        bytes.reserveCapacity(entries.reduce(0) { $0 + $1.utf8.count } + (entries.count - 1) * 2)
-        for entry in entries {
-            if !bytes.isEmpty { bytes.append(contentsOf: "\n\n".utf8) }
-            bytes.append(contentsOf: entry.utf8)
+    /// Preserve the original UTF-8 (including line endings and emoji) on
+    /// ordinary pages. Never split a scalar or copy hidden terminal controls.
+    private static func cleaned(_ input: String) -> String {
+        guard input.unicodeScalars.contains(where: unsafeControl) else { return input }
+        var output = ""
+        output.reserveCapacity(input.utf8.count)
+        for scalar in input.unicodeScalars where !unsafeControl(scalar) {
+            output.unicodeScalars.append(scalar)
         }
-        return bytes
+        return output
     }
+
+    /// Build the entire snapshot before publishing to Files or the clipboard.
+    /// Measure UTF-8 bytes including separators and stop at the first overflow.
+    static func checked<S: Sequence>(title: String, captions: S) throws -> Self? where S.Element == String {
+        var result = "", count = 0, remaining = maximumBytes
+        for raw in captions {
+            try Task.checkCancellation()
+            guard raw.utf8.count <= maximumBytes else { throw TooLarge() }
+            let value = cleaned(raw)
+            guard hasText(value) else { continue }
+            let needed = value.utf8.count + (count == 0 ? 0 : 2)
+            guard needed <= remaining else { throw TooLarge() }
+            if count == 0 { result = value }
+            else {
+                result.append("\n\n")
+                result.append(value)
+            }
+            count += 1
+            remaining -= needed
+        }
+        guard count > 0 else { return nil }
+        return Self(title: title, text: result, count: count)
+    }
+
+    static func checked(title: String, caption: String) throws -> Self? {
+        try checked(title: title, captions: CollectionOfOne(caption))
+    }
+
+    // File encoding runs only in the export callback. Copy uses text directly.
+    var data: Data { Data(text.utf8) }
 
     private static let unsafe = CharacterSet(charactersIn: "/\\:*?\"<>|\u{2044}\u{2215}")
         .union(.controlCharacters).union(.whitespacesAndNewlines)
@@ -62,7 +120,11 @@ struct CaptionExport: Sendable {
             value = String(value.dropLast(4)).trimmingCharacters(in: trim)
         }
         let first = value.prefix(while: { $0 != "." }).trimmingCharacters(in: trim).uppercased()
-        return !hasText(value) || reserved.contains(first) ? "Tide" : value
+        var device = ""
+        for scalar in first.unicodeScalars where !scalar.properties.isDefaultIgnorableCodePoint {
+            device.unicodeScalars.append(scalar)
+        }
+        return !hasText(value) || reserved.contains(device) ? "Tide" : value
     }
 }
 

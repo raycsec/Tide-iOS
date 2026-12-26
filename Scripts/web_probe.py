@@ -121,6 +121,9 @@ def test(device, bundle):
             elif name in fixtures:
                 mime, text = fixtures[name]
                 data = text.encode()
+            elif name == "oversized-error.png":
+                # Bounded fixture, slightly over the erroneous-response ceiling.
+                mime, data = "text/html", b"e" * (1_048_576 + 8_192)
             elif name == "dead.png":
                 self.send_error(404)
                 return
@@ -163,7 +166,11 @@ def test(device, bundle):
                 self.send_header(key, value)
             self.end_headers()
             if not head:
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    if name != "oversized-error.png":
+                        raise
 
     try:
         with LoopbackHTTPServer(Handler) as server:
@@ -184,6 +191,8 @@ def test(device, bundle):
                 print(text, flush=True)
                 if "PASS: web transfer suite complete" not in text:
                     raise RuntimeError("Web fixture failed or timed out")
+                if "PASS: bounded 12-item gallery" not in text or counts["queued-11.png"] != 0:
+                    raise RuntimeError("Deferred queue cancellation or byte guard failed")
                 if "PASS: repeated scan did not restore 404 links" not in text:
                     raise RuntimeError("Repeated scan verification missing")
                 if any(counts[k] != v for k, v in {"source": 2, "first.bin": 1, "second.bin": 2,

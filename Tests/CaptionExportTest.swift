@@ -41,5 +41,34 @@ enum CaptionExportTest {
         let many = CaptionExport(title: "Batch", captions: repeatElement(value, count: 4096))!
         precondition(many.count == 4096 && many.data.count == 4096 * (value.utf8.count + 2) - 2)
         print("PASS: 4096 captions produce one plain-text export")
+
+        let clean = "第一句\t👩‍🚀\r\n下一句 ☀️\n"
+        let controls = "\u{0000}\u{0007}\u{001B}\u{007F}\u{0085}\u{009B}\u{202E}\u{2066}"
+        let scrubbed = CaptionExport(title: "NUL\u{200D}", caption: controls + clean + controls)!
+        precondition(scrubbed.text == clean && scrubbed.data == Data(clean.utf8))
+        precondition(scrubbed.filename == "Tide.txt")
+
+        let maxBytes = CaptionExport.maximumBytes
+        let prefix = String(repeating: "a", count: maxBytes - 6)
+        let exact = CaptionExport(title: "Exact", captions: [prefix, "🌊"])!
+        precondition(exact.data.count == maxBytes && exact.count == 2)
+        let fullPage = String(repeating: "a", count: 256 * 1024)
+        for oversized in [[prefix, "🌊x"], [String(repeating: "a", count: maxBytes + 1)],
+                          Array(repeating: fullPage, count: 32)] {
+            do {
+                _ = try CaptionExport.checked(title: "Large", captions: oversized)
+                preconditionFailure("Oversized selection accepted")
+            } catch let error as CaptionExport.TooLarge {
+                precondition(error.localizedDescription.contains("\(CaptionExport.maximumMiB)"))
+            } catch { preconditionFailure("Unexpected error: \(error)") }
+        }
+        var requests = 0
+        let lazy = (0..<1200).lazy.map { _ -> String in
+            requests += 1
+            return fullPage
+        }
+        precondition(CaptionExport(title: "Stop", captions: lazy) == nil)
+        precondition(requests == maxBytes / fullPage.utf8.count)
+        print("PASS: dangerous controls excluded, UTF-8 byte limit includes separators and stops at first overflow")
     }
 }

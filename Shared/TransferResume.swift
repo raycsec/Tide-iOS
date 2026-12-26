@@ -68,6 +68,7 @@ extension Transfers {
     }
 
     func resumeAdmitted(_ item:Transfer){
+        guard DownloadBudget.permitsWrite(0,at:Space.root) else{stopForBudget(item,failure:.space);return}
         var t=item
         if t.isStream {t.session=Space.own;startStream(t);return}
         if t.plan != nil {

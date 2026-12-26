@@ -62,6 +62,24 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         StorageMaintenance.trimThumbnails(in: root, all: true)
         precondition(!exists(first) && !exists(second))
         precondition([original, state, paused, nested, unrelated].allSatisfy(exists))
+        let scratch = try file(task, "merged.mov.building.mov", age: 3 * 86400)
+        let incoming = try file(task, "part-7.incoming", age: 3 * 86400)
+        let recent = try file(task, "assembled.tmp", age: 600)
+        let other = try file(task, "document.incoming", age: 3 * 86400)
+        let unknown = try file(task, "video.user.mp4.incoming", age: 3 * 86400)
+        let key = UUID()
+        let data = try JSONEncoder().encode(["id": task.lastPathComponent, "generation": key.uuidString, "phase": "done"])
+        try data.write(to: state, options:.atomic)
+        StorageMaintenance.trimCompleted(task, outputs: [original], generation: UUID(), finishedPhase:"done", now:now)
+        StorageMaintenance.trimCompleted(task, outputs: [original], generation: key, finishedPhase:"paused", now:now)
+        precondition(exists(scratch) && exists(incoming))
+        StorageMaintenance.trimCompleted(task, outputs: [original, task.appendingPathComponent("missing")], generation: key,
+                                         finishedPhase:"done", now: now)
+        precondition(exists(scratch) && exists(incoming))
+        StorageMaintenance.trimCompleted(task, outputs: [original], generation: key, finishedPhase:"done", now: now)
+        precondition(!exists(scratch) && !exists(incoming))
+        precondition([original, state, paused, nested, unrelated, other, recent, unknown].allSatisfy(exists))
+        print("PASS: completed outputs required before abandoned staging cleanup")
         print("PASS: thumbnail age, count, size, replacements, originals, paused parts and account isolation")
     }
     static func history() throws {
@@ -83,22 +101,46 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         for name in ["TideMovies", "TidePictures"] {
             let root = try folder(Space.folder, name)
             let busy = try folder(root), stale = try folder(root), unknown = try folder(root, "private")
-            StorageMaintenance.trimScratch(in: root) { $0.path == busy.path }
-            precondition(exists(busy) && !exists(stale) && exists(unknown))
-            StorageMaintenance.trimScratch(in: root) { _ in false }
-            precondition(!exists(busy) && exists(unknown))
+            let failure: (URL, Error) -> Void = { child, error in
+                preconditionFailure("\(name): failed to claim or remove \(child.path), \(error as NSError)")
+            }
+            var visited = Set<String>()
+            StorageMaintenance.trimScratch(in: root, onError: failure) { child in
+                visited.insert(child.lastPathComponent)
+                return child.lastPathComponent == busy.lastPathComponent
+            }
+            precondition(visited.contains(busy.lastPathComponent), "\(name): missing busy candidate under \(root.path)")
+            precondition(exists(busy), "\(name): busy directory was removed")
+            precondition(!exists(stale), "\(name): unclaimed directory retained, checked \(visited.count) candidates")
+            precondition(exists(unknown), "\(name): unrelated directory was removed")
+            StorageMaintenance.trimScratch(in: root, onError: failure) { _ in false }
+            precondition(!exists(busy), "\(name): released directory retained")
+            precondition(exists(unknown), "\(name): unrelated directory removed after release")
         }
         let root = try folder(Space.folder, "TideExports")
         let current = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let owner = try StorageMaintenance.ExportLease(current)
         let output = try file(current, "share.mov", age: 5 * 86400)
+        let alias = current.resolvingSymlinksInPath()
+        precondition(StorageMaintenance.ExportLease.active(alias), "Resolved path lost lease registration")
+        let duplicate = try? StorageMaintenance.ExportLease(alias, create: false)
+        precondition(duplicate == nil, "Second lease acquired on occupied directory")
+        precondition(StorageMaintenance.ExportLease.active(current), "Failed second claim released the original lease")
+        #if canImport(Darwin)
+        precondition(exists(current.appendingPathComponent(".lease")), "Darwin lease file missing")
+        #endif
         let abandoned = try folder(root)
         DispatchQueue.concurrentPerform(iterations: 8) { _ in
             StorageMaintenance.trimScratch(in: root) { _ in false }
         }
-        precondition(exists(output) && !exists(abandoned))
+        precondition(exists(output), "Concurrent cleanup removed an active export")
+        precondition(!exists(abandoned), "Concurrent cleanup retained an abandoned export")
         DispatchQueue.concurrentPerform(iterations: 8) { _ in owner.discard() }
-        precondition(!exists(current))
+        precondition(!exists(current), "Releasing export failed to remove its directory")
+        precondition(!StorageMaintenance.ExportLease.active(alias), "Released export still registered")
+        let replacement = try StorageMaintenance.ExportLease(current)
+        replacement.discard()
+        precondition(!exists(current), "A reused UUID could not be released")
         print("PASS: active movie, image and share exports survive concurrent cleanup, then release once")
     }
     static func links() throws {
@@ -118,13 +160,15 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         let named = try folder(tasks)
         try fm.createSymbolicLink(at: named.appendingPathComponent("thumbnail.png"), withDestinationURL: original)
         StorageMaintenance.trimThumbnails(in: tasks, all: true)
-        precondition(exists(original) && !StorageMaintenance.directory(child))
-        precondition(StorageMaintenance.read(named.appendingPathComponent("thumbnail.png"), limit: 100) == nil)
+        precondition(exists(original), "Cleanup followed a symlink to an original")
+        precondition(!StorageMaintenance.directory(child), "Symlink accepted as physical directory")
+        precondition(StorageMaintenance.read(named.appendingPathComponent("thumbnail.png"), limit: 100) == nil,
+                     "Symlink accepted as regular file")
         let rootLink = tasks.appendingPathComponent("TideMovies")
         let target = try folder(outside)
         try fm.createSymbolicLink(at: rootLink, withDestinationURL: outside)
         StorageMaintenance.trimScratch(in: rootLink) { _ in false }
-        precondition(exists(target))
+        precondition(exists(target), "Cleanup traversed a linked scratch root")
         print("PASS: linked files, task directories and temporary roots are excluded")
     }
     static func logs() async throws {
@@ -138,21 +182,28 @@ func fmt(_ value: String, _ args: CVarArg...) -> String { String(format: value, 
         for _ in 0..<135 { _ = try file(root, "share-\(UUID().uuidString).jsonl") }
         await DiagnosticLog.maintain()
         let names = try fm.contentsOfDirectory(atPath: root.path)
-        precondition(!exists(giant) && !exists(expired) && !exists(malformed) && names.count <= 128)
+        precondition(!exists(giant), "Oversized log retained")
+        precondition(!exists(expired), "Expired log retained")
+        precondition(!exists(malformed), "Invalid log name retained")
+        precondition(names.count <= 128, "Package limit exceeded, retained \(names.count)")
         let cleared = await DiagnosticLog.clear()
-        precondition(cleared)
+        precondition(cleared, "Initial log cleanup failed")
         for number in 1...6 {
             DiagnosticLog.record(.systemDiagnostic, count: number, systemReport: Data(repeating: 55, count: 3_050_000))
             await DiagnosticLog.maintain()
         }
         let packages = await DiagnosticLog.packages()
-        precondition(packages.count >= 2 && packages.reduce(0) { $0 + $1.bytes } <= DiagnosticLog.maximumBytes)
+        precondition(packages.count >= 2, "Missing rotated logs, found \(packages.count)")
+        let total = packages.reduce(0) { $0 + $1.bytes }
+        precondition(total <= DiagnosticLog.maximumBytes, "Log budget exceeded, retained \(total) bytes")
         let rows = await DiagnosticLog.entries()
-        precondition(rows.first?.count == 6 && rows.count < 6)
+        precondition(rows.first?.count == 6, "Newest diagnostic missing, retained \(rows.count) entries")
+        precondition(rows.count < 6, "Expired diagnostic rows visible, retained \(rows.count)")
         _ = try file(root, ".incomplete")
         let finalClear = await DiagnosticLog.clear()
         let after = try fm.contentsOfDirectory(atPath: root.path)
-        precondition(finalClear && after.isEmpty)
+        precondition(finalClear, "Final log cleanup reported failure")
+        precondition(after.isEmpty, "Final log cleanup left \(after.count) files")
         print("PASS: oversized and stale logs, package count, rotation, 20 MB total and incomplete-file cleanup")
     }
     static func main() async throws {

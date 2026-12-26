@@ -439,6 +439,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         }
     }
     func start(_ source:Transfer) {
+        guard DownloadBudget.permitsWrite(0,at:Space.root) else{stopForBudget(source,failure:.space);return}
         if source.isStream {startStream(source);return}
         var item=source
         let index=max(0,item.attempt-item.retries)
@@ -484,7 +485,10 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         if let item=row(task,in:session){noteWaiting(item)}
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
-        guard var item=row(downloadTask,in:session) else{return}
+        guard var item=row(downloadTask,in:session) else{
+            guardUnclaimed(downloadTask,in:session,written:totalBytesWritten,expected:totalBytesExpectedToWrite)
+            return
+        }
         guard enforceBudget(item,task:downloadTask,written:totalBytesWritten,expected:totalBytesExpectedToWrite) else{return}
         if item.isStream {
             streamProgress(item,task:downloadTask,bytes:totalBytesWritten,expected:totalBytesExpectedToWrite)

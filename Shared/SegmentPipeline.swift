@@ -149,9 +149,11 @@ extension Transfers {
             do {
                 try Task.checkCancellation()
                 let writer=Task.detached(priority:.utility){
-                    try plan.stage(at:folder){remaining in
-                        guard remaining<=DownloadBudget.maximumTransferBytes else{throw DownloadBudget.Failure.tooLarge}
-                        guard DownloadBudget.permitsWrite(remaining,at:folder) else{throw DownloadBudget.Failure.space}
+                    try await MediaAssembly.writers.run(bytes:plan.total,at:output) {
+                        try plan.stage(at:folder){remaining in
+                            guard remaining<=DownloadBudget.maximumTransferBytes else{throw DownloadBudget.Failure.tooLarge}
+                            guard DownloadBudget.permitsWrite(remaining,at:folder) else{throw DownloadBudget.Failure.space}
+                        }
                     }
                 }
                 let staged=try await withTaskCancellationHandler(operation:{try await writer.value},onCancel:{writer.cancel()})

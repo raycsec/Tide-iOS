@@ -103,6 +103,20 @@ enum StreamFiles {
         if data.starts(with:Data("OggS".utf8)) {return "ogv"}
         return nil
     }
+    private static func copySlice(_ source:URL,into sink:FileHandle,at out:URL,size:Int64,budget:WritePlan,
+                                  key:Data?,iv:Data?)async throws->WritePlan {
+        // Network waits and the final media export never hold a disk slot.
+        try await MediaAssembly.writers.run(bytes:budget.remaining,at:out) {
+            var updated=budget
+            try copy(source,into:sink,size:size,budget:&updated,key:key,iv:iv)
+            return updated
+        }
+    }
+    private static func remux(_ source:URL,to dest:URL,audioOnly:Bool=false)async throws {
+        try await MediaAssembly.writers.run(bytes:StreamOutput.length(source),at:dest) {
+            try TransportMux.remux(source,to:dest,audioOnly:audioOnly)
+        }
+    }
     private static func join(_ slices:[StreamSlice],offset:Int,folder:URL,out:URL,budget:inout WritePlan,key:KeyProvider)async throws{
         try Data().write(to:out,options:.withoutOverwriting)
         let sink=try FileHandle(forWritingTo:out)
@@ -117,8 +131,8 @@ enum StreamFiles {
                     secret=try await key(protection.locator)
                     lastURL=protection.locator
                 }
-                try copy(source,into:sink,size:size,budget:&budget,key:secret,iv:protection.iv)
-            }else{try copy(source,into:sink,size:size,budget:&budget,key:nil,iv:nil)}
+                budget=try await copySlice(source,into:sink,at:out,size:size,budget:budget,key:secret,iv:protection.iv)
+            }else{budget=try await copySlice(source,into:sink,at:out,size:size,budget:budget,key:nil,iv:nil)}
         }
         try Task.checkCancellation()
         try sink.synchronize()
@@ -142,7 +156,7 @@ enum StreamFiles {
         if ts(data) {
             let converted=temporary.appendingPathComponent("remuxed.mp4")
             do {
-                try TransportMux.remux(raw,to:converted)
+                try await remux(raw,to:converted)
                 movie=converted
                 try fm.removeItem(at:raw)
             }
@@ -159,7 +173,7 @@ enum StreamFiles {
             var track=audio
             if ts(header) {
                 track=temporary.appendingPathComponent("remuxed.m4a")
-                try TransportMux.remux(audio,to:track,audioOnly:true)
+                try await remux(audio,to:track,audioOnly:true)
                 try fm.removeItem(at:audio)
             } else if !iso(header) {
                 guard header.count>7,header[0]==255,header[1]&0xf6==0xf0 else{throw StreamIssue.conversion}

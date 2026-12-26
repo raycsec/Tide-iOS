@@ -76,7 +76,15 @@ struct ResolveTideLink:AppIntent {
     @Parameter(title:"输出内容",description:"返回标题、正文、两者合并的文案、作品链接、媒体链接或完整 JSON。",default:.caption) var output:TideOutput
     func perform()async throws -> some IntentResult & ReturnsValue<String> {
         let post=try await IntentResolver.resolve(link)
-        return .result(value:try ShortcutMedia.text(post,field:output.rawValue))
+        let value=try ShortcutMedia.text(post,field:output.rawValue)
+        let result:String
+        switch output {
+        case .caption,.title,.body:
+            result=try CaptionExport.checked(title:"",caption:value)?.text ?? ""
+        case .source,.links,.json:
+            result=value
+        }
+        return .result(value:result)
     }
 }
 
@@ -252,8 +260,10 @@ struct CopyTideCaption:AppIntent {
     @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<String> {
         let post=try await IntentResolver.resolve(link,captionOnly:true)
-        let caption=post.caption
-        guard post.hasCaption,CaptionExport.hasText(caption) else{throw Problem("这篇作品没有文案。")}
+        guard post.hasCaption,let file=try CaptionExport.checked(title:"",caption:post.caption) else{
+            throw Problem("这篇作品没有文案。")
+        }
+        let caption=file.text
         try Task.checkCancellation()
         UIPasteboard.general.string=caption
         return .result(value:caption)
@@ -301,7 +311,7 @@ extension IntentResolver {
         try Task.checkCancellation()
         var seen=Set<String>()
         let ready=results.compactMap{$0}.filter{seen.insert($0.key).inserted}
-        guard let first=ready.first,let export=CaptionExport(
+        guard let first=ready.first,let export=try CaptionExport.checked(
             title:ready.count==1 ? first.title:tr("所选文案"),captions:ready.lazy.map(\.caption)
         ) else{throw Problem(links.multiple ? "没有可导出的文案。":"这篇作品没有文案。")}
         return export
