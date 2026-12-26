@@ -153,11 +153,83 @@ struct Transfer:Identifiable,Codable {
 
     /// A same-directory rename normally works even if the volume is too full
     /// to atomically write another JSON file. Recovery treats it as stopped.
+    private struct Checkpoint {
+        let file: URL
+        let stamp: StorageMaintenance.Stamp
+        let live: UUID?
+        let result: UUID?
+
+        init?(_ file: URL) {
+            let name = file.lastPathComponent
+            if name == "task.json" || name == "interrupted.json" {
+                live = nil; result = nil
+            } else {
+                let fields = name.split(separator: ".", omittingEmptySubsequences: false)
+                guard fields.count == 4, fields[0] == "interrupted", fields[3] == "json",
+                      let a = UUID(uuidString: String(fields[1])), a.uuidString == fields[1],
+                      let b = UUID(uuidString: String(fields[2])), b.uuidString == fields[2] else { return nil }
+                live = a; result = b
+            }
+            guard let stamp = StorageMaintenance.Stamp(file) else { return nil }
+            self.file = file
+            self.stamp = stamp
+        }
+
+        func read(_ id: UUID) -> Transfer? {
+            guard let data = StorageMaintenance.read(file, limit: DownloadBudget.maximumRecordBytes),
+                  let row = try? JSONDecoder().decode(Transfer.self, from: data),
+                  row.id == id, row.safeRecord, StorageMaintenance.Stamp(file) == stamp else { return nil }
+            return row
+        }
+    }
+
+    // Never enumerate the contents of a healthy transfer directory.
+    private static func interruptions(_ folder: URL) -> [Checkpoint] {
+        guard StorageMaintenance.directory(folder),
+              StorageMaintenance.Stamp(folder.appendingPathComponent("task.json")) == nil,
+              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        else { return [] }
+        return files.filter { $0.lastPathComponent.hasPrefix("interrupted.") }
+            .compactMap(Checkpoint.init).sorted { $0.stamp.modified > $1.stamp.modified }
+    }
+
+    private static func recover(_ folder: URL, id: UUID) -> (Checkpoint, Transfer)? {
+        for record in interruptions(folder) {
+            if let row = record.read(id) { return (record, row) }
+        }
+        return nil
+    }
+
     func quarantineStaleRecord() {
-        guard !active,StorageMaintenance.directory(folder) else{return}
-        let prior=file("task.json"),backup=file("interrupted.json")
-        guard StorageMaintenance.Stamp(prior) != nil else{return}
-        try? StreamOutput.install(prior,at:backup)
+        guard !active, StorageMaintenance.directory(folder) else { return }
+        let normal = file("task.json")
+        let source: Checkpoint, original: Transfer
+        if let record = Checkpoint(normal) {
+            guard let prior = record.read(id) else { return }
+            source = record; original = prior
+        } else if let recovered = Self.recover(folder, id: id) {
+            (source, original) = recovered
+        } else { return }
+        func available(_ path: URL) -> Bool {
+            if source.file == path { return true }
+            guard let prior = Checkpoint(path) else { return !FileManager.default.fileExists(atPath: path.path) }
+            return prior.stamp.modified <= source.stamp.modified && prior.read(id) != nil
+        }
+        var target = file("interrupted.json")
+        if original.liveBatch != liveBatch || original.resultBatchID != resultBatchID || !available(target) {
+            guard let liveBatch, let resultBatchID else { return }
+            target = file("interrupted.\(liveBatch.uuidString).\(resultBatchID.uuidString).json")
+            guard available(target) else { return }
+        }
+        if source.file != target {
+            guard StorageMaintenance.Stamp(source.file) == source.stamp else { return }
+            do { try StreamOutput.install(source.file, at: target) } catch { return }
+        }
+        for old in Self.interruptions(folder) where old.file != target && old.stamp.modified <= source.stamp.modified {
+            guard old.read(id) != nil, StorageMaintenance.Stamp(target) == source.stamp,
+                  StorageMaintenance.Stamp(normal) == nil else { continue }
+            StorageMaintenance.remove(old.file, ifUnchanged: old.stamp)
+        }
     }
     static func readAll()->[Transfer] {
         guard StorageMaintenance.directory(Space.root),
@@ -165,14 +237,19 @@ struct Transfer:Identifiable,Codable {
         let decoder=JSONDecoder()
         return dirs.compactMap { u -> Transfer? in
             guard let id=UUID(uuidString:u.lastPathComponent),u.lastPathComponent==id.uuidString else{return nil}
-            let normal=StorageMaintenance.read(u.appendingPathComponent("task.json"),limit:DownloadBudget.maximumRecordBytes)
-            guard let data=normal ?? StorageMaintenance.read(u.appendingPathComponent("interrupted.json"),limit:DownloadBudget.maximumRecordBytes),
-                  var item=try? decoder.decode(Transfer.self,from:data),item.id==id,item.safeRecord else{return nil}
-            if normal==nil {
-                item.phase = .failed;item.taskIDs=nil;item.companion=nil;item.pendingStart=nil
-                item.responseIssueCode=URLError.Code.cannotWriteToFile.rawValue
-                item.message=tr("写入失败，请检查剩余空间。")
+            if let data = StorageMaintenance.read(u.appendingPathComponent("task.json"), limit: DownloadBudget.maximumRecordBytes) {
+                guard let item = try? decoder.decode(Transfer.self, from: data), item.id == id, item.safeRecord else { return nil }
+                return item
             }
+            guard let (record, original) = Self.recover(u, id: id) else { return nil }
+            var item = original
+            if let live = record.live, let result = record.result {
+                item.liveBatch = live
+                item.resultBatchID = result
+            }
+            item.phase = .failed; item.taskIDs = nil; item.companion = nil; item.pendingStart = nil
+            item.responseIssueCode = URLError.Code.cannotWriteToFile.rawValue
+            item.message = tr("写入失败，请检查剩余空间。")
             return item
         }.sorted{$0.created>$1.created}
     }

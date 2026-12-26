@@ -69,12 +69,12 @@ import Foundation
         let work = Work(first)
         var others = Set<Work>()
         var clips = 0, live = 0, oneSite = true
-        for row in items {
-            let key = Work(row)
+        for i in items.indices {
+            let key = Work(items[i])
             if key != work { others.insert(key) }
-            if row.site != first.site { oneSite = false }
-            if row.asset.kind == .video { clips += 1 }
-            if row.asset.kind == .live { live += 1 }
+            if items[i].site != first.site { oneSite = false }
+            if items[i].asset.kind == .video { clips += 1 }
+            if items[i].asset.kind == .live { live += 1 }
         }
         if others.isEmpty, oneSite, let overview, overview.groupTitle == nil,
            let lead, Work(lead) == work { return overview }
@@ -88,34 +88,34 @@ import Foundation
     /// keep the current transfer stable as concurrent callbacks interleave.
     static func focus(_ items: [Transfer], current: UUID?, first: UUID?) -> Transfer? {
         let stale = Date(timeIntervalSinceNow: -8)
-        var best: Transfer?
+        var best: Int?
         var score = (-1, -1)
-        for row in items {
+        for i in items.indices {
             let rank: Int
-            switch row.phase {
+            switch items[i].phase {
             case .running:
-                if (row.receivedBytes ?? 0) > 0 || (row.progress.isFinite && row.progress > 0) {
-                    rank = (row.lastProgressAt ?? .distantFuture) >= stale ? 5 : 3
+                if (items[i].receivedBytes ?? 0) > 0 || (items[i].progress.isFinite && items[i].progress > 0) {
+                    rank = (items[i].lastProgressAt ?? .distantFuture) >= stale ? 5 : 3
                 } else { rank = 2 }
             case .processing: rank = 4
             // A staged batch may have thousands of rows that have not
             // entered URLSession yet. An admitted row always wins.
-            case .waiting: rank = row.pendingAdmission ? 0 : 1
+            case .waiting: rank = items[i].pendingAdmission ? 0 : 1
             case .paused, .finished, .failed, .cancelled: continue
             }
-            if rank == 5, row.id == current { return row }
-            let candidate = (rank, row.id == current ? 2 : row.id == first ? 1 : 0)
+            if rank == 5, items[i].id == current { return items[i] }
+            let candidate = (rank, items[i].id == current ? 2 : items[i].id == first ? 1 : 0)
             // Rows are newest first. On a tie, the original submission wins.
-            if candidate >= score { score = candidate; best = row }
+            if candidate >= score { score = candidate; best = i }
         }
-        return best
+        return best.map { items[$0] }
     }
 
     /// Set ownership synchronously, before building either the content state
     /// or a thumbnail request. Focus is independent of the image preference.
     func select(_ items: [Transfer]) -> Current? {
         guard let row = Self.focus(items, current: focused, first: lead?.id) else {
-            if let focused, !items.contains(where: { $0.id == focused }) { cancel() }
+            if let focused, !items.indices.contains(where: { items[$0].id == focused }) { cancel() }
             return nil
         }
         use(row)
@@ -186,7 +186,8 @@ import Foundation
         guard ActivityArtwork.enabled else { return }
         // Do not recompute a time-sensitive ranking after the labels have
         // been captured. The callback must target the exact same transfer.
-        guard let row = items.first(where: { $0.id == focused && $0.active })
+        let index = items.indices.first { items[$0].id == focused && items[$0].active }
+        guard let row = index.map({ items[$0] })
                 ?? Self.focus(items, current: focused, first: lead?.id) else { return }
         if row.id != focused { use(row) }
         // Reuse any cached preview while waiting. Don't start a separate
