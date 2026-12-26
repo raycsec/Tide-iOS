@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -124,13 +125,19 @@ def publish(api, directory: Path, version: str, build: str, sha: str, run_url: s
         return release["html_url"]
     def draft():
         current = api("GET", path)
-        require(current["draft"] and current["prerelease"] and current["tag_name"] == tag
+        require(current["id"] == release["id"] and current["draft"]
+                and current["prerelease"] and current["tag_name"] == tag
                 and current["target_commitish"] == sha and marker in (current.get("body") or ""),
                 "Draft identity changed")
         return current
 
     release = draft()
     base = release["upload_url"].split("{")[0]
+    endpoint = urlsplit(base)
+    require(endpoint.scheme == "https" and endpoint.netloc == "uploads.github.com"
+            and not endpoint.query and not endpoint.fragment
+            and re.fullmatch(r"/repos/[^/]+/[^/]+" + path + "/assets", endpoint.path),
+            "Upload URL does not belong to the verified draft")
     # Only a zero-length, incomplete upload in this exact draft is replaceable.
     for asset in release["assets"]:
         if asset["name"] in expected and asset["state"] == "starter" and asset["size"] == 0:
@@ -157,9 +164,9 @@ def publish(api, directory: Path, version: str, build: str, sha: str, run_url: s
 def main():
     from beta_assets import prepare
     require(os.environ["GITHUB_REF"] == "refs/heads/main", "Publish only from main")
-    sha = os.environ.get("TIDE_BUILD_SHA") or os.environ["GITHUB_SHA"]
+    sha = os.environ["GITHUB_SHA"]
     api = GitHub()
-    run = os.environ.get("TIDE_BUILD_RUN") or os.environ["GITHUB_RUN_ID"]
+    run = os.environ["GITHUB_RUN_ID"]
     run_url = f"https://github.com/{api.repo}/actions/runs/{run}"
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)

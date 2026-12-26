@@ -321,7 +321,7 @@ python Scripts/diagnose.py first.zip second.zip --batch BATCH_ID --link-index 2 
 
 ## 构建与安装
 
-推送到 `main` 会自动触发 [Tide iOS](.github/workflows/ios.yml)。它使用 `xcode-27` 运行器执行解析与模型测试、iPhone Release 编译、包体验证和模拟器检查。每次发布前应递增 `project.yml` 的 `CURRENT_PROJECT_VERSION`。同一标签保留第一份已发布的构建，不能用另一提交覆盖。若最新提交的编译任务因 GitHub 明确报告未能分配托管运行器而停止，工作流结束后会自动请求一次重新分配。代码、测试失败和人工取消不会触发这条重试规则。
+推送到 `main` 会自动触发 [Tide iOS](.github/workflows/ios.yml)。它使用 `xcode-27` 运行器执行解析与模型测试、iPhone Release 编译、包体验证和模拟器检查。[快速检查](.github/workflows/checks.yml) 同步在 Linux 上测试排队、完成通知、文案导出、发布和重试逻辑。新推送会取代同一分支的旧构建。每次发布前应递增 `project.yml` 的 `CURRENT_PROJECT_VERSION`。同一标签保留第一份已发布的构建，不能用另一提交覆盖。若最新提交的编译任务因 GitHub 明确报告未能分配托管运行器而停止，工作流结束后会自动请求一次重新分配。代码、测试失败和人工取消不会触发这条重试规则。
 
 两份 IPA 通过校验后，构建机自动将文件、App Group 配置和 `SHA256SUMS.txt` 上传到草稿。逐一核对服务器返回的大小和摘要后，按 `v版本-beta.构建号` 公开为 **Pre-release**，不会设为 Latest。使用工作流内置令牌，不上传个人证书。模拟器测试在发包后继续，预发布并不代表所有设备验证已经通过。需要单独构建时，手动运行 Tide iOS 并勾选 `package_only` 即可跳过模拟器。调试符号留在 Actions 构建产物中。
 

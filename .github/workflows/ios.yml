@@ -19,7 +19,7 @@ jobs:
       contents: write
     concurrency:
       group: tide-ios-build-${{ github.ref_name }}
-      cancel-in-progress: false
+      cancel-in-progress: ${{ github.event_name == 'push' }}
     runs-on: xcode-27
     timeout-minutes: 62
     env:

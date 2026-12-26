@@ -1,0 +1,38 @@
+name: Tide quick checks
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tide-checks-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Exercise Beta upload and recovery without credentials
+        run: |
+          python3 -B Tests/Release/verify.py .
+          python3 -B Tests/Release/test_retry.py .
+          python3 -B Tests/test_diagnose.py
+      - name: Test scheduling, completion notices and caption exports
+        run: |
+          set -euo pipefail
+          swiftc --version
+          for target in APP SHARE; do
+            swiftc -parse-as-library -swift-version 5 -D "MAIN_$target" Shared/TransferAdmission.swift Tests/TransferAdmissionTest.swift -o "$RUNNER_TEMP/admit"
+            "$RUNNER_TEMP/admit"
+          done
+          swiftc -parse-as-library -swift-version 5 Shared/Language.swift Shared/ActivityModel.swift Shared/DownloadResults.swift Tests/DownloadResultsTest.swift -o "$RUNNER_TEMP/results"
+          "$RUNNER_TEMP/results"
+          swiftc -parse-as-library -swift-version 5 Shared/CaptionExport.swift Tests/CaptionExportTest.swift -o "$RUNNER_TEMP/caption"
+          "$RUNNER_TEMP/caption"
