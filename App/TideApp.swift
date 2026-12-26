@@ -40,7 +40,9 @@ struct TideApp:App {
     }
     var body:some Scene {
         WindowGroup {
-            #if DEBUG && targetEnvironment(simulator)
+            #if DEBUG && targetEnvironment(simulator) && TIDE_ISLAND_UI
+            IslandSystemProbe()
+            #elseif DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-IslandSystemProbe") {
                 IslandSystemProbe()
             } else if ProcessInfo.processInfo.arguments.contains(where:{["-ShareProbe","-ShareBatchProbe"].contains($0)}) {
@@ -54,7 +56,7 @@ struct TideApp:App {
 }
 @MainActor final class Incoming:ObservableObject {
     static let shared=Incoming()
-    @Published var shareRequests=[ShareDelivery]()
+    @Published var shareRequests=[ShareRequest]()
     @Published var links:ShareLinks?
     @Published var recentBatch:LinkBatchSession?
 }
@@ -106,11 +108,15 @@ struct Root:View {
     @State private var permissionsReady=false
     @State private var requestingAccess=false
     @State private var deferredLink:URL?
+    @State private var shareSceneID:String?
+    @State private var downloadDestination:DownloadDestination?
     @FocusState private var focused:Bool
     var body:some View {
         TabView(selection:$tab) {
             Tab("提取",systemImage:"link",value:0){home.tabRoot(selected==nil && review==nil)}
-            Tab("下载",systemImage:"arrow.down.circle",value:1){QueueView(center:center,windowWidth:windowWidth)}
+            Tab("下载",systemImage:"arrow.down.circle",value:1){
+                QueueView(center:center,windowWidth:windowWidth,destination:$downloadDestination)
+            }
                 .badge(center.events.summary.activeCount)
             Tab("历史",systemImage:"clock",value:2){
                 Timeline(records:$history,center:center){
@@ -120,6 +126,7 @@ struct Root:View {
             Tab("设置",systemImage:"gearshape",value:3){Settings()}
         }
         .tabViewStyle(.sidebarAdaptable)
+        .background { ShareSceneReader(identifier:$shareSceneID).frame(width:0,height:0) }
         .onGeometryChange(for:CGFloat.self){$0.size.width} action:{width in windowWidth=width}
         .disabled(!permissionsReady)
         .sheet(item:$selected,onDismiss:{history=HistoryItem.load()}){post in
@@ -141,6 +148,9 @@ struct Root:View {
         .onChange(of:incoming.shareRequests.map(\.id)){_,_ in
             if permissionsReady && phase == .active {_=acceptShareRequests()}
         }
+        .onChange(of:shareSceneID){_,_ in
+            if permissionsReady && phase == .active {_=acceptShareRequests()}
+        }
         .onReceive(incoming.$links){input in
             guard let input else{return}
             incoming.links=nil;selected=nil
@@ -158,7 +168,11 @@ struct Root:View {
         .onChange(of:phase,initial:true){_,now in
             if now == .active {activate()}
         }
-        .onChange(of:tab){_,current in if current==0 {readPasteboard()};if current==2 {history=HistoryItem.load()}}
+        .onChange(of:tab){_,current in
+            if current != 1 {downloadDestination=nil}
+            if current==0 {readPasteboard()}
+            if current==2 {history=HistoryItem.load()}
+        }
         .onChange(of:autoClip){_,on in
             lastChange = -1
             if on {readPasteboard()} else {clipTask?.cancel();link=nil;card=nil;clipboardInput=ShareLinks()}
@@ -373,8 +387,13 @@ struct Root:View {
         }.panel()
     }
     func route(_ url:URL){
+        guard url.scheme?.lowercased()=="tide" else{return}
+        if url.host?.lowercased()=="downloads" {
+            center.reload()
+            showDownloads(.activity(url,in:center))
+            return
+        }
         let args=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
-        if url.host=="downloads" {lookup?.cancel();busy=false;selected=nil;review?.stop();review=nil;tab=1;return}
         guard url.scheme=="tide",url.host=="download" else{return}
         if let text=args.first(where:{$0.name=="url" || $0.name=="text"})?.value {open(text)}
     }
@@ -429,16 +448,30 @@ struct Root:View {
             permissionsReady=true
             requestingAccess=false
             // The system prompt can return before the scene becomes active again.
-            if UIApplication.shared.applicationState == .active {resumeForeground()}
+            if phase == .active && UIApplication.shared.applicationState == .active {resumeForeground()}
         }
+    }
+    private func showDownloads(_ destination:DownloadDestination) {
+        clipTask?.cancel();lookup?.cancel();busy=false
+        selected=nil;review?.stop();review=nil;focused=false
+        downloadDestination=destination
+        tab=1
     }
     private func acceptShareRequests()->Bool {
         guard !incoming.shareRequests.isEmpty else{return false}
-        let requests=incoming.shareRequests
-        incoming.shareRequests.removeAll()
-        clipTask?.cancel();lookup?.cancel();busy=false
-        selected=nil;review?.stop();review=nil;tab=1
-        for packet in requests {Self.acceptShare(packet,center:center)}
+        let requests=incoming.shareRequests.filter{$0.scene==nil || $0.scene==shareSceneID}
+        guard let latest=requests.last else{return false}
+        incoming.shareRequests.removeAll{$0.scene==nil || $0.scene==shareSceneID}
+        center.reload()
+        for request in requests where !request.packet.selection.isEmpty {
+            Self.acceptShare(request.packet,center:center)
+        }
+        if let batch=latest.resultBatch {
+            showDownloads(.result(batch,in:center))
+        } else {
+            let ids=latest.packet.selection.map(\.id)
+            showDownloads(.init(ids:ids.isEmpty ? nil : ids))
+        }
         history=HistoryItem.load()
         return true
     }
@@ -446,8 +479,13 @@ struct Root:View {
         WebSessions.shared.begin()
         Task{await DiagnosticLog.maintain()}
         if acceptShareRequests(){return}
-        center.reload()
         history=HistoryItem.load()
+        if let url=deferredLink,url.scheme?.lowercased()=="tide",url.host?.lowercased()=="downloads" {
+            deferredLink=nil
+            route(url)
+            return
+        }
+        center.reload()
         if let input=deferredInput {
             deferredInput=nil
             openLinks(input,origin:"intent")

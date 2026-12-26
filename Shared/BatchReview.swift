@@ -11,7 +11,10 @@ struct BatchReview:View {
     let onSubmit:([UUID])->Void
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var detail:BatchLink?
-    @State private var media=BatchMedia.all
+    // Text is exported directly. It is never a media transfer or a fallback
+    // for a request to download a particular image or video format.
+    @State private var media:BatchMedia? = .all
+    @State private var captionExport:CaptionExport?
     @State private var onlyFailed=false
     @State private var search=""
     #if MAIN_APP
@@ -30,7 +33,9 @@ struct BatchReview:View {
 
     private var board:BatchBoard {session.board}
     private var canRetry:Bool {!session.running && !preparing}
-    private var amount:Int {board.chosen.reduce(0){$0+($1.result?.count(media) ?? 0)}}
+    private var captionPosts:[Post] {
+        board.chosen.compactMap { $0.result?.hasCaption==true ? $0.post:nil }
+    }
     private var explanation:String {
         if session.running {return fmt("正在解析 %ld / %ld",board.done,board.rows.count)}
         let failed=board.failed.count
@@ -46,6 +51,7 @@ struct BatchReview:View {
             .navigationTitle("批量预览").navigationBarTitleDisplayMode(.inline)
             .toolbar {toolbar}
             .safeAreaBar(edge:.bottom,spacing:0){actions}
+            .captionExporter($captionExport,message:$message)
             .onAppear {session.appear()}
             #if DEBUG && MAIN_APP && targetEnvironment(simulator)
             .task {
@@ -61,9 +67,9 @@ struct BatchReview:View {
             #endif
             .onChange(of:board.failed.isEmpty) {_,empty in if empty {onlyFailed=false}}
             .onDisappear {
-                if detail==nil {cancelPreparation();session.stop()}
+                if detail==nil && captionExport==nil {cancelPreparation();session.stop()}
             }
-            .interactiveDismissDisabled(preparing)
+            .interactiveDismissDisabled(preparing || captionExport != nil)
             .sheet(item:$detail){ row in
                 if let post=row.post {
                     NavigationStack {
@@ -178,8 +184,11 @@ struct BatchReview:View {
         }
         ToolbarItem(placement:.topBarTrailing) {
             Menu {
+                let ready=board.rows.contains{$0.picked && $0.selectable && $0.result?.hasCaption==true}
+                Button("保存所选文案",systemImage:"arrow.down.doc"){saveCaptions()}
+                    .disabled(!ready).accessibilityIdentifier("batch.saveSelectedCaptions")
                 Button("复制所选文案",systemImage:"doc.on.doc"){copyCaptions()}
-                    .disabled(board.chosen.isEmpty)
+                    .disabled(!ready)
                 Button("复制所选链接",systemImage:"link"){
                     copy(board.chosen.map{$0.url.absoluteString},kind:"links")
                 }.disabled(board.chosen.isEmpty)
@@ -192,7 +201,7 @@ struct BatchReview:View {
                     Button("重新解析全部",systemImage:"arrow.clockwise"){onlyFailed=false;session.refresh()}
                 }
             } label:{Label("更多",systemImage:"ellipsis")}
-            .disabled(preparing)
+            .disabled(preparing || captionExport != nil)
         }
     }
     private func cell(_ item:BatchLink)->some View {
@@ -273,24 +282,42 @@ struct BatchReview:View {
             }.padding(.horizontal).padding(.vertical,6)
         } else if !onlyFailed && board.selectableCount>0 {
             let layout=typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing:8)):AnyLayout(HStackLayout(spacing:12))
+            let chosen=board.chosen
+            let captions=chosen.lazy.filter{$0.result?.hasCaption==true}.count
+            let textOnly=captions>0 && !chosen.contains{($0.result?.count(.all) ?? 0)>0}
             layout {
-                Menu {
-                    Picker("媒体类型",selection:$media) {
-                        ForEach(BatchMedia.allCases){mode in
-                            Label(mode.label,systemImage:mode.symbol).tag(mode)
-                        }
-                    }
-                } label:{
-                    Label(media.label,systemImage:media.symbol).font(.subheadline.weight(.medium))
-                }.buttonStyle(.glass).accessibilityIdentifier("batch.media")
-                let count=amount
-                Button {prepare()} label:{
-                    Label(count>0 ? fmt("下载 %ld 项",count):tr("请选择内容"),systemImage:"arrow.down")
-                        .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
-                }.buttonStyle(.glassProminent).tint(.action).disabled(count==0 || session.running)
-                    .accessibilityIdentifier("batch.download")
+                if !textOnly {mediaPicker}
+                if let media,!textOnly {
+                    let count=chosen.reduce(0){$0+($1.result?.count(media) ?? 0)}
+                    Button {prepare()} label:{
+                        Label(count>0 ? fmt("下载 %ld 项",count):tr("请选择内容"),systemImage:"arrow.down")
+                            .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
+                    }.buttonStyle(.glassProminent).tint(.action).disabled(count==0 || session.running)
+                        .accessibilityIdentifier("batch.download")
+                } else {
+                    Button {saveCaptions()} label:{
+                        Label(captions>0 ? fmt("保存 %ld 篇文案",captions):tr("请选择内容"),systemImage:"arrow.down.doc")
+                            .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
+                    }.buttonStyle(.glassProminent).tint(.action).disabled(captions==0)
+                        .accessibilityIdentifier("batch.saveCaptions")
+                }
             }.controlSize(.large).padding(.horizontal).padding(.vertical,5).frame(maxWidth:620)
+                .disabled(captionExport != nil)
         }
+    }
+    private var mediaPicker:some View {
+        Menu {
+            Picker("媒体类型",selection:$media) {
+                ForEach(BatchMedia.allCases){mode in
+                    Label(mode.label,systemImage:mode.symbol).tag(Optional(mode))
+                }
+                Label("文案",systemImage:"doc.text")
+                    .accessibilityIdentifier("batch.captionMode").tag(Optional<BatchMedia>.none)
+            }.pickerStyle(.inline)
+        } label:{
+            Label(media?.label ?? tr("文案"),systemImage:media?.symbol ?? "doc.text")
+                .font(.subheadline.weight(.medium))
+        }.buttonStyle(.glass).accessibilityIdentifier("batch.media")
     }
 
     private func edit(_ row:BatchLink){corrected=row.url.absoluteString;editing=row}
@@ -306,7 +333,14 @@ struct BatchReview:View {
     private func retry(_ index:Int){onlyFailed=false;session.retry(index)}
     private func copyFailed(){copy(board.rows.filter(\.failed).map{$0.url.absoluteString},kind:"failed")}
     private func copyCaptions(){
-        copy(board.chosen.compactMap{$0.post?.caption}.filter{!$0.isEmpty},kind:"captions")
+        copy(captionPosts.map(\.caption).filter(CaptionExport.hasText),kind:"captions")
+    }
+    private func saveCaptions(){
+        guard !preparing,confirmation==nil,captionExport==nil else{return}
+        let posts=captionPosts
+        guard let first=posts.first else{return}
+        let title=posts.count>1 ? tr("所选文案"):(first.generatedTitle==true ? tr("文案"):first.title)
+        captionExport=CaptionExport(title:title,captions:posts.lazy.map(\.caption))
     }
     private func copy(_ texts:[String],kind:String){
         guard !texts.isEmpty else{return}
@@ -319,10 +353,10 @@ struct BatchReview:View {
     }
 
     private func prepare() {
-        guard !preparing,!session.running else{return}
-        let selection=board.chosen,scope=media,batch=session.key
+        guard !preparing,!session.running,captionExport==nil,let scope=media else{return}
+        let selection=board.chosen,batch=session.key
         let album=toAlbum,profile=videoLimit,preference=format,limit=retries
-        guard !selection.isEmpty else{return}
+        guard selection.contains(where:{($0.result?.count(scope) ?? 0)>0}) else{return}
         #if MAIN_APP
         let handoff=DownloadHandoff()
         #endif

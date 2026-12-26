@@ -2,10 +2,29 @@ import SwiftUI
 import Photos
 import PhotosUI
 import CryptoKit
+import ObjectiveC
+
+/// A PHLivePhoto can read its movie lazily after the request completes.
+/// Keep the disk lease for as long as the actual photo is being displayed.
+private final class PairLease: Sendable {
+    private nonisolated(unsafe) static var association: UInt8 = 0
+    let owner: PairCache
+    let key: String
+    init(owner: PairCache, key: String) { self.owner = owner; self.key = key }
+    func attach(to photo: PHLivePhoto) {
+        objc_setAssociatedObject(photo, &Self.association, self, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+    deinit {
+        let owner = owner, key = key
+        Task { await owner.release(key) }
+    }
+}
 
 struct PreviewPair:Sendable {
     let still:URL
     let clip:URL
+    fileprivate var lease: PairLease?
+    init(still:URL, clip:URL) { self.still=still; self.clip=clip }
     func load(pixels:CGFloat)async->PHLivePhoto? {
         guard !Task.isCancelled else{return nil}
         let (results,pipe)=AsyncStream<PHLivePhoto>.makeStream(bufferingPolicy:.bufferingNewest(1))
@@ -24,7 +43,11 @@ struct PreviewPair:Sendable {
             pipe.finish()
             PHLivePhoto.cancelRequest(withRequestID:id)
         }
-        for await photo in results {return Task.isCancelled ? nil:photo}
+        for await photo in results {
+            guard !Task.isCancelled else {return nil}
+            lease?.attach(to:photo)
+            return photo
+        }
         return nil
     }
 }
@@ -42,7 +65,19 @@ extension Transfer {
 
 actor PairCache {
     static let shared=PairCache()
+    #if MAIN_APP
     private let root=URL.cachesDirectory.appendingPathComponent("TidePaired",isDirectory:true)
+    #else
+    // Settings in the main app cannot purge a share extension's private
+    // Caches container. Keep these files only while a viewer owns a pair.
+    private var workspace: PreviewScratch?
+    private var root: URL {
+        workspace?.folder ?? URL.cachesDirectory.appendingPathComponent("TidePaired",isDirectory:true)
+    }
+    private func releaseWorkspaceIfIdle() {
+        if leases.isEmpty && flights.isEmpty { workspace = nil }
+    }
+    #endif
     private struct Job {
         let resource:Resource
         let site:Site
@@ -54,6 +89,10 @@ actor PairCache {
     private var inUse=0
     private var backlog=[String]()
     private var didPrune=false
+    private var leases=[String:(readers:Int, bytes:Int64)]()
+    private var removeWhenIdle=Set<String>()
+    private static let budget:Int64=256*1024*1024
+    private static let countLimit=128
 
     private func schedule() {
         #if MAIN_APP
@@ -88,52 +127,95 @@ actor PairCache {
     }
     private func complete(_ key:String,_ value:PreviewPair?) {
         guard var job=flights.removeValue(forKey:key) else{return}
+        #if !MAIN_APP
+        defer {releaseWorkspaceIfIdle()}
+        #endif
         inUse-=1
-        if value==nil,job.task?.isCancelled==true,!job.readers.isEmpty {
+        let cancelled = job.task?.isCancelled == true
+        if cancelled, value != nil { removeWhenIdle.insert(key) }
+        if cancelled,!job.readers.isEmpty {
             job.task=nil
             flights[key]=job
             if job.urgent {backlog.insert(key,at:0)}else{backlog.append(key)}
         }else{
-            for reader in job.readers.values {reader.resume(returning:value)}
+            for reader in job.readers.values {reader.resume(returning:cancelled ? nil : value)}
         }
         schedule()
-        if flights.isEmpty {prune()}
+        if value != nil || flights.isEmpty {prune()}
     }
     private func cached(_ directory:URL)->PreviewPair? {
-        let pair=PreviewPair(still:directory.appendingPathComponent("still.jpg"),clip:directory.appendingPathComponent("paired.mov"))
-        let fm=FileManager.default
-        guard fm.isReadableFile(atPath:pair.still.path),fm.isReadableFile(atPath:pair.clip.path) else{return nil}
+        guard StorageMaintenance.directory(root), let bytes = Self.size(directory) else {return nil}
+        let key=directory.lastPathComponent
+        leases[key]=((leases[key]?.readers ?? 0)+1,bytes)
+        var pair=PreviewPair(still:directory.appendingPathComponent("still.jpg"),clip:directory.appendingPathComponent("paired.mov"))
+        pair.lease=PairLease(owner:self,key:key)
         return pair
     }
-    func purge(){prune(all:true)}
+    private static func size(_ directory:URL)->Int64? {
+        guard StorageMaintenance.directory(directory),
+              let image=StorageMaintenance.Stamp(directory.appendingPathComponent("still.jpg"))?.bytes,
+              let video=StorageMaintenance.Stamp(directory.appendingPathComponent("paired.mov"))?.bytes,
+              image>0,video>0,image<=Int64(PreviewLimits.still+PreviewLimits.mib),
+              video<=Int64(PreviewLimits.motion+2*PreviewLimits.mib) else{return nil}
+        return image+video
+    }
+    fileprivate func release(_ key:String) {
+        guard let entry=leases[key] else{return}
+        if entry.readers>1 {leases[key]=(entry.readers-1,entry.bytes);return}
+        leases[key]=nil
+        if removeWhenIdle.remove(key) != nil, flights[key]==nil, StorageMaintenance.directory(root) {
+            try? FileManager.default.removeItem(at:root.appendingPathComponent(key,isDirectory:true))
+        }
+        #if !MAIN_APP
+        releaseWorkspaceIfIdle()
+        #endif
+    }
+    func purge(){
+        backlog.removeAll()
+        for key in Array(flights.keys) {
+            guard var job=flights.removeValue(forKey:key) else{continue}
+            for reader in job.readers.values {reader.resume(returning:nil)}
+            job.readers.removeAll()
+            // The writer still owns this key until its temporary files close.
+            if let task=job.task {task.cancel();flights[key]=job}
+        }
+        removeWhenIdle.formUnion(leases.keys)
+        prune(all:true)
+    }
     func trim(){prune()}
     private func prune(all:Bool=false) {
+        guard StorageMaintenance.directory(root) else{return}
         let fm=FileManager.default
         let urls=(try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
         let now=Date()
         let dirs=urls.map{($0,(try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast)}
-        var budget=256*1024*1024
+        var budget=Self.budget-leases.values.reduce(0){$0+$1.bytes}
+        var remaining=Self.countLimit-leases.count
+        if budget<0 || remaining<0 {removeWhenIdle.formUnion(leases.keys)}
         for (u,date) in dirs.sorted(by:{$0.1>$1.1}) {
-            guard flights[u.lastPathComponent]==nil,u.lastPathComponent.count==64 else{continue}
-            let size=["paired.mov","still.jpg"].reduce(0){total,name in
-                total+((try? u.appendingPathComponent(name).resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)
-            }
-            if all || now.timeIntervalSince(date)>24*3600 || size>budget || size==0 {
+            let key=u.lastPathComponent
+            guard flights[key]==nil,leases[key]==nil,StorageMaintenance.digest(key),
+                  StorageMaintenance.directory(u) else{continue}
+            let age=now.timeIntervalSince(date)
+            guard !all,remaining>0,age<=24*3600,age >= -86400,
+                  let size=Self.size(u),size<=budget,
+                  (try? fm.contentsOfDirectory(atPath:u.path).count)==2 else{
                 try? fm.removeItem(at:u)
-            } else {budget-=size}
+                continue
+            }
+            budget-=size
+            remaining-=1
         }
     }
-    private static func get(_ urls:[URL],site:Site,to file:URL) async throws {
+    private static func get(_ urls:[URL],site:Site,to file:URL,limit:Int,quota:PreviewQuota) async throws->Int {
         for url in urls.prefix(3) {
             try Task.checkCancellation()
             do {
-                let (temp,response)=try await URLSession.shared.download(for:Resolver.request(url,site:site))
-                defer {try? FileManager.default.removeItem(at:temp)}
-                guard let http=response as? HTTPURLResponse,(200..<300).contains(http.statusCode),
-                      !(http.mimeType ?? "").contains("html") else{continue}
-                try FileManager.default.moveItem(at:temp,to:file)
-                return
-            }catch {continue}
+                return try await PreviewLimits.fetch(Resolver.request(url,site:site),session:PreviewLimits.mediaSession,
+                                                     to:file,limit:limit,quota:quota)
+            }catch let issue as PreviewLimits.Issue where issue == .oversized || issue == .noSpace {
+                throw issue
+            }catch {try Task.checkCancellation()}
         }
         throw Problem("实况视频轨缺失，请重新解析。")
     }
@@ -143,30 +225,53 @@ actor PairCache {
         let source=directory.appendingPathComponent("image")
         let video=directory.appendingPathComponent("video")
         let pair=PreviewPair(still:directory.appendingPathComponent("still.jpg"),clip:directory.appendingPathComponent("paired.mov"))
-        if fm.fileExists(atPath:pair.still.path) && fm.fileExists(atPath:pair.clip.path) {return pair}
+        if let hit=cached(directory) {return hit}
+        guard leases[directory.lastPathComponent]==nil,leases.count<Self.countLimit,
+              leases.values.reduce(Int64(0),{$0+$1.bytes})<Self.budget else{return nil}
+        do { try StorageMaintenance.ensureDirectory(root) } catch { return nil }
         do {
             try? fm.removeItem(at:directory)
-            try fm.createDirectory(at:directory,withIntermediateDirectories:true)
+            try fm.createDirectory(at:directory,withIntermediateDirectories:false)
             defer {try? fm.removeItem(at:source);try? fm.removeItem(at:video)}
-            async let image:Void=Self.get(resource.urls,site:site,to:source)
-            async let clip:Void=Self.get(resource.motion,site:site,to:video)
-            _=try await (image,clip)
+            let quota=PreviewQuota()
+            defer {withExtendedLifetime(quota) {}}
+            async let image=Self.get(resource.urls,site:site,to:source,limit:PreviewLimits.still,quota:quota)
+            async let clip=Self.get(resource.motion,site:site,to:video,limit:PreviewLimits.motion,quota:quota)
+            let sizes=try await (image,clip)
             try Task.checkCancellation()
+            try quota.charge(sizes.0+sizes.1+2*PreviewLimits.mib,at:pair.clip,forceCheck:true)
             try await Library.pair(source,motion:video,output:pair.still,video:pair.clip)
-            return pair
+            try Task.checkCancellation()
+            guard let result=cached(directory) else{throw PreviewLimits.Issue.invalid}
+            return result
         }catch{
             try? fm.removeItem(at:directory)
             return nil
         }
     }
-    func pair(_ resource:Resource,site:Site,full:Bool=false) async -> PreviewPair? {
+    func pair(_ resource:Resource,site:Site,full:Bool=false,cachedOnly:Bool=false) async -> PreviewPair? {
         guard !Task.isCancelled,let u=resource.urls.first,let v=resource.motion.first else{return nil}
         if u.isFileURL && v.isFileURL {return PreviewPair(still:u,clip:v)}
         guard !u.isFileURL && !v.isFileURL else{return nil}
+        #if MAIN_APP
         if !didPrune {prune();didPrune=true}
+        #else
+        // Remove only digest-named pairs left by previous versions. Cold
+        // grid cells never allocate a workspace or start a movie download.
+        if !didPrune {prune(all:true);didPrune=true}
+        if workspace == nil {
+            guard !cachedOnly, let area = try? PreviewScratch() else {return nil}
+            workspace = area
+        }
+        defer {releaseWorkspaceIfIdle()}
+        #endif
         let key=SHA256.hash(data:Data((u.absoluteString+"\n"+v.absoluteString).utf8)).map{String(format:"%02x",$0)}.joined()
         // Reading an existing pair does not consume a network/encoding slot.
         if flights[key]==nil,let file=cached(root.appendingPathComponent(key,isDirectory:true)){return file}
+        // Grid cells can reuse a full-screen request but must not create a
+        // second full-resolution image and movie download while scrolling.
+        if cachedOnly, flights[key]?.readers.isEmpty != false {return nil}
+        guard flights[key] != nil || flights.count<32 else{return nil}
         let reader=UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
@@ -229,7 +334,7 @@ extension PreviewSource {
             guard full else { return nil }
             if let live = await AlbumPreview.live(asset, pixels: pixels, cloud: true) { return live }
         }
-        guard !Task.isCancelled, let pair = await PairCache.shared.pair(item, site: site, full: full),
+        guard !Task.isCancelled, let pair = await PairCache.shared.pair(item, site: site, full: full, cachedOnly: !full),
               !Task.isCancelled else { return nil }
         return await pair.load(pixels: pixels)
     }

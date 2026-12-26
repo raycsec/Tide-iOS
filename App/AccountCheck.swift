@@ -1,5 +1,41 @@
 import Foundation
 
+/// Account payloads can contain credentials. Keep them in memory, out of
+/// tracing and disk caches, with the same bound for chunked and gzip bodies.
+enum AccountResponse {
+    static func collect<Bytes: AsyncSequence>(_ bytes:Bytes,expected:Int64,limit:Int)async throws->Data
+    where Bytes.Element==UInt8 {
+        try Task.checkCancellation()
+        guard limit>0,expected<=Int64(limit) else{throw URLError(.dataLengthExceedsMaximum)}
+        var data=Data()
+        if expected>0 {data.reserveCapacity(Int(expected))}
+        for try await byte in bytes {
+            guard data.count<limit else{throw URLError(.dataLengthExceedsMaximum)}
+            if data.count & 4095 == 0 {try Task.checkCancellation()}
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        return data
+    }
+
+    static func read(_ request:URLRequest,using session:URLSession,limit:Int,
+                     includeBody:@Sendable (HTTPURLResponse)->Bool={_ in true})async throws->(Data,HTTPURLResponse) {
+        try Task.checkCancellation()
+        var request=request
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        let (stream,response)=try await session.bytes(for:request)
+        let task=stream.task
+        defer {task.cancel()}
+        guard let http=response as? HTTPURLResponse else{throw URLError(.badServerResponse)}
+        guard includeBody(http) else{return (Data(),http)}
+        return try await withTaskCancellationHandler {
+            let data=try await collect(stream,expected:http.expectedContentLength,limit:limit)
+            return (data,http)
+        } onCancel:{task.cancel()}
+    }
+}
+
 enum AccountState {
     case offline, checking, signedIn, expired, uncertain
     case guest, challenge, networkError, confirmWeb, foreignHost, syncPending, webOnly
@@ -22,6 +58,15 @@ enum AccountState {
 }
 enum AccountCheck {
     static let sites:[Site]=[.red,.bili,.douyin,.weibo]
+    // Use the same browser login cookies without persisting account responses.
+    // A slow trickle must not keep a verification request alive indefinitely.
+    private static let network:URLSession = {
+        let config=URLSessionConfiguration.default
+        config.httpCookieStorage = .shared
+        config.urlCache=nil
+        config.timeoutIntervalForResource=20
+        return URLSession(configuration:config)
+    }()
     static func names(_ site:Site)->Set<String> {
         switch site{
         case .bili:return ["SESSDATA"]
@@ -66,8 +111,10 @@ enum AccountCheck {
             DiagnosticLog.record(category,code:(error as NSError?)?.code ?? status,elapsedMS:RequestTrace.elapsed(start),fields:info)
         }
         do {
-            let (data,reply)=try await URLSession.shared.data(for:request)
-            status=(reply as? HTTPURLResponse)?.statusCode
+            let (data,reply)=try await AccountResponse.read(request,using:network,limit:512*1024) { response in
+                response.statusCode==200 && response.url.map(Site.detect)==site
+            }
+            status=reply.statusCode
             guard let u=reply.url,Site.detect(u)==site else{failure(.apiFailure,"unexpected_origin");return .uncertain}
             if status==401 {failure(.httpFailure,"expired");return .expired}
             guard status==200 else{failure(.httpFailure,"status");return .uncertain}

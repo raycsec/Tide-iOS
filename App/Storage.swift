@@ -19,81 +19,80 @@ struct DiskReport:Sendable {
 }
 enum LocalStorage {
     private static let fm=FileManager.default
-    private static let keys:Set<URLResourceKey>=[.isRegularFileKey,.isSymbolicLinkKey,.totalFileAllocatedSizeKey,.fileAllocatedSizeKey,.fileSizeKey,.contentModificationDateKey]
-    static func scan(_ dir:URL,each:(URL,Int64,Date)->Void) {
-        guard let files=fm.enumerator(at:dir,includingPropertiesForKeys:Array(keys)) else{return}
+    private static let scratch=StorageMaintenance.scratchRoots
+    private static let keys:Set<URLResourceKey>=[.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey,
+                                                .totalFileAllocatedSizeKey,.fileAllocatedSizeKey,.fileSizeKey]
+    private static func scan(_ dir:URL,skipping:Set<String>=[],each:(URL,Int64)->Void) {
+        guard !Task.isCancelled,StorageMaintenance.directory(dir),
+              let files=fm.enumerator(at:dir,includingPropertiesForKeys:Array(keys)) else{return}
         for case let url as URL in files {
             if Task.isCancelled {break}
-            guard let info=try? url.resourceValues(forKeys:keys) else{continue}
-            if info.isSymbolicLink==true {files.skipDescendants();continue}
+            guard let info=try? url.resourceValues(forKeys:keys) else{files.skipDescendants();continue}
+            if info.isSymbolicLink==true || (info.isDirectory==true && skipping.contains(url.standardizedFileURL.path)) {
+                files.skipDescendants()
+                continue
+            }
             guard info.isRegularFile==true else{continue}
-            let length=Int64(info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0)
-            each(url,length,info.contentModificationDate ?? .distantPast)
+            each(url,max(0,Int64(info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0)))
         }
-    }
-    static func media(_ url:URL)->Bool {
-        let relative=url.deletingLastPathComponent()
-        if relative.lastPathComponent=="stream-parts" {
-            return UUID(uuidString:relative.deletingLastPathComponent().lastPathComponent) != nil && url.lastPathComponent != "plan.json"
-        }
-        return UUID(uuidString:relative.lastPathComponent) != nil && url.lastPathComponent != "task.json"
-    }
-    static func thumbs()->[(URL,Int64,Date)] {
-        var result=[(URL,Int64,Date)]()
-        scan(Space.root){url,bytes,date in
-            if url.lastPathComponent=="thumbnail.png" && media(url) {result.append((url,bytes,date))}
-        }
-        return result
     }
     static func report()->DiskReport {
         var r=DiskReport()
-        let home=URL(fileURLWithPath:NSHomeDirectory(),isDirectory:true)
-        let folder=Space.root.standardizedFileURL.path+"/"
-        let logs=DiagnosticLog.directory.standardizedFileURL.path+"/"
-        let pair=URL.cachesDirectory.appendingPathComponent("TidePaired").standardizedFileURL.path+"/"
-        let temp=URL.temporaryDirectory.appendingPathComponent("TideMovies").standardizedFileURL.path+"/"
-        scan(Bundle.main.bundleURL){_,size,_ in r.bundle+=size}
-        scan(home){u,n,_ in
-            let path=u.standardizedFileURL.path
-            if path.hasPrefix(folder) || path.hasPrefix(logs){return}
-            if path.hasPrefix(pair) || path.hasPrefix(temp){r.previews+=n}
-            else {r.other+=n}
-        }
-        scan(DiagnosticLog.directory){_,n,_ in r.logs+=n}
-        scan(Space.root){u,n,_ in
-            if u.lastPathComponent=="thumbnail.png" && media(u) {r.previews+=n}
-            else if media(u){r.downloads+=n}
-            else {r.other+=n}
-        }
-        r.network=Int64(URLCache.shared.currentDiskUsage)
+        // Enumerate each physical tree once even without an App Group. iOS
+        // exposes the same home through /var and /private/var aliases.
+        let home=URL(fileURLWithPath:NSHomeDirectory(),isDirectory:true).resolvingSymlinksInPath()
+        let pairs=URL.cachesDirectory.appendingPathComponent("TidePaired",isDirectory:true)
+        let temp=scratch.map{URL.temporaryDirectory.appendingPathComponent($0,isDirectory:true)}
+        let skip=Set(([Space.root,DiagnosticLog.directory,pairs]+temp)
+            .filter(StorageMaintenance.directory).map{$0.resolvingSymlinksInPath().path})
+        scan(Bundle.main.bundleURL){_,n in r.bundle+=n}
+        scan(home,skipping:skip){_,n in r.other+=n}
+        // URLCache's files are part of the home scan. Never subtract this
+        // estimate from history or account files in a separate container.
+        r.network=max(0,Int64(URLCache.shared.currentDiskUsage))
         r.other=max(0,r.other-r.network)
+        scan(DiagnosticLog.directory){url,n in
+            if url.deletingLastPathComponent().path==DiagnosticLog.directory.path {r.logs+=n}
+            else {r.other+=n}
+        }
+        scan(pairs){url,n in
+            let parts=url.pathComponents
+            let depth=pairs.pathComponents.count
+            if parts.count>depth+1 && StorageMaintenance.digest(parts[depth]) {r.previews+=n}
+            else {r.other+=n}
+        }
+        for root in temp {
+            let depth=root.pathComponents.count
+            let exports=root.lastPathComponent=="TideExports"
+            scan(root){url,n in
+                let parts=url.pathComponents
+                guard parts.count>depth+1,UUID(uuidString:parts[depth]) != nil else{r.other+=n;return}
+                let owner=root.appendingPathComponent(parts[depth],isDirectory:true)
+                let active=exports ? StorageMaintenance.ExportLease.active(owner):MovieFolders.active(owner)
+                if active {r.other+=n} else {r.previews+=n}
+            }
+        }
+        let depth=Space.root.pathComponents.count
+        scan(Space.root){url,n in
+            let parts=url.pathComponents
+            guard parts.count>depth+1,UUID(uuidString:parts[depth]) != nil else{r.other+=n;return}
+            if parts.count==depth+2 && url.lastPathComponent=="thumbnail.png" {r.previews+=n}
+            else if url.lastPathComponent=="task.json" || url.lastPathComponent=="plan.json" {r.other+=n}
+            else {r.downloads+=n}
+        }
         r.deviceFree=(try? home.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? 0
         return r
     }
     static func trim(all:Bool) {
-        let now=Date()
-        var size:Int64=0
-        for (url,n,date) in thumbs().sorted(by:{$0.2>$1.2}) {
-            size+=n
-            if all || size>48*1024*1024 || now.timeIntervalSince(date)>14*86400 {try? fm.removeItem(at:url)}
-        }
-        // A crash may interrupt the normal share sheet completion handler.
-        let exports=URL.temporaryDirectory.appendingPathComponent("TideExports",isDirectory:true)
-        let keys:Set<URLResourceKey>=[.isDirectoryKey,.isSymbolicLinkKey,.contentModificationDateKey]
-        if let children=try? fm.contentsOfDirectory(at:exports,includingPropertiesForKeys:Array(keys)) {
-            for child in children where UUID(uuidString:child.lastPathComponent) != nil {
-                guard let info=try? child.resourceValues(forKeys:keys),info.isDirectory==true,
-                      info.isSymbolicLink != true,let date=info.contentModificationDate,
-                      now.timeIntervalSince(date)>86400 else{continue}
-                try? fm.removeItem(at:child)
+        StorageMaintenance.trimThumbnails(in:Space.root,all:all)
+        for name in scratch {
+            let root=URL.temporaryDirectory.appendingPathComponent(name,isDirectory:true)
+            StorageMaintenance.trimScratch(in:root) { folder in
+                name=="TideExports" ? StorageMaintenance.ExportLease.active(folder):MovieFolders.active(folder)
             }
         }
-        let movies=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true)
-        let dirs=(try? fm.contentsOfDirectory(at:movies,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
-        for dir in dirs where UUID(uuidString:dir.lastPathComponent) != nil && !MovieFolders.active(dir) {
-            let date=(try? dir.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if all || now.timeIntervalSince(date)>6*3600 {try? fm.removeItem(at:dir)}
-        }
+        HistoryItem.maintainSnapshots()
+        PhotoIndex.maintain()
     }
     static func clear() async {
         _=await DiagnosticLog.clear()

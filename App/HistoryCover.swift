@@ -34,19 +34,7 @@ struct HistoryCover: Decodable {
 actor HistoryCoverStore {
     static let shared = HistoryCoverStore()
     private let recent = NSCache<NSURL, Entry>()
-    private struct Stamp: Equatable {
-        let modified: Date
-        let bytes: UInt64
-        let fileNumber: UInt64?
-        init?(_ url: URL) {
-            guard let values = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let date = values[.modificationDate] as? Date,
-                  let size = values[.size] as? NSNumber else { return nil }
-            modified = date
-            bytes = size.uint64Value
-            fileNumber = (values[.systemFileNumber] as? NSNumber)?.uint64Value
-        }
-    }
+    private typealias Stamp = StorageMaintenance.Stamp
     private final class Entry {
         let stamp: Stamp
         let value: HistoryCover
@@ -64,7 +52,9 @@ actor HistoryCoverStore {
     }
 
     private func read(_ file: URL, retryReplacement: Bool) -> HistoryCover? {
-        guard !Task.isCancelled, let stamp = Stamp(file) else { return nil }
+        guard !Task.isCancelled, StorageMaintenance.directory(Space.root),
+              StorageMaintenance.directory(file.deletingLastPathComponent()),
+              let stamp = Stamp(file), stamp.bytes > 0, stamp.bytes <= StorageMaintenance.snapshotLimit else { return nil }
         if let entry = recent.object(forKey: file as NSURL), entry.stamp == stamp { return entry.value }
         guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
               !Task.isCancelled,
@@ -75,8 +65,11 @@ actor HistoryCoverStore {
             return retryReplacement ? read(file, retryReplacement: false) : nil
         }
         if let item = cover.item {
-            let cost = (try? JSONEncoder().encode(item).count) ?? data.count
-            recent.setObject(Entry(stamp, cover), forKey: file as NSURL, cost: cost + 512)
+            let itemBytes = (try? JSONEncoder().encode(item).count) ?? data.count
+            let cost = itemBytes + cover.source.absoluteString.utf8.count + 512
+            if cost <= recent.totalCostLimit {
+                recent.setObject(Entry(stamp, cover), forKey: file as NSURL, cost: cost)
+            }
         }
         return cover
     }

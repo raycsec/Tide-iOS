@@ -10,7 +10,8 @@ extension Transfers {
         session(item.session).getAllTasks{tasks in tasks.filter{$0.taskDescription?.hasPrefix(prefix)==true}.forEach{$0.cancel()}}
     }
     func clearParts(_ t:Transfer) {
-        for i in t.plan?.pieces.indices ?? 0..<0 {try? FileManager.default.removeItem(at:t.file("part-\(i)"))}
+        for i in 0..<min(t.plan?.pieces.count ?? 0,9) {try? FileManager.default.removeItem(at:t.file("part-\(i)"))}
+        if !joining.contains(t.id) {try? FileManager.default.removeItem(at:t.file("assembled.tmp"))}
     }
     func fallback(_ item:Transfer) {
         DiagnosticLog.record(.recovery,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:item.responseIssueCode,trace:item.traceID,fields:item.traceFields)
@@ -48,17 +49,19 @@ extension Transfers {
         var t=original
         t.responseIssueCode=response.statusCode
         let initialProbe=t.plan==nil
-        let size=Int64((try? path.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)
+        if let plan=t.plan {
+            guard plan.pieces.indices.contains(part),!plan.pieces[part].done else{return}
+        }
+        guard let size=try? StreamOutput.length(path) else{stopForBudget(t,failure:.invalid);return}
         if part==0 && !validMP4(path) {fallback(t);return}
         if initialProbe {
             guard part==0,let range=SizeHeader.partial(response),range.start==0 else{fallback(t);return}
             if range.total==size && range.end==size-1 {
                 t.recordBytes(size,secondary:false)
                 do {
-                    try? FileManager.default.removeItem(at:t.primary)
-                    try FileManager.default.moveItem(at:path,to:t.primary)
+                    try StreamOutput.install(path,at:t.primary,capacity:DownloadBudget.permitsWrite)
                     advance(t)
-                } catch {fail(t,"无法保存视频。")}
+                } catch {stopForBudget(t,failure:.space)}
                 return
             }
             guard let validator=SizeHeader.validator(response) else{fallback(t);return}
@@ -71,15 +74,14 @@ extension Transfers {
         guard size==p.count else{fallback(t);return}
         do {
             let dest=t.file("part-\(part)")
-            try? FileManager.default.removeItem(at:dest)
-            try FileManager.default.moveItem(at:path,to:dest)
-        } catch {fallback(t);return}
+            try StreamOutput.install(path,at:dest,capacity:DownloadBudget.permitsWrite)
+        } catch {stopForBudget(original,failure:.space);return}
         plan.pieces[part].done=true;plan.pieces[part].bytes=size
         t.responseIssueCode=original.responseIssueCode
         t.plan=plan
         t.observe(bytes:size,expected:size,part:part,partner:false)
         t.message=fmt("并行下载 · %ld 路",plan.lanes)
-        put(t)
+        guard put(t) else{return}
         if initialProbe {requestRemaining(t)}
         else if plan.pieces.allSatisfy(\.done) {assemble(t)}
     }
@@ -107,14 +109,14 @@ extension Transfers {
             tasks.append(task)
         }
         updated.taskIDs=identifiers
-        put(updated)
+        guard put(updated) else{tasks.forEach{$0.cancel()};return}
         tasks.forEach{$0.resume()}
     }
     // A kill between the atomic rename and the next task.json write can
     // leave the completed file in place even though its pieces are gone.
     func recoverAssembly(_ item:Transfer){
-        guard let plan=item.plan,let length=try? item.primary.resourceValues(forKeys:[.fileSizeKey]).fileSize,
-              Int64(length)==plan.total,validMP4(item.primary) else{assemble(item);return}
+        guard let plan=item.plan,let length=try? StreamOutput.length(item.primary),
+              length==plan.total,validMP4(item.primary) else{assemble(item);return}
         var t=item
         clearParts(t);t.plan=nil
         t.recordBytes(plan.total,secondary:false)
@@ -128,24 +130,42 @@ extension Transfers {
     }
     func assemble(_ original:Transfer) {
         guard let plan=original.plan,joining.insert(original.id).inserted else{return}
+        var t=original
+        t.phase = .processing;t.message=tr("校验分段")
+        guard put(t) else{joining.remove(t.id);return}
         #if MAIN_APP
         let window=UUID()
         ProcessingWindow.shared.begin(window)
         #endif
-        var t=original
-        t.phase = .processing;t.message=tr("校验分段");put(t)
-        let folder=t.folder,output=t.primary
-        Task {
+        let folder=t.folder,output=t.primary,token=t.generation
+        assemblyTasks[token]=Task { @MainActor in
             defer {
                 #if MAIN_APP
                 ProcessingWindow.shared.end(window)
                 #endif
+                assemblyTasks[token]=nil
                 joining.remove(t.id);release(t.session)
             }
             do {
-                try await Task.detached(priority:.utility){try plan.concatenate(at:folder,output:output)}.value
-                clearParts(t);t.plan=nil;advance(t)
-            }catch{fallback(t)}
+                try Task.checkCancellation()
+                let writer=Task.detached(priority:.utility){
+                    try plan.stage(at:folder){remaining in
+                        guard remaining<=DownloadBudget.maximumTransferBytes else{throw DownloadBudget.Failure.tooLarge}
+                        guard DownloadBudget.permitsWrite(remaining,at:folder) else{throw DownloadBudget.Failure.space}
+                    }
+                }
+                let staged=try await withTaskCancellationHandler(operation:{try await writer.value},onCancel:{writer.cancel()})
+                defer {try? FileManager.default.removeItem(at:staged)}
+                // A companion can fail (or finish) while concatenation is
+                // running. Only the current generation may publish its output.
+                guard !Task.isCancelled,var latest=transfer(t.id,generation:token),latest.phase == .processing else{return}
+                try StreamOutput.install(staged,at:output)
+                clearParts(latest);latest.plan=nil;advance(latest)
+            }catch{
+                guard !Task.isCancelled,let latest=transfer(t.id,generation:token),latest.phase == .processing else{return}
+                let failure=(error as? DownloadBudget.Failure) ?? (error is Problem ? .invalid:.space)
+                stopForBudget(latest,failure:failure)
+            }
         }
     }
 }

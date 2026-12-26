@@ -32,6 +32,9 @@ struct WebSummary:Codable,Sendable {
     // Only valid for this scan. A new resolve can pick up a repaired link.
     // Omit failures and protected addresses from snapshots and intent output.
     var rejected=Set<URL>()
+    var supplementalBytes = 0
+    var manifestReads = 0
+    var fetched = Set<URL>()
     var hasPending:Bool {!pending.isEmpty || !deferred.isEmpty}
     private enum CodingKeys:String,CodingKey {
         case documents,omitted,protectedStreams,unresolvedStreams,related,expanded,dynamic,linkedGallery
@@ -62,6 +65,31 @@ extension Post {
     }
 }
 
+/// Limits apply to one parse, including documents discovered by the parser.
+/// A large legitimate gallery may contain many short, distinct addresses.
+enum WebLimits {
+    static let urlBytes = 8192
+    static let alternatives = 256
+    static let references = media * 3
+    static let markupMatches = 32_768
+    static let dependencyDepth = 6
+    static let metadataBytes = 6 * 1024 * 1024
+    static let captionBytes = 256 * 1024
+    #if MAIN_APP || !canImport(UIKit)
+    static let media = 16_384
+    static let dependencies = 256
+    static let addressBudget = 12 * 1024 * 1024
+    static let supplementalBudget = 48 * 1024 * 1024
+    static let manifests = 128
+    #else
+    static let media = 4096
+    static let dependencies = 96
+    static let addressBudget = 3 * 1024 * 1024
+    static let supplementalBudget = 12 * 1024 * 1024
+    static let manifests = 32
+    #endif
+}
+
 /// A context-free parser shared by the app, share extension and App Intents.
 /// Only explicit HTTP(S) references are resolved. Never guess numbered files.
 enum WebLink {
@@ -83,17 +111,33 @@ enum WebLink {
         if fixture(u){return true}
         #endif
         guard u.scheme?.lowercased()=="https",u.user==nil,u.password==nil,
-              let h=u.host?.lowercased(),h.contains("."),!h.hasSuffix("."),
+              u.absoluteString.utf8.count <= WebLimits.urlBytes,
+              u.port.map({ (1...65535).contains($0) }) ?? true,
+              let h=u.host?.lowercased(),h.contains("."),!h.hasSuffix("."),!h.hasPrefix("."),!h.contains(".."),
               !h.contains(":"),!h.contains("%"),h.utf8.count<=253,
               let end=h.split(separator:".").last,end.first?.isLetter==true,
               !["local","localhost","internal","lan","home","onion","arpa"].contains(String(end))
         else{return false}
         return true
     }
+    /// Explicit media attributes may point to extensionless CDN endpoints.
+    /// Exclude obvious nonmedia targets and conflicting file types early.
+    static func accepts(_ url: URL, as kind: Kind) -> Bool {
+        guard isPublic(url) else { return false }
+        let ext = suffix(url)
+        if photos.contains(ext) { return kind != .video }
+        if movies.contains(ext) || manifests.contains(ext) { return kind == .video }
+        return !nonMedia.contains(ext)
+    }
+    private static let nonMedia: Set<String> = [
+        "html", "htm", "xhtml", "shtml", "css", "js", "mjs", "json", "xml", "txt", "pdf",
+        "zip", "rar", "7z", "tar", "gz", "exe", "dmg", "apk", "ipa", "plist", "woff", "woff2",
+        "mp3", "aac", "wav", "flac", "ogg", "m4a", "vtt", "srt"
+    ]
     static func target(_ value:String?,at base:URL)->URL? {
-        guard let value,!value.isEmpty,value.utf8.count<=8192 else{return nil}
+        guard let value,!value.isEmpty,value.utf8.count<=WebLimits.urlBytes else{return nil}
         var path=value.cleaned
-        guard !path.isEmpty,!path.hasPrefix("#"),!path.contains("\0") else{return nil}
+        guard !path.isEmpty,!path.hasPrefix("#"),path.rangeOfCharacter(from:.controlCharacters)==nil else{return nil}
         path=path.replacingOccurrences(of:"\\/",with:"/")
             .replacingOccurrences(of:"\\u002F",with:"/",options:.caseInsensitive)
             .replacingOccurrences(of:"\\u0026",with:"&",options:.caseInsensitive)
@@ -108,7 +152,7 @@ enum WebLink {
         parts.host=parts.host?.lowercased()
         if parts.port==443 {parts.port=nil}
         parts.fragment=nil
-        guard let url=parts.url,isPublic(url),url.absoluteString.utf8.count<=8192 else{return nil}
+        guard let url=parts.url,isPublic(url) else{return nil}
         return url
     }
     static func sameOrigin(_ a:URL,_ b:URL)->Bool {
@@ -139,20 +183,39 @@ struct WebDependency:Hashable,Sendable {
 struct WebCatalog {
     var post:Post
     var info:WebSummary
+    var structuredBody = false
+    var structuredTitle = false
     private(set) var dependencies=[WebDependency]()
     private var visited=Set<URL>()
     private var photos=[URL:Int]()
     private var clips=[URL:Int]()
     private var pageLinks=Set<URL>()
     private var scope:WebOrigin
+    private var addressBytes = 0
+    private var streamCount = 0
+
+    private mutating func reserve(_ url: URL) -> Bool {
+        let size = url.absoluteString.utf8.count
+        guard addressBytes + size <= WebLimits.addressBudget,
+              photos.count + clips.count < WebLimits.references else {
+            info.omitted += 1
+            return false
+        }
+        addressBytes += size
+        return true
+    }
+    private var full: Bool {
+        post.images.count + post.videos.count >= WebLimits.media
+    }
     init(_ existing:Post,scope:WebOrigin = .page) {
         post=existing
         info=existing.webScan ?? WebSummary()
         self.scope=scope
         visited.insert(existing.source)
-        for (i,r) in existing.images.enumerated() {for u in r.urls {photos[u]=i}}
+        visited.formUnion(info.fetched)
+        for (i,r) in existing.images.enumerated() {for u in r.urls {photos[u]=i; addressBytes += u.absoluteString.utf8.count}}
         for (i,r) in existing.videos.enumerated() {
-            for u in r.urls {clips[u]=i}
+            for u in r.urls {clips[u]=i; addressBytes += u.absoluteString.utf8.count}
             if let manifest=r.stream?.master {clips[manifest]=i}
         }
         pageLinks.formUnion(info.related)
@@ -180,7 +243,13 @@ struct WebCatalog {
         if mode == .embed || mode == .related {
             guard url.path.range(of:#"(?i)(^|/)(?:log[-_]?out|sign[-_]?out|delete|unsubscribe|remove|checkout)(?:[./]|$)"#,options:.regularExpression)==nil else{return}
         }
-        guard visited.insert(url).inserted else{return}
+        guard !visited.contains(url) else { return }
+        guard (1...WebLimits.dependencyDepth).contains(depth),
+              visited.count <= WebLimits.dependencies else {
+            info.omitted += 1
+            return
+        }
+        visited.insert(url)
         dependencies.append(WebDependency(url:url,mode:mode,depth:depth))
     }
     mutating func related(_ url:URL) {
@@ -188,36 +257,62 @@ struct WebCatalog {
         guard !info.expanded,WebLink.sameOrigin(post.source,url),url != post.source,
               ["html","htm","xhtml","shtml"].contains(WebLink.suffix(url)),
               url.deletingLastPathComponent().standardized.path==directory.standardized.path,
-              pageLinks.insert(url).inserted else{return}
+              WebLink.isPublic(url), !pageLinks.contains(url) else{return}
+        guard pageLinks.count < WebLimits.dependencies else { info.omitted += 1; return }
+        pageLinks.insert(url)
         info.related.append(url)
     }
     mutating func linkedImage(_ url:URL) {
         if url.query==nil && pageLinks.contains(url) {info.linkedGallery=url}
     }
     mutating func image(_ urls:[URL],origin:WebOrigin,w:Int=0,h:Int=0) {
-        var seen=Set<URL>()
-        let choices=urls.filter{!info.rejected.contains($0) && seen.insert($0).inserted && WebLink.mediaKind($0) != .video}
-        guard let u=choices.first else{return}
-        if let i=choices.compactMap({photos[$0]}).first {
-            let previous=post.images[i]
-            if choices.count>1 {
-                let candidates=choices.filter{photos[$0]==nil || photos[$0]==i}
-                let combined=candidates+previous.urls.filter{!seen.contains($0)}
-                post.images[i].urls=combined
-                for link in post.images[i].urls {photos[link]=i}
+        guard !Task.isCancelled else { return }
+        var seen = Set<URL>()
+        let choices = urls.prefix(WebLimits.alternatives).filter {
+            !info.rejected.contains($0) && seen.insert($0).inserted && WebLink.accepts($0, as: .image)
+        }
+        guard let first = choices.first else { return }
+        let width = (0...131072).contains(w) ? w : 0, height = (0...131072).contains(h) ? h : 0
+        if let index = choices.compactMap({ photos[$0] }).first {
+            let previous = post.images[index]
+            if choices.count > 1 && previous.urls.count < WebLimits.alternatives {
+                var extras = WebLimits.alternatives - previous.urls.count
+                var ranked = [URL]()
+                for link in choices {
+                    if photos[link] == index { ranked.append(link) }
+                    else if photos[link] == nil && extras > 0 && reserve(link) {
+                        photos[link] = index
+                        extras -= 1
+                        ranked.append(link)
+                    }
+                }
+                post.images[index].urls = ranked + previous.urls.filter { !seen.contains($0) }
             }
-            if previous.w==0 && previous.urls.first==u {post.images[i].w=w;post.images[i].h=h}
-            if previous.origin == .script && origin != .script {post.images[i].origin=origin}
+            if previous.w == 0 && previous.urls.first == first {
+                post.images[index].w = width
+                post.images[index].h = height
+            }
+            if previous.origin == .script && origin != .script { post.images[index].origin = origin }
             return
         }
-        let addresses=choices
-        for v in addresses {photos[v]=post.images.count}
+        guard !full else { info.omitted += 1; return }
+        var addresses = [URL]()
+        for url in choices {
+            guard reserve(url) else { break }
+            photos[url] = post.images.count
+            addresses.append(url)
+        }
+        guard !addresses.isEmpty else { return }
         let type = scope == .page ? origin:scope
-        post.images.append(Resource(kind:.image,urls:addresses,w:w,h:h,origin:type))
+        post.images.append(Resource(kind:.image,urls:addresses,w:width,h:height,origin:type))
     }
     mutating func video(_ u:URL,origin:WebOrigin,group:String?=nil,poster:URL?=nil,meta:Object=[:],type:String="") {
-        guard !info.rejected.contains(u),WebLink.mediaKind(u) != .image else{return}
-        let poster=poster.flatMap{info.rejected.contains($0) ? nil:$0}
+        guard !Task.isCancelled, !info.rejected.contains(u), WebLink.accepts(u, as: .video),
+              !meta.protectedMedia else { return }
+        let mime = type.lowercased()
+        guard !mime.hasPrefix("audio/"), !mime.hasPrefix("image/"), !mime.contains("html"),
+              !mime.contains("json"), mime != "application/pdf" else { return }
+        let poster = poster.flatMap { info.rejected.contains($0) || !WebLink.accepts($0, as: .image) ? nil : $0 }
         if let index=clips[u] {
             if let poster,post.videos[index].preview==nil {post.videos[index].preview=poster}
             if let group,post.videos[index].stream==nil {post.videos[index].videoGroup=group}
@@ -228,8 +323,14 @@ struct WebCatalog {
             if let codec=meta.encoding {post.videos[index].codec=codec}
             return
         }
-        clips[u]=post.videos.count
         let stream=WebLink.stream(u,type:type)
+        guard !full, stream == nil || streamCount + info.manifestReads < WebLimits.manifests else {
+            info.omitted += 1
+            return
+        }
+        guard reserve(u) else { return }
+        if stream != nil { streamCount += 1 }
+        clips[u]=post.videos.count
         let ext=WebLink.suffix(u)
         let label=stream?.label ?? (WebLink.movies.contains(ext) ? ext.uppercased():"")
         let identifier=group ?? u.absoluteString
@@ -258,13 +359,22 @@ struct WebCatalog {
                   type:r.stream?.kind == .hls ? "application/vnd.apple.mpegurl":r.stream?.kind == .dash ? "application/dash+xml":"")
         }
         for ref in part.dependencies {dependency(ref.url,mode:ref.mode,depth:ref.depth)}
-        info.documents+=1
+        info.omitted += part.info.omitted
+        info.documents += 1
     }
     mutating func scan(_ page:Resolver.Page,mode:WebDependency.Mode?=nil,depth:Int=0){
         switch mode {
         case .css:css(page.body,base:page.url,depth:depth)
         case .script:script(page.body,base:post.source)
-        default:html(page.body,base:page.url,origin:mode == .related ? .related:mode == .embed ? .embed:.page,depth:depth)
+        default:
+            let mime = page.mime.lowercased().split(separator: ";").first ?? ""
+            if mime.contains("json") {
+                if let data = PageJSON.decode(page.body) { schema(data, at: page.url, includeText: depth == 0) }
+            } else if mime == "text/plain" || mime == "text/markdown" {
+                if depth == 0 { post.text = PageText.limit(page.body, bytes: WebLimits.captionBytes) }
+            } else {
+                html(page.body,base:page.url,origin:mode == .related ? .related:mode == .embed ? .embed:.page,depth:depth)
+            }
         }
     }
 }

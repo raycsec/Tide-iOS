@@ -16,30 +16,13 @@ extension TransferAttributes.Phase {
     }
 }
 
-private extension TransferAttributes.ContentState {
-    var warning: Bool { (albumMisses ?? 0) > 0 }
-    var statusTint: Color { warning ? .downloadIssue : phase.tint }
-    var statusSymbol: String { warning ? "exclamationmark.triangle" : phase.symbol }
-    var platform: String { overview?.platform ?? tr("拾流") }
-    var doneCount: String { fmt("已完成 %ld / %ld 项", completed ?? 0, total) }
-
-    // Byte-only streams have no meaningful percentage. In a batch we can
-    // still show the contribution of completed and measurable transfers.
-    var fraction: Double? {
-        guard !ended, progress.isFinite, progress > 0,
-              total > 1 || current == nil || current?.progress != nil else { return nil }
-        return min(progress, 0.99)
+extension TransferAttributes.ContentState {
+    var statusTint: Color { ended && (warning || (failed ?? 0) > 0) ? .downloadIssue : phase.tint }
+    var statusSymbol: String {
+        if !ended { return current?.step?.symbol ?? phase.symbol }
+        return warning ? "exclamationmark.triangle" : phase.symbol
     }
-
-    var resultLabel: String {
-        if total == 1 && (phase == .failed || phase == .paused || phase == .cancelled) {
-            return phase.label
-        }
-        if phase == .partial, let misses = albumMisses, misses > 0 {
-            return detail + " · " + fmt("%ld 项未存入相册", misses)
-        }
-        return detail
-    }
+    fileprivate var platform: String { overview?.platform ?? tr("拾流") }
 }
 
 /// Only the bitmap turns. The filename and progress track remain still
@@ -134,14 +117,17 @@ struct ActivityThumbnail: View {
 private struct IslandGauge: View {
     let state: TransferAttributes.ContentState
     let artwork: Bool
+    let stale: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isLuminanceReduced) private var dimmed
 
     var body: some View {
         let quiet = reduceMotion || dimmed
-        let bytes = !state.ended && state.fraction == nil ? state.byteLabel : nil
+        let bytes = !stale && state.showsBytes ? state.amountBytes : nil
+        let ring = stale || bytes != nil ? nil : state.fraction
+        let showSymbol = stale || !state.hasAmount || state.ended || !artwork
         ZStack {
-            if let value = state.fraction {
+            if let value = ring {
                 Circle().strokeBorder(.primary.opacity(0.2), lineWidth: 2.5)
                 Circle().inset(by: 1.25).trim(from: 0, to: CGFloat(value))
                     .stroke(Color.tide, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
@@ -149,36 +135,37 @@ private struct IslandGauge: View {
                     .animation(quiet ? nil : .smooth(duration: 0.28), value: value)
             }
             if artwork && !state.ended {
-                ActivityThumbnail(state: state, side: state.fraction == nil ? 24 : 18, circular: true)
-                    .opacity(bytes == nil ? 1 : 0.28)
+                ActivityThumbnail(state: state, side: ring == nil ? 24 : 18, circular: true)
+                    .opacity(showSymbol || bytes != nil ? 0.25 : 1)
             }
             if let bytes {
                 Text(verbatim: bytes.split(whereSeparator: \.isWhitespace).joined(separator: "\n"))
                     .font(.system(size: 10, weight: .bold).monospacedDigit())
                     .lineLimit(2).minimumScaleFactor(0.75).multilineTextAlignment(.center)
                     .frame(width: 22, height: 22)
-            } else if !artwork || state.ended {
-                Image(systemName: state.statusSymbol)
-                    .font(.system(size: state.fraction == nil ? 16 : 12, weight: .semibold))
+            } else if showSymbol {
+                Image(systemName: stale ? "clock" : state.statusSymbol)
+                    .font(.system(size: ring == nil ? 16 : 12, weight: .semibold))
                     .foregroundStyle(state.statusTint)
                     .contentTransition(quiet ? .identity : .symbolEffect(.replace))
             }
         }
         .frame(width: 26, height: 26)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: state.phase.label))
-        .accessibilityValue(Text(verbatim: state.ended ? state.resultLabel : state.compact))
+        .accessibilityLabel(Text(verbatim: stale ? tr("等待更新") : state.spokenLabel))
+        .accessibilityValue(Text(verbatim: stale ? "" : state.spokenValue))
     }
 }
 
 struct IslandMark: View {
     let state: TransferAttributes.ContentState
     var minimal = false
+    var stale = false
     @Environment(\.isDynamicIslandLimitedInWidth) private var limited
 
     var body: some View {
         if minimal {
-            IslandGauge(state: state, artwork: true)
+            IslandGauge(state: state, artwork: true, stale: stale)
         } else {
             ActivityThumbnail(state: state, side: 25, circular: limited)
         }
@@ -203,18 +190,27 @@ private struct ActivityAmount: View {
 struct IslandValue: View {
     let state: TransferAttributes.ContentState
     var limited = false
+    var stale = false
     @Environment(\.isDynamicIslandLimitedInWidth) private var narrow
 
     var body: some View {
-        if limited || narrow {
-            IslandGauge(state: state, artwork: false)
+        if limited || narrow || stale || (state.phase == .complete && state.warning) {
+            IslandGauge(state: state, artwork: false, stale: stale)
         } else {
-            ActivityAmount(state: state)
-                .font(.system(size: 13))
-                .foregroundStyle(state.ended ? state.statusTint : Color.primary)
-                .frame(maxWidth: 42)
-                .accessibilityLabel(Text(verbatim: state.phase.label))
-                .accessibilityValue(Text(verbatim: state.ended ? state.resultLabel : state.compact))
+            ViewThatFits(in: .horizontal) {
+                ActivityAmount(state: state)
+                if state.showsBytes {
+                    IslandGauge(state: state, artwork: false, stale: false)
+                } else {
+                    Image(systemName: state.statusSymbol)
+                }
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(state.ended ? state.statusTint : Color.primary)
+            .frame(maxWidth: 42)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: state.spokenLabel))
+            .accessibilityValue(Text(verbatim: state.spokenValue))
         }
     }
 }
@@ -249,15 +245,27 @@ struct IslandHeaderLeading: View {
 
 struct IslandHeaderTrailing: View {
     let state: TransferAttributes.ContentState
+    var stale = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-            if state.ended {
+            if stale {
+                Image(systemName: "clock").accessibilityHidden(true)
+                Text(verbatim: tr("等待更新")).font(.subheadline.weight(.semibold))
+            } else if state.ended {
                 Image(systemName: state.statusSymbol).accessibilityHidden(true)
-                Text(verbatim: state.phase.label).font(.subheadline.weight(.semibold))
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: state.resultTitle).fixedSize()
+                    Text(verbatim: state.compact)
+                }
+                .font(.subheadline.weight(.semibold))
+                .accessibilityLabel(Text(verbatim: state.resultTitle))
+            } else if !state.hasAmount {
+                Image(systemName: state.statusSymbol).font(.headline).accessibilityHidden(true)
             } else {
-                if state.total > 1 {
-                    Text(verbatim: tr("总进度")).font(.caption).modifier(ActivityDetailInk())
+                if state.total > 1 || state.showsBytes {
+                    Text(verbatim: state.showsBytes ? tr("已接收") : tr("总进度"))
+                        .font(.caption).modifier(ActivityDetailInk())
                 }
                 ActivityAmount(state: state).font(.title3).layoutPriority(1)
             }
@@ -273,9 +281,11 @@ private struct CurrentStage: View {
     let item: TransferAttributes.Current
 
     var body: some View {
+        let stage = item.unknownSize ? item.stage + " · " + tr("大小未知") : item.stage
         ViewThatFits(in: .horizontal) {
-            Text(verbatim: item.media.label + " · " + item.stage).fixedSize()
-            Text(verbatim: item.stage)
+            Text(verbatim: item.media.label + " · " + stage).fixedSize()
+            Text(verbatim: stage).fixedSize()
+            Text(verbatim: item.unknownSize ? tr("大小未知") : item.stage)
         }
     }
 }
@@ -284,15 +294,30 @@ private struct CurrentStage: View {
 /// the filename in the full-width region so its suffix remains readable.
 struct IslandHeaderCenter: View {
     let state: TransferAttributes.ContentState
+    var lockScreen = false
+    var stale = false
 
     var body: some View {
         Group {
             if state.ended {
-                if let info = state.overview, !info.contents.isEmpty {
-                    Text(verbatim: info.contents)
+                // The expanded header already announces the outcome. On the
+                // Lock Screen reserve the byline for any otherwise hidden issue.
+                if lockScreen && (state.warning || state.phase == .failed) {
+                    Text(verbatim: state.resultTitle)
+                } else if let selected = state.selection ?? state.overview?.contents, !selected.isEmpty {
+                    Text(verbatim: selected)
                 }
             } else if state.total > 1 {
-                Text(verbatim: state.doneCount)
+                if let failed = state.failed, failed > 0 {
+                    ViewThatFits(in: .horizontal) {
+                        Text(verbatim: state.doneCount + " · " + fmt("失败 %ld 项", failed)).fixedSize()
+                        Text(verbatim: "\(state.completed ?? 0)/\(state.total) · " + fmt("失败 %ld 项", failed))
+                    }
+                } else {
+                    Text(verbatim: state.doneCount)
+                }
+            } else if stale {
+                Text(verbatim: state.current?.media.label ?? tr("下载"))
             } else if let current = state.current {
                 CurrentStage(item: current)
             } else {
@@ -311,6 +336,7 @@ struct DownloadActivityView: View {
     let title: String
     let state: TransferAttributes.ContentState
     var expanded = false
+    var stale = false
 
     private var name: some View {
         Text(verbatim: state.current?.name ?? state.overview?.groupTitle ?? title)
@@ -326,28 +352,49 @@ struct DownloadActivityView: View {
                 HStack(spacing: 7) {
                     Text(verbatim: state.platform)
                         .font(.caption.weight(.semibold)).foregroundStyle(Color.tide)
-                    IslandHeaderCenter(state: state).layoutPriority(1)
+                    IslandHeaderCenter(state: state, lockScreen: true, stale: stale).layoutPriority(1)
                 }
                 .lineLimit(1).minimumScaleFactor(0.78)
                 name
             }
             if !state.ended {
-                IslandHeaderTrailing(state: state).layoutPriority(1)
+                IslandHeaderTrailing(state: state, stale: stale).layoutPriority(1)
             }
         }
     }
 
-    private var outcome: some View {
+    private var result: some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Image(systemName: state.statusSymbol).accessibilityHidden(true)
-            Text(verbatim: state.resultLabel).lineLimit(2).layoutPriority(1)
-            Spacer(minLength: 1)
-            if let date = state.finishedAt {
-                Text(date, style: .time).font(.caption2).modifier(ActivityDetailInk())
-                    .lineLimit(1).minimumScaleFactor(0.8)
-            }
+            if !expanded { Image(systemName: state.statusSymbol).accessibilityHidden(true) }
+            Text(verbatim: state.detail).lineLimit(2)
         }
         .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(state.statusTint)
+    }
+
+    @ViewBuilder private var outcome: some View {
+        if let action = state.resultAction {
+            // Prefer the useful next step over a timestamp, but never trade
+            // away counts or the actual failure reason to make room for it.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    result.fixedSize()
+                    Spacer(minLength: 0)
+                    Text(verbatim: action).font(.caption).modifier(ActivityDetailInk())
+                        .fixedSize().accessibilityHidden(true)
+                }
+                result
+            }
+            .accessibilityHint(Text(verbatim: action))
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                result.layoutPriority(1)
+                Spacer(minLength: 1)
+                if let date = state.finishedAt {
+                    Text(date, style: .time).font(.caption2).monospacedDigit()
+                        .modifier(ActivityDetailInk()).lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+        }
     }
 
     @ViewBuilder private var currentDetail: some View {
@@ -357,9 +404,18 @@ struct DownloadActivityView: View {
                 CurrentStage(item: current)
                 Spacer(minLength: 0)
                 if let bytes = current.byteLabel {
-                    Text(verbatim: bytes).layoutPriority(1)
+                    if let expected = current.expectedLabel {
+                        ViewThatFits(in: .horizontal) {
+                            Text(verbatim: bytes + " / " + expected).fixedSize()
+                            Text(verbatim: bytes)
+                        }
+                        .accessibilityLabel(Text(verbatim: fmt("已接收 %@", bytes)))
+                        .accessibilityValue(Text(verbatim: tr("文件大小") + " " + expected))
+                    } else {
+                        Text(verbatim: bytes).layoutPriority(1)
+                    }
                 }
-                if let percent = current.percent, percent > 0 || current.received == nil {
+                if let percent = current.percent, percent > 0 {
                     Text(verbatim: "\(percent)%")
                         .fontWeight(.semibold).foregroundStyle(Color.tide).layoutPriority(2)
                         .accessibilityLabel(Text(verbatim: tr("当前进度")))
@@ -367,7 +423,16 @@ struct DownloadActivityView: View {
                 }
             }
             .lineLimit(1).minimumScaleFactor(0.8)
-        } else if state.fraction != nil, state.percent > 0, let bytes = state.byteLabel {
+        } else if let current = state.current, let expected = current.expectedLabel {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if !state.showsBytes, let bytes = current.byteLabel {
+                    Text(verbatim: fmt("已接收 %@", bytes))
+                    Spacer(minLength: 0)
+                }
+                Text(verbatim: tr("文件大小") + " " + expected)
+            }
+            .lineLimit(1).minimumScaleFactor(0.8)
+        } else if state.fraction != nil, state.percent > 0, let bytes = state.amountBytes {
             Text(verbatim: fmt("已接收 %@", bytes))
                 .lineLimit(1).minimumScaleFactor(0.8)
         }
@@ -376,7 +441,7 @@ struct DownloadActivityView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !expanded { lockHeader }
-            if let value = state.fraction {
+            if !stale, let value = state.fraction {
                 ProgressView(value: value).progressViewStyle(.linear)
                     .controlSize(.small).tint(Color.tide)
                     .accessibilityHidden(true)
@@ -384,7 +449,7 @@ struct DownloadActivityView: View {
             if expanded { name }
             if state.ended {
                 outcome
-            } else {
+            } else if !stale {
                 currentDetail
                     .font(.caption.monospacedDigit()).modifier(ActivityDetailInk())
             }

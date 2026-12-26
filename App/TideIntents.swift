@@ -3,6 +3,7 @@ import AppIntents
 import Photos
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 enum TideOutput:String,AppEnum {
     case caption,title,body,source,links,json
@@ -25,20 +26,25 @@ enum IntentResolver {
         guard let url=Resolver.link(input) else {throw Problem("没有识别到有效链接")}
         return url
     }
-    static func resolve(_ input:String)async throws->Post {
+    static func resolve(_ input:String,captionOnly:Bool=false)async throws->Post {
+        if captionOnly && input.utf8.count>WebLimits.metadataBytes {throw Problem("分享内容过长，请分批处理。")}
         let retries=Space.defaults.object(forKey:"retries") as? Int ?? 2
         let post:Post
         let url=try link(input)
         do {
-            let initial=try await Resolver.resolve(url,retries:retries,origin:"intent")
-            post=try await ExpandedWeb.gallery(initial,enabled:Space.defaults.object(forKey:"web.gallery") as? Bool ?? true)
+            if captionOnly,WebLink.mediaKind(url) != nil {throw Problem("这篇作品没有文案。")}
+            let initial=try await Resolver.resolve(url,retries:retries,preview:captionOnly,origin:"intent")
+            if captionOnly {post=initial}
+            else {post=try await ExpandedWeb.gallery(initial,enabled:Space.defaults.object(forKey:"web.gallery") as? Bool ?? true)}
         }
         catch {
             if !Task.isCancelled {RequestTrace.action("intent.failed",values:RequestTrace.error(error))}
             throw error
         }
         try Task.checkCancellation()
-        await MainActor.run {HistoryItem.record(post,input:url)}
+        // A text-only preview can omit deferred media and must not replace
+        // a previously saved full gallery in the user's history.
+        if !captionOnly {await MainActor.run {HistoryItem.record(post,input:url)}}
         return post
     }
 }
@@ -245,12 +251,75 @@ struct CopyTideCaption:AppIntent {
     static let description=IntentDescription("从作品链接提取标题和正文，复制到剪贴板并把文案原文返回给 Siri 或下一步。")
     @Parameter(title:"分享内容",description:"作品网址，或含有网址的整段分享文字。") var link:String
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<String> {
-        let post=try await IntentResolver.resolve(link)
-        let caption=post.caption.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !caption.isEmpty else{throw Problem("这篇作品没有文案。")}
+        let post=try await IntentResolver.resolve(link,captionOnly:true)
+        let caption=post.caption
+        guard post.hasCaption,CaptionExport.hasText(caption) else{throw Problem("这篇作品没有文案。")}
         try Task.checkCancellation()
         UIPasteboard.general.string=caption
         return .result(value:caption)
+    }
+}
+
+extension IntentResolver {
+    // Keep only the text and stable work identity between jobs. A large
+    // gallery can otherwise leave thousands of media references per link.
+    private struct CaptionPart:Sendable {
+        let key:String
+        let title:String
+        let caption:String
+
+        init?(_ post:Post) {
+            guard post.hasCaption else{return nil}
+            let identity=Post(source:post.source,site:post.site,title:post.title)
+            key=HistoryFavorites.key(HistoryItem(identity))
+            title=post.generatedTitle==true ? tr("文案"):post.title
+            caption=post.caption
+        }
+    }
+
+    static func captionFile(_ input:String)async throws->CaptionExport {
+        try Task.checkCancellation()
+        let limit=32
+        guard input.utf8.count<=WebLimits.metadataBytes else{throw Problem("分享内容过长，请分批处理。")}
+        let links=await ShareLinks.scan([input])
+        try Task.checkCancellation()
+        guard !links.urls.isEmpty else{throw Problem("没有识别到有效链接")}
+        guard links.urls.count<=limit else{throw Problem(fmt("每次最多导出 %ld 条链接的文案，请分批处理。",limit))}
+        let retries=Space.defaults.object(forKey:"retries") as? Int ?? 2
+        let results:[CaptionPart?]=try await WebConcurrency.ordered(links.urls,workers:min(3,WebConcurrency.workers)) { url in
+            guard WebLink.mediaKind(url)==nil else{return nil}
+            do {
+                let post=try await Resolver.resolve(url,retries:retries,preview:true,origin:"intent.caption")
+                try Task.checkCancellation()
+                return CaptionPart(post)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError || !links.multiple {throw error}
+                return nil
+            }
+        }
+        try Task.checkCancellation()
+        var seen=Set<String>()
+        let ready=results.compactMap{$0}.filter{seen.insert($0.key).inserted}
+        guard let first=ready.first,let export=CaptionExport(
+            title:ready.count==1 ? first.title:tr("所选文案"),captions:ready.lazy.map(\.caption)
+        ) else{throw Problem(links.multiple ? "没有可导出的文案。":"这篇作品没有文案。")}
+        return export
+    }
+}
+
+#if !(DEBUG && targetEnvironment(simulator) && TIDE_OLDER_SIM)
+@AppIntent(.tool)
+#endif
+struct ExportTideCaptions:AppIntent {
+    static let title:LocalizedStringResource="导出作品文案"
+    static let description=IntentDescription("按链接顺序将可用文案合并为一个 TXT 文件。")
+    @Parameter(title:"分享内容",description:"一条或多条链接，也可以是整段分享文字。") var link:String
+    func perform()async throws -> some IntentResult & ReturnsValue<IntentFile> {
+        let export=try await IntentResolver.captionFile(link)
+        let file=IntentFile(data:export.data,filename:export.filename,type:.plainText)
+        try Task.checkCancellation()
+        return .result(value:file)
     }
 }
 
@@ -277,6 +346,7 @@ struct TideShortcuts:AppShortcutsProvider {
         AppShortcut(intent:QueueTideMedia(),phrases:["用\(.applicationName)下载作品"],shortTitle:"下载作品媒体",systemImageName:"arrow.down.circle")
 
         AppShortcut(intent:CopyTideCaption(),phrases:["用\(.applicationName)复制作品文案"],shortTitle:"复制作品文案",systemImageName:"doc.on.doc")
+        AppShortcut(intent:ExportTideCaptions(),phrases:["用\(.applicationName)导出作品文案"],shortTitle:"导出作品文案",systemImageName:"arrow.down.doc")
         AppShortcut(intent:ClipboardDownload(),phrases:["用\(.applicationName)下载剪贴板链接"],shortTitle:"下载剪贴板链接",systemImageName:"doc.on.clipboard")
         AppShortcut(intent:DownloadStatus(),phrases:["查看\(.applicationName)下载进度"],shortTitle:"查询下载进度",systemImageName:"list.bullet")
         AppShortcut(intent:RetryLastDownload(),phrases:["用\(.applicationName)重试下载"],shortTitle:"重试最近失败的下载",systemImageName:"arrow.clockwise")
@@ -297,6 +367,7 @@ struct AutomationGuide:View {
             Section("试着对 Siri 说"){
                 Text("用拾流下载剪贴板链接")
                 Text("用拾流复制作品文案")
+                Text("用拾流导出作品文案")
                 Text("查看拾流下载进度")
             }
             Section {
@@ -305,6 +376,7 @@ struct AutomationGuide:View {
                 guide("解析分享链接","link","返回文案、链接或 JSON。")
                 guide("下载作品媒体","arrow.down.circle","支持多条链接，按偏好下载图片、实况或视频。")
                 guide("复制作品文案","doc.on.doc","复制并返回标题和正文。")
+                guide("导出作品文案","arrow.down.doc","连接“存储文件”动作保存 TXT，支持同时处理多条链接。")
                 guide("下载剪贴板链接","doc.on.clipboard","从剪贴板读取分享链接。")
                 guide("查询下载进度","list.bullet","返回各状态的任务数。")
                 guide("重试最近失败的下载","arrow.clockwise","重试上次失败的任务。")

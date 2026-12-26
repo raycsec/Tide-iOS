@@ -34,6 +34,43 @@ struct PageRequest {
             throw error
         }
     }
+    /// The header is an early rejection hint only. Count decoded bytes too,
+    /// including chunked and compressed responses without a reliable length.
+    func document(_ stream: URLSession.AsyncBytes, reply: URLResponse, limit: Int,
+                  tooLarge: Error, budget: WebReadBudget? = nil) async throws -> Data {
+        guard limit > 0, reply.expectedContentLength <= Int64(min(limit, budget?.remaining ?? limit)) else {
+            response(reply, reason: "page.limit")
+            throw tooLarge
+        }
+        var data = Data()
+        data.reserveCapacity(Int(min(256 * 1024, max(0, reply.expectedContentLength))))
+        var billed = 0
+        defer { if data.count > billed { _ = budget?.charge(data.count - billed) } }
+        for try await byte in stream {
+            guard data.count < limit else {
+                response(reply, reason: "page.limit")
+                throw tooLarge
+            }
+            data.append(byte)
+            if data.count & 8191 == 0 {
+                try Task.checkCancellation()
+                if let budget, !budget.charge(data.count - billed) {
+                    response(reply, reason: "page.budget")
+                    throw tooLarge
+                }
+                billed = data.count
+            }
+        }
+        if let budget, !budget.charge(data.count - billed) {
+            response(reply, reason: "page.budget")
+            throw tooLarge
+        }
+        billed = data.count
+        try Task.checkCancellation()
+        response(reply, body: data)
+        return data
+    }
+
     func reject(_ reply:URLResponse,from stream:URLSession.AsyncBytes)async {
         guard enabled,DiagnosticLog.isEnabled else{return}
         let mime=reply.mimeType?.lowercased() ?? ""

@@ -28,12 +28,12 @@ enum ShareAccess {
 
     #if MAIN_APP
     static var lastVisit: Date? {
-        guard let receipt, let build, (try? Data(contentsOf: receipt)) == build else { return nil }
+        guard let receipt, let build, StorageMaintenance.read(receipt,limit:1024) == build else { return nil }
         return try? receipt.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
     #else
     static func recordVisit() {
-        guard let receipt, let build else { return }
+        guard let receipt, let build, build.count<=1024, StorageMaintenance.directory(receipt.deletingLastPathComponent()) else { return }
         try? build.write(to: receipt, options: .atomic)
     }
     #endif

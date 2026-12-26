@@ -3,6 +3,44 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// A foreground-only transfer is still exportable from this panel. Keep
+/// unrequested Photos saves separate from attempted saves that failed.
+private struct SharePanelSummary {
+    let totals: ActivityTotals
+
+    init(_ items: [Transfer]) {
+        var counts = ActivityTotals()
+        for item in items {
+            switch item.phase {
+            case .waiting, .running, .processing: counts.include(.running)
+            case .finished: counts.include(.complete, album: item.album, savedToPhotos: item.saved)
+            case .failed: counts.include(.failed)
+            case .paused: counts.include(.paused)
+            case .cancelled: counts.include(.cancelled)
+            }
+        }
+        totals = counts
+    }
+
+    var pending: Bool { totals.active > 0 || totals.paused > 0 }
+    var localOnly: Bool { totals.done > totals.saved }
+    var title: String {
+        let state = totals.snapshot(at: Date(), minutes: 0)
+        return state.ended ? state.resultTitle : state.doneCount
+    }
+    var detail: String {
+        var parts = [String]()
+        let local = totals.done - totals.saved - totals.missing
+        if totals.saved > 0 { parts.append(fmt("已存入相册 %ld 项", totals.saved)) }
+        if local > 0 { parts.append(fmt("待保存 %ld 项", local)) }
+        if totals.missing > 0 { parts.append(fmt("%ld 项未存入相册", totals.missing)) }
+        if totals.failed > 0 { parts.append(fmt("失败 %ld 项", totals.failed)) }
+        if totals.paused > 0 { parts.append(fmt("暂停 %ld 项", totals.paused)) }
+        if totals.cancelled > 0 { parts.append(fmt("取消 %ld 项", totals.cancelled)) }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// Shared by the extension and the simulator preview. The batch only contains
 /// this invocation's transfer IDs. Earlier downloads never affect the result.
 struct SharePanel: View {
@@ -16,13 +54,8 @@ struct SharePanel: View {
     @State private var copied = false
     @State private var error = ""
 
-    private var pending: Bool { items.contains { $0.active || $0.canResume } }
-    private var localOnly: Bool { items.contains { $0.phase == .finished && !$0.saved } }
     private var single: Bool { items.count == 1 }
     private var busy: Bool { saving != nil || live != nil }
-    private var exitTitle: String {
-        tr(pending ? "关闭会中断未完成的下载" : "还有文件未存入相册")
-    }
 
     // Only copy original post links on an explicit tap. Resolved assets can
     // contain signed query parameters; never put the selection on the board.
@@ -38,15 +71,19 @@ struct SharePanel: View {
     }
 
     var body: some View {
+        let summary = SharePanelSummary(items)
+        let pending = summary.pending
+        let localOnly = summary.localOnly
+        let exitTitle = tr(pending ? "关闭会中断未完成的下载" : "还有文件未存入相册")
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                if !single { batchSummary }
+                if !single { batchSummary(summary) }
                 ForEach(items) { item in
                     card(item)
                 }
-                if pending || localOnly {
-                    Label(pending ? tr("请保持窗口打开，直到下载完成。") : tr("未存入相册的文件请在关闭前分享或导出。"),
-                          systemImage: pending ? "rectangle.on.rectangle" : "info.circle")
+                if summary.totals.active > 0 || localOnly {
+                    Label(summary.totals.active > 0 ? tr("请保持窗口打开，直到下载完成。") : tr("未存入相册的文件请在关闭前分享或导出。"),
+                          systemImage: summary.totals.active > 0 ? "rectangle.on.rectangle" : "info.circle")
                         .font(.footnote).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)
                 }
@@ -113,19 +150,13 @@ struct SharePanel: View {
         }
     }
 
-    private var batchSummary: some View {
-        let finished = items.filter { $0.phase == .finished }.count
-        let saved = items.filter(\.saved).count
-        let failed = items.filter { $0.phase == .failed || $0.phase == .cancelled }.count
-        let title = pending ? fmt("已完成 %ld / %ld 项", finished, items.count) :
-            (failed == 0 ? tr("下载完成") : finished == 0 ? tr("下载失败") : tr("部分完成"))
-        let detail = [saved > 0 ? fmt("已存入相册 %ld 项", saved) : "",
-                      finished > saved ? fmt("待保存 %ld 项", finished - saved) : "",
-                      failed > 0 ? fmt("失败 %ld 项", failed) : ""].filter { !$0.isEmpty }
+    private func batchSummary(_ summary: SharePanelSummary) -> some View {
+        let detail = summary.detail
         return VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.title3.bold()).monospacedDigit()
+            Text(summary.title).font(.title3.bold()).monospacedDigit()
             if !detail.isEmpty {
-                Text(detail.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
+                Text(detail).font(.subheadline).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -189,13 +220,17 @@ struct SharePanel: View {
         if item.phase == .finished {
             if item.saved {
                 DownloadStatusBadge(symbol: "checkmark", title: tr("已存入相册"), ink: .downloadComplete)
+            } else if item.album {
+                DownloadStatusBadge(symbol: "exclamationmark.circle",
+                                    title: tr("未能存入相册"), ink: .downloadIssue)
             } else {
                 DownloadStatusBadge(symbol: "exclamationmark.circle",
                                     title: tr("未存入相册"), ink: .tide)
             }
+        } else if item.phase == .cancelled {
+            DownloadStatusBadge(symbol: "xmark", title: tr("已取消"), ink: .tide)
         } else {
-            DownloadStatusBadge(symbol: "exclamationmark.triangle",
-                                title: tr(item.phase == .cancelled ? "已取消" : "下载失败"), ink: .downloadIssue)
+            DownloadStatusBadge(symbol: "exclamationmark.triangle", title: tr("下载失败"), ink: .downloadIssue)
         }
     }
 

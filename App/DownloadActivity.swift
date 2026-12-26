@@ -20,8 +20,9 @@ extension ActivityTotals {
         case .paused: phase = .paused
         case .cancelled: phase = .cancelled
         }
-        include(phase, progress: item.progress, received: item.receivedBytes ?? 0,
-                album: item.album, savedToPhotos: item.saved, message: item.message, kind: Self.media(item))
+        include(phase, progress: item.visibleProgress ?? 0, received: item.receivedBytes ?? 0,
+                album: item.album, savedToPhotos: item.saved, message: item.message, kind: Self.media(item),
+                issueCode: item.responseIssueCode)
     }
 
     static func summarize(_ items: [Transfer], including removed: Self = Self()) -> Self {
@@ -280,13 +281,25 @@ extension ActivityTotals {
         restore(rows)
     }
 
+    /// A Lock Screen result may outlive its ActivityKit instance. Resolve the
+    /// primary batch and its joined sessions without growing the widget payload.
+    static func linkedBatches(_ batch: UUID) -> Set<UUID> { JoinedBatches.linked(to: batch) }
+
     /// Only the main app restores the card. Keep additional batch IDs out of
     /// the widget's image budget, and persist them before the next async write.
     /// A single bounded record also covers suspension just before focus moves.
     @MainActor private enum JoinedBatches {
         private static let key = "activity.joinedBatches"
-        private static let limit = 8
+        private static let linksKey = "activity.downloadLinks"
+        private static let limit = 64
+        private static let historyLimit = 8
         private static var record: [String]? { UserDefaults.standard.stringArray(forKey: key) }
+        private static var links: [[String]] { UserDefaults.standard.object(forKey: linksKey) as? [[String]] ?? [] }
+
+        static func linked(to batch: UUID) -> Set<UUID> {
+            guard let groups = links.first(where: { $0.first == batch.uuidString }) else { return [batch] }
+            return Set(groups.prefix(limit + 1).compactMap(UUID.init(uuidString:)))
+        }
 
         static func load(_ cardID: String) -> Set<UUID> {
             guard let record, record.first == cardID else { return [] }
@@ -301,8 +314,18 @@ extension ActivityTotals {
                 if groups.count == limit { break }
             }
             guard !groups.isEmpty else { clear(card.id); return }
-            let value = [card.id] + groups.map(\.uuidString).sorted()
+            let joined = groups.map(\.uuidString).sorted()
+            let value = [card.id] + joined
             if record != value { UserDefaults.standard.set(value, forKey: key) }
+            // Only mixed sessions need a lookup. Store batch IDs once, never
+            // one UUID per download or any title, address, or media metadata.
+            guard let primary = card.attributes.batchID?.uuidString else { return }
+            let entry = [primary] + joined
+            var recent = links
+            guard recent.first != entry else { return }
+            recent.removeAll { $0.first == primary }
+            recent.insert(entry, at: 0)
+            UserDefaults.standard.set(Array(recent.prefix(historyLimit)), forKey: linksKey)
         }
 
         static func clear(_ cardID: String? = nil) {

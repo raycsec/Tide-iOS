@@ -56,11 +56,19 @@ enum AlbumPreview {
         return cache
     }()
 
-    static func purge() { thumbs.removeAllObjects() }
+    private static let lock = NSLock()
+    private static var generation = UUID()
+    static func purge() {
+        lock.withLock {
+            generation = UUID()
+            thumbs.removeAllObjects()
+        }
+    }
 
     static func image(_ asset: PHAsset, pixels: Int, cloud: Bool = false,
                       interim: (@MainActor (UIImage) -> Void)? = nil) async -> UIImage? {
         guard !Task.isCancelled, PreviewIndex.hasAccess else { return nil }
+        let ticket = lock.withLock { generation }
         let version = asset.modificationDate?.timeIntervalSinceReferenceDate ?? 0
         let key = (asset.localIdentifier + "#" + String(version)) as NSString
         if let cached = thumbs.object(forKey: key) {
@@ -72,7 +80,8 @@ enum AlbumPreview {
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = cloud
         options.isSynchronous = false
-        let size = CGSize(width: pixels, height: pixels)
+        let side = min(PreviewLimits.displaySide, max(1,pixels))
+        let size = CGSize(width: side, height: side)
         let result: UIImage? = await request(timeout: cloud ? .seconds(10) : .milliseconds(pixels > 640 ? 1200 : 500),
                              interim: interim, allowPlaceholder: pixels <= 640) { ready in
             PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFit,
@@ -80,7 +89,12 @@ enum AlbumPreview {
         }
         if !Task.isCancelled, pixels <= 640, let result, let cg = result.cgImage,
            cg.width <= 1280, cg.height <= 1280 {
-            thumbs.setObject(result, forKey: key, cost: cg.bytesPerRow * cg.height)
+            lock.withLock {
+                let cost = cg.bytesPerRow * cg.height
+                if generation == ticket, cost <= thumbs.totalCostLimit {
+                    thumbs.setObject(result, forKey: key, cost: cost)
+                }
+            }
         }
         return result
     }
@@ -170,7 +184,7 @@ extension PreviewSource {
         }
         guard !Task.isCancelled else { return nil }
         let small = Task {
-            if let url = item.preview, url != remoteImages.first,
+            if let url = item.preview, !remoteImages.contains(url),
                let image = await pipeline.load(url, site: site, pixels: 640), !Task.isCancelled {
                 await interim(image)
             }
@@ -186,7 +200,8 @@ enum PreviewPoster {
         guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path), !Task.isCancelled else { return nil }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: pixels, height: pixels)
+        let side = min(PreviewLimits.displaySide, max(1,pixels))
+        generator.maximumSize = CGSize(width: side, height: side)
         for seconds in [1.0, 0.0] {
             guard !Task.isCancelled else { return nil }
             if let frame = try? await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)) {

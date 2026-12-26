@@ -96,6 +96,7 @@ private enum ChannelResponse:Equatable {
     private var auth:ASWebAuthenticationSession?
     private var presentation:SignInPresentation?
     private var generation=UUID()
+    private var pendingRequest:Task<(Data,HTTPURLResponse),Error>?
     private let network:URLSession = {
         let config=URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies=false
@@ -165,6 +166,23 @@ private enum ChannelResponse:Equatable {
         auth=session
         if !session.start(){auth=nil;presentation=nil;busy=false;status=tr("无法开始授权。")}
     }
+    // A sign-out can interrupt either the token request or the channel lookup.
+    // The old generation must never clear a newer request after cancellation.
+    private func receive(_ request:URLRequest,limit:Int)async throws->(Data,HTTPURLResponse) {
+        try Task.checkCancellation()
+        let ticket=generation
+        let worker=Task.detached(priority:.userInitiated) { [network] in
+            try await AccountResponse.read(request,using:network,limit:limit)
+        }
+        pendingRequest=worker
+        defer {if generation==ticket {pendingRequest=nil}}
+        let result=try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel:{worker.cancel()}
+        try Task.checkCancellation()
+        guard generation==ticket else{throw CancellationError()}
+        return result
+    }
     private func exchange(_ id:String,_ params:[String:String],existing:String?)async throws->GoogleGrant{
         var request=URLRequest(url:URL(string:"https://oauth2.googleapis.com/token")!)
         request.httpMethod="POST"
@@ -172,20 +190,20 @@ private enum ChannelResponse:Equatable {
         var parts=URLComponents()
         parts.queryItems=(params.merging(["client_id":id]){$1}).map{URLQueryItem(name:$0.key,value:$0.value)}
         request.httpBody=parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B").data(using:.utf8)
-        let (data,response)=try await network.data(for:request)
+        let (data,response)=try await receive(request,limit:64*1024)
         let result=try JSONSerialization.jsonObject(with:data) as? Object ?? [:]
         if result.str("error")=="invalid_grant",existing != nil {throw ExpiredGrant()}
         let token=result.str("access_token")
-        guard (response as? HTTPURLResponse)?.statusCode==200,!token.isEmpty else{throw Problem("授权未完成。")}
+        guard response.statusCode==200,!token.isEmpty else{throw Problem("授权未完成。")}
         return GoogleGrant(client:id,access:token,refresh:result["refresh_token"] as? String ?? existing,
                            expires:Date(timeIntervalSinceNow:Double(result.num("expires_in"))))
     }
     private func lookup(_ grant:GoogleGrant)async throws->ChannelResponse {
         var r=URLRequest(url:URL(string:"https://youtube.googleapis.com/youtube/v3/channels?part=snippet&mine=true&maxResults=1")!)
         r.setValue("Bearer "+grant.access,forHTTPHeaderField:"Authorization")
-        let (data,response)=try await network.data(for:r)
+        let (data,response)=try await receive(r,limit:256*1024)
         let body=(try? JSONSerialization.jsonObject(with:data) as? Object) ?? [:]
-        return ChannelResponse.read(status:(response as? HTTPURLResponse)?.statusCode ?? 0,body:body)
+        return ChannelResponse.read(status:response.statusCode,body:body)
     }
     private func verify(_ grant:GoogleGrant,ticket:UUID,mayRefresh:Bool) async throws {
         // A valid, unexpired access token may have been rejected early. Refresh
@@ -247,6 +265,7 @@ private enum ChannelResponse:Equatable {
     }
     func signOut(){
         generation=UUID()
+        pendingRequest?.cancel();pendingRequest=nil
         auth?.cancel();auth=nil;presentation=nil
         GoogleGrant.delete()
         state = .none;busy=false;status="";channel=""

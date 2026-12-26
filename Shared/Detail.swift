@@ -11,10 +11,17 @@ struct Detail:View {
     @State private var imageSource:WebOrigin?
     @State private var webBusy=false
     @State private var webScanning=false
-    @State private var webClips=ClipSelection()
+    @State private var clipSelection=ClipSelection()
     @State private var gallery=[Resource]()
     var post:Post {updated ?? original}
-    private var usesWebClips:Bool {post.site == .web && (post.videos.first?.videoGroup != nil || post.videos.first?.stream != nil)}
+    private var usesClipGroups:Bool {
+        guard let first=post.videos.first else{return false}
+        if post.site == .web && (first.videoGroup != nil || first.stream != nil) {return true}
+        // A single platform video can have many qualities. Switch to the
+        // per-clip picker only when a second distinct group actually appears.
+        let key=first.videoGroup ?? "video"
+        return post.videos.dropFirst().contains { ($0.videoGroup ?? "video") != key }
+    }
     private var visiblePhotos:[Resource] {
         guard let imageSource else{return post.images}
         return post.images.filter{$0.origin==imageSource}
@@ -50,6 +57,7 @@ struct Detail:View {
     @State var viewer=false
     @State var playing:Resource?
     @State var notice=""
+    @State private var captionExport:CaptionExport?
     @State var saving=false
     private struct Submission {
         let batch:DownloadBatch
@@ -107,14 +115,15 @@ struct Detail:View {
             if !v.motion.isEmpty {item.kind = .live}
             return item
         }
-        if usesWebClips {list+=webClips.items(post.clipGroups)}
+        if usesClipGroups {list+=clipSelection.items(post.clipGroups)}
         else if movie,var video=current {
             if video.sounds.indices.contains(audioIndex){video.audio=video.sounds[audioIndex].urls}
             list.append(video)
         }
         return list
     }
-    private var hasCaption:Bool {!post.caption.isEmpty && !(post.warning != nil && post.text.isEmpty)}
+    private var hasCaption:Bool {post.hasCaption}
+    private var hasMedia:Bool {!post.images.isEmpty || !post.videos.isEmpty}
     @ViewBuilder private func media(width:CGFloat) -> some View {
         let photos = !post.images.isEmpty
         let wide = width>=650 && !typeSize.isAccessibilitySize
@@ -180,7 +189,7 @@ struct Detail:View {
             }.frame(width:width,alignment:.leading).padding(.vertical,16).frame(maxWidth:.infinity)
         }
         .safeAreaBar(edge:.bottom,spacing:0) {
-            if post.warning==nil || !post.images.isEmpty || !post.videos.isEmpty {
+            if hasMedia || hasCaption {
                 dock.padding(.bottom,viewport.safeAreaInsets.bottom>0 ? 0:8)
             }
         }
@@ -189,10 +198,14 @@ struct Detail:View {
         let ids=Set(value.images.map(\.id))
         picked.formIntersection(ids)
         if let imageSource,!value.images.contains(where:{$0.origin==imageSource}) {self.imageSource=nil}
-        webClips.selected.formIntersection(value.clipGroups.map(\.id))
-        if !usesWebClips && movie,let video=current,let group=video.videoGroup {
-            webClips.selected.insert(group)
+        let groups=value.clipGroups
+        clipSelection.selected.formIntersection(groups.map(\.id))
+        if !usesClipGroups && movie,let video=current,
+           let group=groups.first(where:{$0.id==video.videoGroup || $0.choices.contains(where:{$0.id==video.id})}) {
+            clipSelection.selected.insert(group.id)
+            if group.choices.contains(where:{$0.id==video.id}) {clipSelection.choices[group.id]=video.id}
         }
+        if !value.videos.indices.contains(videoIndex) {videoIndex=0;audioIndex=0}
         for item in value.images {
             if let list=versions[item.id],!list.isEmpty {
                 versions[item.id]=list.filter{item.urls.contains($0.url)}
@@ -206,6 +219,7 @@ struct Detail:View {
     var body:some View {
         GeometryReader {viewport in content(in:viewport)}
         .background(TideBackground())
+        .captionExporter($captionExport,message:$notice)
         .navigationTitle(tr(history == nil ? "预览":"作品详情")).navigationBarTitleDisplayMode(.inline)
         .toolbar{
             if history==nil {ToolbarItem(placement:.topBarLeading){ShareLink(item:post.source)}}
@@ -217,7 +231,7 @@ struct Detail:View {
         }
         .task(id:post.id){
             RequestTrace.action(history==nil ? "preview.open":"history.open",trace:post.id,values:RequestTrace.result(post))
-            if history==nil {
+            if history==nil && !post.images.isEmpty {
                 let missing=await PreviewIndex.shared.uncachedImages(post)
                 if !Task.isCancelled {await PhotoInspector.prewarm(missing,site:post.site)}
             }
@@ -263,7 +277,7 @@ struct Detail:View {
                 HistoryItem.record(post,input:input)
                 #endif
             }
-            withText=Space.defaults.bool(forKey:"copy") && !post.caption.isEmpty
+            withText=Space.defaults.bool(forKey:"copy") && hasCaption && hasMedia
             let maxEdge=Space.defaults.integer(forKey:"video")
             videoIndex=VideoProfile.index(post.videos,limit:maxEdge) ?? 0
         }
@@ -386,8 +400,8 @@ struct Detail:View {
         RequestTrace.action(picked.contains(item.id) ? "image.select":"image.deselect",trace:post.id,values:RequestTrace.media(item))
     }
     @ViewBuilder private func videoSection(_ v:Resource)->some View {
-        if usesWebClips {
-            WebMovies(groups:post.clipGroups,source:post.source,history:history != nil,selection:$webClips){video in
+        if usesClipGroups {
+            WebMovies(groups:post.clipGroups,source:post.source,site:post.site,history:history != nil,selection:$clipSelection){video in
                 RequestTrace.action("video.play",trace:post.id,values:RequestTrace.media(video))
                 playing=video
             }
@@ -437,18 +451,40 @@ struct Detail:View {
         }
     }
     var caption:some View {
-        VStack(alignment:.leading,spacing:12){
-            HStack{Text("文案").font(.headline);Spacer();Menu{
-                Button("标题和正文"){copy(post.caption)}
-                Button("仅标题"){copy(post.title)}
-                if !post.text.isEmpty {Button("仅正文"){copy(post.text)}}
-            }label:{Label("复制",systemImage:"doc.on.doc")}}
+        let vertical=typeSize.isAccessibilitySize
+        let layout=vertical ? AnyLayout(VStackLayout(alignment:.leading,spacing:6)):AnyLayout(HStackLayout(spacing:12))
+        return VStack(alignment:.leading,spacing:12){
+            layout {
+                Text("文案").font(.headline)
+                if !vertical {Spacer(minLength:0)}
+                Menu {
+                    Button("标题和正文"){copy(post.caption)}
+                    if post.generatedTitle != true && !post.title.isEmpty {Button("仅标题"){copy(post.title)}}
+                    if !post.text.isEmpty {Button("仅正文"){copy(post.text)}}
+                } label:{Label("复制",systemImage:"doc.on.doc")}
+                if hasMedia {
+                    Button("保存文案",systemImage:"arrow.down.doc"){saveCaption()}
+                        .accessibilityIdentifier("detail.saveCaption")
+                        .disabled(saving || pending != nil || captionExport != nil)
+                }
+            }
             if !post.text.isEmpty {Text(post.text).font(.subheadline).lineSpacing(4).textSelection(.enabled)}
-            TideToggle("下载时复制文案",isOn:$withText).font(.subheadline)
+            if hasMedia {TideToggle("下载时复制文案",isOn:$withText).font(.subheadline)}
         }.frame(maxWidth:.infinity,alignment:.leading).panel()
     }
-    func copy(_ s:String){RequestTrace.action("caption.copy",trace:post.id);UIPasteboard.general.string=s;notice=tr("文案已复制")}
-    var selectionCount:Int {picked.count+(usesWebClips ? webClips.selected.count:(movie ? 1:0))}
+    private func saveCaption(){
+        guard !saving,pending==nil,captionExport==nil,hasCaption,
+              let file=CaptionExport(title:post.generatedTitle==true ? tr("文案"):post.title,caption:post.caption) else{return}
+        notice=""
+        captionExport=file
+    }
+    private func copy(_ s:String){
+        guard CaptionExport.hasText(s) else{return}
+        RequestTrace.action("caption.copy",trace:post.id)
+        UIPasteboard.general.string=s
+        notice=tr("文案已复制")
+    }
+    var selectionCount:Int {picked.count+(usesClipGroups ? clipSelection.selected.count:(movie ? 1:0))}
     var dock:some View {
         let layout=typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing:8)):AnyLayout(HStackLayout(spacing:12))
         return VStack(spacing:4){
@@ -456,21 +492,16 @@ struct Detail:View {
                 Text(notice).font(.footnote).lineLimit(3).padding(.horizontal,12).padding(.vertical,5)
                     .background(.regularMaterial,in:Capsule())
             }
-            layout {
-                Button {
-                    picked=Set(visiblePhotos.map(\.id))
-                    if usesWebClips {webClips.selected=imageSource==nil ? Set(post.clipGroups.map(\.id)):[]}
-                    else {movie=current != nil && imageSource==nil}
-                    submit()
-                } label:{
-                    Text(imageSource==nil ? (webScanning ? tr("下载当前"):tr("全部下载")):tr("下载此类")).frame(maxWidth:.infinity)
-                }.buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
-                Button {submit()} label:{
-                    HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && withText ? "doc.on.doc":"arrow.down.to.line")}
-                        Text(selectionCount==0 ? (withText ? tr("复制文案"):tr("请选择内容")):fmt("下载 %ld 项",selectionCount)).bold()}
+            if !hasMedia && hasCaption {
+                Button {saveCaption()} label:{
+                    Label("保存文案",systemImage:"arrow.down.doc")
                         .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
-                }.buttonStyle(.glassProminent).tint(.action).disabled(selectionCount==0 && !withText)
-            }.controlSize(.large).disabled(saving || webBusy)
+                }.buttonStyle(.glassProminent).tint(.action).controlSize(.large)
+                    .disabled(captionExport != nil || saving || pending != nil)
+                    .accessibilityIdentifier("detail.saveCaption")
+            } else {
+                mediaActions(layout)
+            }
         }.padding(.top,4).padding(.horizontal,16).frame(maxWidth:620)
         .confirmationDialog(
             Text(pending?.needsLocalConsent == true ? tr("没有相册写入权限") : fmt("相册中已有 %ld 项",pending?.batch.duplicateCount ?? 0)),
@@ -492,11 +523,32 @@ struct Detail:View {
             if request.needsLocalConsent {Text(ShareAccess.localNotice)}
         }
     }
+    private func mediaActions(_ layout:AnyLayout)->some View {
+        let canCopy=withText && hasCaption
+        return layout {
+            Button {
+                picked=Set(visiblePhotos.map(\.id))
+                if usesClipGroups {clipSelection.selected=imageSource==nil ? Set(post.clipGroups.map(\.id)):[]}
+                else {movie=current != nil && imageSource==nil}
+                submit()
+            } label:{
+                Text(imageSource==nil ? (webScanning ? tr("下载当前"):tr("全部下载")):tr("下载此类")).frame(maxWidth:.infinity)
+            }.buttonStyle(.glass).disabled(post.images.isEmpty && current==nil)
+            Button {
+                if selectionCount==0 && canCopy {copy(post.caption)}
+                else {submit()}
+            } label:{
+                HStack{if saving{ProgressView()}else{Image(systemName:selectionCount==0 && canCopy ? "doc.on.doc":"arrow.down.to.line")}
+                    Text(selectionCount==0 ? (canCopy ? tr("复制文案"):tr("请选择内容")):fmt("下载 %ld 项",selectionCount)).bold()}
+                    .foregroundStyle(Color.onAction).frame(maxWidth:.infinity)
+            }.buttonStyle(.glassProminent).tint(.action).disabled(selectionCount==0 && !canCopy)
+        }.controlSize(.large).disabled(saving || webBusy || captionExport != nil)
+    }
     func submit(){
-        guard !saving,pending==nil else{return}
+        guard !saving,pending==nil,captionExport==nil,hasMedia else{return}
         let assets=selected
-        let caption=withText ? post.caption:nil
-        guard !assets.isEmpty else{if let caption {copy(caption)};return}
+        guard !assets.isEmpty else{return}
+        let caption=withText && hasCaption ? post.caption:nil
         let toAlbum=album,attempts=retries,format=preference,work=post
         notice=""
         saving=true
@@ -541,8 +593,7 @@ struct Detail:View {
             saving=false
             preparing=nil
             guard !waiting.isEmpty else {
-                if let caption {copy(caption)}
-                notice=tr("任务已在下载列表中")+(caption == nil ? "":" · "+tr("文案已复制"))
+                notice=tr("任务已在下载列表中")
                 return
             }
             let request=Submission(batch:batch,post:work,toAlbum:canAdd,needsLocalConsent:toAlbum && !canAdd,retries:attempts,caption:caption)
@@ -553,17 +604,19 @@ struct Detail:View {
     private func commit(_ request:Submission,keepDuplicates:Bool) {
         let assets=request.batch.selected(keepDuplicates:keepDuplicates)
         RequestTrace.action("download.confirm",trace:request.post.id,values:["keep_duplicates":String(keepDuplicates),"selected":String(assets.count)])
-        if let caption=request.caption {copy(caption)}
         guard !assets.isEmpty else{
-            notice=tr("全部已在相册中")+(request.caption == nil ? "":" · "+tr("文案已复制"))
+            notice=tr("全部已在相册中")
             return
         }
         let waiting=DownloadBatch.available(assets,post:request.post,queue:center.rows)
         guard !waiting.isEmpty else {
-            notice=tr("任务已在下载列表中")+(request.caption == nil ? "":" · "+tr("文案已复制"))
+            notice=tr("任务已在下载列表中")
             return
         }
-        onSubmit(center.enqueue(waiting,post:request.post,album:request.toAlbum,retries:request.retries,forward:shareSubmission))
+        let submitted=center.enqueue(waiting,post:request.post,album:request.toAlbum,retries:request.retries,forward:shareSubmission)
+        guard !submitted.isEmpty else{notice=tr("任务已在下载列表中");return}
+        if let caption=request.caption {copy(caption)}
+        onSubmit(submitted)
     }
     func withAudio(_ v:Resource)->Resource {
         var copy=v

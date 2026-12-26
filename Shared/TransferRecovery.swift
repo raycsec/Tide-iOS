@@ -107,6 +107,7 @@ extension Transfers {
         guard let ref=task.taskDescription,
               let generation=UUID(uuidString:String(ref.prefix(36))),
               let item=callbackTransfer(generation:generation),item.session==name else{return nil}
+        guard !item.pendingAdmission else{return nil}
         if item.ownsCompanion(task) {return item}
         // A tag belonging to the other track must never pass as a main task.
         guard item.phase == .running,item.generation==generation else{return nil}
@@ -146,7 +147,7 @@ extension Transfers {
     func checkTransfers(in name:String,afterLaunch:Bool=false,verifyDrift:Bool=true,only:Set<UUID>?=nil) {
         guard let channel=sessions[name] else{return}
         let baseline=RequestTrace.now
-        let snapshot=rows.filter{$0.session==name && ($0.phase == .running || $0.phase == .waiting) && only?.contains($0.id) != false}
+        let snapshot=rows.filter{$0.session==name && !$0.pendingAdmission && ($0.phase == .running || $0.phase == .waiting) && only?.contains($0.id) != false}
         guard !snapshot.isEmpty else{return}
         guard recoveryChecks.insert(name).inserted else{
             if !afterLaunch {checkAgain.insert(name)}
@@ -178,7 +179,7 @@ extension Transfers {
             let held=first.union(second)
             for old in snapshot {
                 guard let item=transfer(old.id),item.generation==old.generation,item.session==name,
-                      item.phase == .running || item.phase == .waiting,
+                      !item.pendingAdmission,item.phase == .running || item.phase == .waiting,
                       item.taskIDs==old.taskIDs,
                       pendingValidation[item.generation]==nil else{continue}
                 if only != nil && item.lastProgressAt != old.lastProgressAt {continue}
@@ -293,6 +294,7 @@ extension Transfers {
         let name=channel.configuration.identifier ?? Space.own
         guard sessions[name] === channel else{return}
         sessions[name]=nil
+        releaseBudgets(in:name)
         let busy=(error as? URLError)?.code == .backgroundSessionInUseByAnotherProcess
         let affected=rows.filter{$0.session==name && $0.canPause}
         if let error {

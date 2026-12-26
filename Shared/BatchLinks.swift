@@ -66,17 +66,19 @@ struct LinkResult:Sendable {
     let photos:Int
     let live:Int
     let videos:Int
+    let hasCaption:Bool
     init(post:Post) {
         self.post=post
         self.identity=HistoryFavorites.key(HistoryItem(post))
         let liveCount=post.images.lazy.filter{$0.kind == .live || !$0.motion.isEmpty}.count
         live=liveCount;photos=post.images.count-liveCount
         videos=post.clipGroups.count
-        error=photos+live+videos==0 && post.text.isEmpty ? (post.warning ?? tr("未找到可用媒体")):""
+        hasCaption=post.hasCaption
+        error=photos+live+videos==0 && !hasCaption ? (post.warning ?? tr("未找到可用媒体")):""
     }
     init(error:String) {
         self.error=error.isEmpty ? tr("解析失败"):error
-        post=nil;identity="";photos=0;live=0;videos=0
+        post=nil;identity="";photos=0;live=0;videos=0;hasCaption=false
     }
     func count(_ kind:BatchMedia)->Int {
         switch kind {
@@ -107,7 +109,7 @@ struct BatchLink:Identifiable {
             if result.photos>0 {parts.append(MediaText.photos(result.photos))}
             if result.live>0 {parts.append(MediaText.live(result.live))}
             if result.videos>0 {parts.append(MediaText.videos(result.videos))}
-            if post?.text.isEmpty==false {parts.append(tr("文案"))}
+            if result.hasCaption {parts.append(tr("文案"))}
             return parts.joined(separator:" · ")
         }
         return busy ? tr("解析中…"):tr("等待解析")
@@ -325,7 +327,7 @@ struct BatchBoard {
                         }
                     } catch {
                         try Task.checkCancellation()
-                        if initial.images.isEmpty && initial.videos.isEmpty {throw error}
+                        if initial.images.isEmpty && initial.videos.isEmpty && !initial.hasCaption {throw error}
                         DiagnosticLog.record(.resolveWarning,trace:initial.id,fields:RequestTrace.error(error).merging(["stage":"batch.gallery"]){$1})
                     }
                 }

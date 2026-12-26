@@ -63,6 +63,12 @@ extension Transfers {
         t.liveBatch=UUID()
         #endif
         notices.prepare(&t,replacing:item)
+        if t.isStream || t.plan != nil {t.session=Space.own}
+        offer(t,action:.resume)
+    }
+
+    func resumeAdmitted(_ item:Transfer){
+        var t=item
         if t.isStream {t.session=Space.own;startStream(t);return}
         if t.plan != nil {
             t.session=Space.own
@@ -71,18 +77,18 @@ extension Transfers {
         }
         t.phase = .waiting
         t.message=tr("继续下载")
-        put(t)
+        guard put(t) else{return}
         let id=t.id,generation=t.generation
         session(t.session).getAllTasks { [weak self] tasks in
             Task { @MainActor in
-                guard let self,var latest=self.transfer(id,generation:generation),latest.phase == .waiting else{return}
+                guard let self,var latest=self.transfer(id,generation:generation),latest.phase == .waiting,!latest.pendingAdmission else{return}
                 let live=tasks.filter{$0.state == .suspended || $0.state == .running}
                 let sibling=live.first(where:{latest.ownsCompanion($0)})
                 if latest.companion?.pending==true && sibling==nil {latest.companion=nil}
                 if let task=live.first(where:{TransferRecovery.tag(for:$0,among:[latest])?.hasPrefix(generation.uuidString)==true}) {
                     latest.phase = .running
                     let replacement=self.prepareCompanion(&latest)
-                    self.put(latest)
+                    guard self.put(latest) else{replacement?.cancel();return}
                     if task.state == .suspended {task.resume()}
                     if sibling?.state == .suspended {sibling?.resume()}
                     replacement?.resume()
@@ -130,7 +136,7 @@ extension Transfers {
         let partner=prepareCompanion(&pending)
         pending.progress=pending.savedProgress
         pending.message=tr("校验分段")
-        put(pending)
+        guard put(pending) else{partner?.cancel();return}
         partner?.resume()
         let folder=pending.folder,id=pending.id,token=pending.generation,name=pending.session
         // A failed segment may be the final background delegate event. Keep
@@ -144,7 +150,7 @@ extension Transfers {
             t.plan=checked
             t.phase = .running
             t.message=fmt("并行下载 · %ld 路",checked.lanes)
-            put(t)
+            guard put(t) else{return}
             requestRemaining(t)
         }
     }

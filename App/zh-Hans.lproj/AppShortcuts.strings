@@ -5,4 +5,5 @@
 "查看${applicationName}下载进度" = "查看${applicationName}下载进度";
 "用${applicationName}重试下载" = "用${applicationName}重试下载";
 "用${applicationName}复制作品文案" = "用${applicationName}复制作品文案";
+"用${applicationName}导出作品文案" = "用${applicationName}导出作品文案";
 "用${applicationName}提取链接列表" = "用${applicationName}提取链接列表";

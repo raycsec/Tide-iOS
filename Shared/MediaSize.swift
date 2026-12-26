@@ -19,18 +19,29 @@ actor MediaSize {
         cfg.timeoutIntervalForRequest=7
         cfg.timeoutIntervalForResource=12
         cfg.httpMaximumConnectionsPerHost=3
+        cfg.urlCache=nil
         cfg.httpCookieStorage=HTTPCookieStorage.shared
         session=URLSession(configuration:cfg)
     }
-    func purge(){cache.removeAllObjects()}
+    func purge(){
+        tasks.values.forEach { $0.cancel() }
+        tasks.removeAll()
+        cache.removeAllObjects()
+    }
     func measure(_ url:URL,site:Site) async -> Int64? {
+        guard !Task.isCancelled else{return nil}
+        if url.isFileURL {return (try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize).map(Int64.init)}
         if let n=SizeHeader.declared(url){return n}
         if let value=cache.object(forKey:url as NSURL){return value.int64Value}
-        if let ongoing=tasks[url] {return await ongoing.value}
+        if let ongoing=tasks[url] {
+            let value=await ongoing.value
+            return ongoing.isCancelled || Task.isCancelled ? nil : value
+        }
+        guard tasks.count < 32 else {return nil}
         let connection=session
         let task=Task(priority:.utility) { ()->Int64? in
-            if url.isFileURL {return (try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize).map(Int64.init)}
             for head in [true,false] {
+                guard !Task.isCancelled else {return nil}
                 var req=Resolver.request(url,site:site)
                 req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
                 req.timeoutInterval=7
@@ -38,7 +49,7 @@ actor MediaSize {
                 do {
                     let (bytes,r)=try await connection.bytes(for:req)
                     defer {bytes.task.cancel()}
-                    guard let http=r as? HTTPURLResponse else{continue}
+                    guard !Task.isCancelled, let http=r as? HTTPURLResponse else{continue}
                     if let n=SizeHeader.length(http){return n}
                 } catch {continue}
             }
@@ -46,6 +57,7 @@ actor MediaSize {
         }
         tasks[url]=task
         let result=await task.value
+        guard tasks[url] == task else { return nil }
         tasks[url]=nil
         if let value=result {cache.setObject(NSNumber(value:value),forKey:url as NSURL)}
         return result
@@ -124,7 +136,11 @@ extension PreviewSource {
             if #available(iOS 27.0,*) {
                 let sizes=parts.compactMap{$0.dataSize}
                 if !sizes.isEmpty,sizes.count==parts.count {
-                    let n=sizes.reduce(Int64(0)){$0+Int64($1)}
+                    var n:Int64=0
+                    for value in sizes {
+                        guard let bytes=Int64(exactly:value),bytes>=0,bytes<=Int64.max-n else {n=0;break}
+                        n+=bytes
+                    }
                     if n>0 {return Info(size:ByteCountFormatter.string(fromByteCount:n,countStyle:.file),format:format,
                                         width:asset.pixelWidth,height:asset.pixelHeight)}
                 }

@@ -5,7 +5,7 @@ import FoundationNetworking
 
 /// Auxiliary requests do not inherit cookies, HTTP credentials or request
 /// headers from platform sessions. Redirects cannot switch to a local URL.
-private final class WebRedirect:NSObject,URLSessionTaskDelegate {
+final class WebRedirect:NSObject,URLSessionTaskDelegate {
     let sameOrigin:Bool
     init(sameOrigin:Bool){self.sameOrigin=sameOrigin}
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
@@ -15,6 +15,31 @@ private final class WebRedirect:NSObject,URLSessionTaskDelegate {
         completionHandler(request)
     }
 }
+/// A single allowance is shared by all linked documents and playlists
+/// in a scan. No large allocation depends on a server-supplied length.
+final class WebReadBudget: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bytes: Int
+    init(consumed: Int) { bytes = max(0, min(WebLimits.supplementalBudget, consumed)) }
+    var consumed: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return bytes
+    }
+    var remaining: Int { WebLimits.supplementalBudget - consumed }
+    func charge(_ count: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard count >= 0 else { return false }
+        guard count <= WebLimits.supplementalBudget - bytes else {
+            bytes = WebLimits.supplementalBudget
+            return false
+        }
+        bytes += count
+        return true
+    }
+}
+
 enum WebNetwork {
     private static func anonymous(_ strict:Bool)->URLSession {
         let cfg=URLSessionConfiguration.ephemeral
@@ -44,8 +69,16 @@ enum WebNetwork {
         return String(data:data,encoding:fallback) ?? String(decoding:data,as:UTF8.self)
     }
 
-    static func read(_ url:URL,limit:Int=3_145_728,timeout:TimeInterval=8,localOnly:Bool=false)async throws->Resolver.Page {
+    static func permitsDocument(_ mime: String) -> Bool {
+        let type = mime.lowercased()
+        return type.isEmpty || type.hasPrefix("text/") || type.contains("mpegurl") ||
+            type.contains("json") || type.contains("xml") || type.contains("javascript") ||
+            type == "application/octet-stream" || type == "application/x-mpegurl"
+    }
+
+    static func read(_ url:URL,limit:Int=3_145_728,timeout:TimeInterval=8,localOnly:Bool=false,budget:WebReadBudget?=nil)async throws->Resolver.Page {
         guard WebLink.isPublic(url) else{throw StreamIssue.invalid}
+        if let budget, budget.remaining == 0 { throw StreamIssue.tooLarge }
         try Task.checkCancellation()
         var req=Resolver.request(url,site:.web)
         req.timeoutInterval=timeout
@@ -60,15 +93,11 @@ enum WebNetwork {
                 trace.response(http)
                 return Resolver.Page(url:final,body:"",mime:mime)
             }
-            guard http.expectedContentLength<=Int64(limit) else{trace.response(http,reason:"web.limit");throw StreamIssue.tooLarge}
-            var data=Data()
-            data.reserveCapacity(min(limit,max(0,Int(http.expectedContentLength))))
-            for try await byte in bytes {
-                guard data.count<limit else{trace.response(http,reason:"web.limit");throw StreamIssue.tooLarge}
-                data.append(byte)
-                if data.count & 8191 == 0 {try Task.checkCancellation()}
+            guard permitsDocument(mime) else {
+                trace.response(http, reason: "page.type")
+                throw Problem("无法解析此链接。")
             }
-            trace.response(http,body:data)
+            let data = try await trace.document(bytes, reply: http, limit: limit, tooLarge: StreamIssue.tooLarge, budget: budget)
             return Resolver.Page(url:final,body:decode(data,encoding:http.textEncodingName),mime:mime)
         }
     }
@@ -91,9 +120,9 @@ enum WebNetwork {
         return key
     }
 
-    static func header(_ url:URL,offset:Int)async throws->(data:Data,total:Int)? {
+    static func header(_ url:URL,offset:Int,site:Site = .web)async throws->(data:Data,total:Int)? {
         guard offset>=0,offset<Int.max-131072,WebLink.isPublic(url) else{return nil}
-        var req=Resolver.request(url,site:.web)
+        var req=Resolver.request(url,site:site)
         req.timeoutInterval=4
         req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
         req.setValue("bytes=\(offset)-\(offset+131071)",forHTTPHeaderField:"Range")
@@ -130,7 +159,9 @@ enum WebNetwork {
                     if let n=SizeHeader.length(response) {SizeHeader.record(url,metadata:["size":n])}
                     return true
                 }
-                if type.contains("mpegurl") || type.contains("dash+xml") {return true}
+                if type.contains("mpegurl") || type.contains("dash+xml") { return kind == .video }
+                if type.hasPrefix("image/") || type.hasPrefix("video/") || type.hasPrefix("audio/") ||
+                    type.contains("html") || type.contains("json") || type == "application/pdf" { return false }
                 return nil
             default:return nil
             }

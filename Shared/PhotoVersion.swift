@@ -13,7 +13,10 @@ struct PhotoVersion:Identifiable,Hashable,Sendable {
     let bytes:Int64?
     var id:URL {url}
     var resolution:String {w>0 && h>0 ? "\(w) × \(h)":tr("未知")}
-    var area:Int64 {Int64(w)*Int64(h)}
+    var area:Int64 {
+        guard (1...131072).contains(w), (1...131072).contains(h) else { return 0 }
+        return Int64(w) * Int64(h)
+    }
     static let preferences=["AUTO","JPEG","PNG","HEIC","WebP","AVIF","GIF"]
     static func format(_ name:String)->String {
         switch name.lowercased(){
@@ -87,6 +90,7 @@ actor PhotoInspector {
     private var unavailable=[URL:ContinuousClock.Instant]()
     private var flights=[URL:Flight]()
     private var waiting=[UUID:Lookup]()
+    private var epoch=UUID()
     private let session:URLSession
     init(){
         let c=URLSessionConfiguration.ephemeral
@@ -98,6 +102,7 @@ actor PhotoInspector {
         session=URLSession(configuration:c)
     }
     func purge(){
+        epoch=UUID()
         waiting.values.forEach{$0.signal.finish()}
         waiting.removeAll()
         flights.values.forEach{$0.task.cancel()}
@@ -116,6 +121,7 @@ actor PhotoInspector {
         for column in 0..<(sources.map(\.count).max() ?? 0) {
             for row in sources where row.indices.contains(column) && seen.insert(row[column]).inserted {
                 urls.append(row[column])
+                if urls.count == 1024 { return urls }
             }
         }
         return urls
@@ -124,7 +130,7 @@ actor PhotoInspector {
         // Web galleries can be very large. Visible cards enqueue their own
         // probes so opening a page never requests every image in advance.
         guard site != .web else{return}
-        await shared.collect(candidates(items),site:site,purpose:.warm)
+        await shared.collect(Array(candidates(items).prefix(128)),site:site,purpose:.warm)
     }
     static func prepared(_ items:[Resource],site:Site,preference:String)async->[Resource] {
         await shared.collect(candidates(items),site:site,purpose:.download)
@@ -161,12 +167,11 @@ actor PhotoInspector {
 
     // Called before the preview is downsampled. Never transfer a CGImageSource
     // between actors or infer original dimensions from a resized UIImage.
-    static func remember(_ source:CGImageSource,for url:URL){
-        guard !url.isFileURL,let version=metadata(source,url:url,bytes:SizeHeader.declared(url)),
-              version.w>0,version.h>0 else{return}
-        Task {await shared.remember(version)}
+    static func details(_ source:CGImageSource,for url:URL,bytes:Int?)->PhotoVersion? {
+        metadata(source,url:url,bytes:bytes.map(Int64.init) ?? SizeHeader.declared(url))
     }
-    private func remember(_ version:PhotoVersion){
+    func remember(_ version:PhotoVersion){
+        guard !Task.isCancelled else {return}
         let url=version.url
         if results[url]?.bytes != nil && version.bytes==nil {return}
         flights.removeValue(forKey:url)?.task.cancel()
@@ -191,10 +196,11 @@ actor PhotoInspector {
     #endif
     private func collect(_ urls:[URL],site:Site,purpose:Purpose,retryUnavailable:Bool=false) async {
         guard !Task.isCancelled,!urls.isEmpty else{return}
+        let ticket=epoch
         let now=ContinuousClock.now
         unavailable=unavailable.filter{$0.value>now}
         if retryUnavailable {for url in urls {unavailable[url]=nil}}
-        let missing=urls.filter{results[$0]==nil && unavailable[$0]==nil}
+        let missing=Array(urls.lazy.filter{self.results[$0]==nil && self.unavailable[$0]==nil}.prefix(1024))
         guard !missing.isEmpty else{return}
         let (stream,signal)=AsyncStream<Void>.makeStream()
         #if MAIN_APP
@@ -205,7 +211,7 @@ actor PhotoInspector {
         }
         defer {if let observer {NotificationCenter.default.removeObserver(observer)}}
         #endif
-        guard !Task.isCancelled else{return}
+        guard !Task.isCancelled, ticket == epoch else{return}
         let id=UUID()
         // File reads have no network round trip. A cold ImageIO start may
         // be delayed by system load. Keep the short download budget intact.
@@ -254,7 +260,10 @@ actor PhotoInspector {
         guard flights[url]?.id==ticket else{return}
         flights[url]=nil
         if let value {store(value)}
-        else{unavailable[url]=ContinuousClock.now.advanced(by:.seconds(15))}
+        else{
+            if unavailable.count>=1024,let old=unavailable.keys.first { unavailable[old]=nil }
+            unavailable[url]=ContinuousClock.now.advanced(by:.seconds(15))
+        }
         pump()
     }
     private static func read(_ url:URL,site:Site,network:URLSession) async ->PhotoVersion? {

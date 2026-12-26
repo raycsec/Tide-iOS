@@ -5,6 +5,7 @@ extension DownloadResults.Notice {
     var request: UNNotificationRequest {
         let content = UNMutableNotificationContent()
         content.title = title
+        content.subtitle = subtitle
         content.body = body
         return UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
     }
@@ -14,10 +15,10 @@ extension DownloadResults.Notice {
     }
 }
 
-private extension Transfer {
+extension Transfer {
     // Rows created by an earlier extension may have no Live Activity batch.
     var resultBatch: UUID { resultBatchID ?? liveBatch ?? traceID ?? id }
-    var resultOutcome: DownloadResults.Outcome? {
+    fileprivate var resultOutcome: DownloadResults.Outcome? {
         switch phase {
         case .waiting, .running, .processing: return nil
         case .paused: return .paused
@@ -58,7 +59,10 @@ private extension Transfer {
 
     func changed(_ item: Transfer, in center: Transfers) {
         guard let outcome = item.resultOutcome,
-              let notice = results.finish(item.id, in: item.resultBatch, as: outcome),
+              let notice = results.finish(item.id, in: item.resultBatch, as: outcome, metadata: { id in
+                  guard let row = id == item.id ? item : center.transfer(id), row.resultBatch == item.resultBatch else { return nil }
+                  return (row.title, row.responseIssueCode)
+              }),
               pending[notice.batch] == nil else { return }
         #if !MAIN_APP
         // Without a container the extension is the only owner. Its visible

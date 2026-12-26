@@ -23,6 +23,7 @@ enum TransportMux {
         func append(_ payload:Data,pts:Int64,dts:Int64,sync:Bool,sink:FileHandle)throws {
             guard !payload.isEmpty,payload.count<=64*1024*1024,samples.count<3_000_000 else{throw bad}
             let offset=try sink.offset()
+            guard offset<=UInt64(DownloadBudget.maximumTransferBytes)-UInt64(payload.count) else{throw DownloadBudget.Failure.tooLarge}
             try sink.write(contentsOf:payload)
             samples.append(Sample(offset:offset,size:UInt32(payload.count),pts:pts,dts:dts,sync:sync))
         }
@@ -53,6 +54,7 @@ enum TransportMux {
             }
             var zeros=0
             for i in body.indices {
+                if i & 0x3ffff == 0 {try Task.checkCancellation()}
                 let byte=body[i]
                 if byte==0 {zeros+=1;continue}
                 if byte==1 && zeros>=2 {
@@ -69,6 +71,7 @@ enum TransportMux {
             bytes+=box
             var start=0,number=0
             while start+7<=bytes.count {
+                if number & 1023 == 0 {try Task.checkCancellation()}
                 guard bytes[start]==0xff,bytes[start+1]&0xf6==0xf0 else{throw bad}
                 let size=Int(bytes[start+3]&3)*2048+Int(bytes[start+4])*8+Int(bytes[start+5]>>5)
                 let header=bytes[start+1]&1==1 ? 7:9
@@ -164,7 +167,7 @@ enum TransportMux {
             if let previous=counters[pid],!begin,((previous+1)&15) != counter {throw bad}
             counters[pid]=counter
             if begin {try flush(pid);buffers[pid]=[]}
-            guard let count=buffers[pid]?.count,count<64*1024*1024 else{throw bad}
+            guard let count=buffers[pid]?.count,count<=64*1024*1024-(end-start) else{throw bad}
             buffers[pid]?.append(contentsOf:b[start..<end])
         }
     }
@@ -267,9 +270,10 @@ enum TransportMux {
         return box("avc1",common,zeros(16),short(w),short(h),be32(72<<16),be32(72<<16),
                    zeros(4),short(1),zeros(32),short(24),short(65535),box("avcC",avcc))
     }
-    private static func runBox(_ name:String,values:[Int],version:Int=0)->Data {
+    private static func runBox(_ name:String,values:[Int],version:Int=0)throws->Data {
         var entries=Data(),last=0,count=0
-        for v in values {
+        for (i,v) in values.enumerated() {
+            if i & 8191 == 0 {try Task.checkCancellation()}
             if count>0 && v != last {entries+=be32(count);entries+=be32(last);count=0}
             count+=1;last=v
         }
@@ -288,6 +292,7 @@ enum TransportMux {
         sizes.reserveCapacity(t.samples.count*4);offsets.reserveCapacity(t.samples.count*8)
         var previous=3003
         for (i,s) in t.samples.enumerated() {
+            if i & 8191 == 0 {try Task.checkCancellation()}
             sizes+=big(s.size);offsets+=big(s.offset)
             if t.audio {continue}
             if s.sync {keys+=be32(i+1)}
@@ -320,8 +325,8 @@ enum TransportMux {
         let mh=t.audio ? box("smhd",zeros(8)):box("vmhd",be32(1),zeros(8))
         let dinf=box("dinf",box("dref",zeros(4),be32(1),box("url ",be32(1))))
         let stsd=try box("stsd",zeros(4),be32(1),format(t,w:w,h:h))
-        let stts=t.audio ? box("stts",zeros(4),be32(1),be32(count),be32(1024)):runBox("stts",values:durations)
-        let ctts=t.audio || shifts.allSatisfy{$0==0} ? Data():runBox("ctts",values:shifts,version:shifts.contains(where:{$0<0}) ? 1:0)
+        let stts=t.audio ? box("stts",zeros(4),be32(1),be32(count),be32(1024)):try runBox("stts",values:durations)
+        let ctts=t.audio || shifts.allSatisfy{$0==0} ? Data():try runBox("ctts",values:shifts,version:shifts.contains(where:{$0<0}) ? 1:0)
         let stss=t.audio ? Data():box("stss",zeros(4),be32(keys.count/4),keys)
         let stsc=box("stsc",zeros(4),be32(1),be32(1),be32(1),be32(1))
         let stsz=box("stsz",zeros(8),be32(count),sizes)
@@ -331,10 +336,15 @@ enum TransportMux {
         return (box("trak",tkhd,edts,mdia),duration+delay)
     }
     static func remux(_ input:URL,to output:URL,audioOnly:Bool=false)throws {
+        try Task.checkCancellation()
         let fm=FileManager.default
+        var remaining=try StreamOutput.length(input)
+        guard remaining<=DownloadBudget.maximumTransferBytes else{throw DownloadBudget.Failure.tooLarge}
+        guard remaining%188==0 else{throw StreamIssue.malformed}
+        guard DownloadBudget.permitsWrite(remaining,at:input) else{throw DownloadBudget.Failure.space}
         let file=try FileHandle(forReadingFrom:input)
         defer {try? file.close()}
-        guard !fm.fileExists(atPath:output.path),fm.createFile(atPath:output.path,contents:nil) else{throw bad}
+        try Data().write(to:output,options:.withoutOverwriting)
         var success=false
         defer{if !success {try? fm.removeItem(at:output)}}
         let sink=try FileHandle(forWritingTo:output)
@@ -344,8 +354,15 @@ enum TransportMux {
         let begin=try sink.offset()
         try sink.write(contentsOf:be32(1)+ascii("mdat")+zeros(8))
         var tail=Data()
-        while let block=try file.read(upToCount:188*2048),!block.isEmpty {
+        var checked=remaining
+        while remaining>0 {
             try Task.checkCancellation()
+            if checked-remaining>=8*1024*1024 {
+                guard DownloadBudget.permitsWrite(remaining,at:input) else{throw DownloadBudget.Failure.space}
+                checked=remaining
+            }
+            guard let block=try file.read(upToCount:Int(min(remaining,188*2048))),!block.isEmpty else{throw StreamIssue.malformed}
+            remaining-=Int64(block.count)
             var bytes=tail
             bytes+=block
             let bound=bytes.count-bytes.count%188
@@ -355,7 +372,7 @@ enum TransportMux {
             }
             tail=Data(bytes.dropFirst(bound))
         }
-        guard tail.isEmpty else{throw bad}
+        guard tail.isEmpty,try file.read(upToCount:1)?.isEmpty != false else{throw StreamIssue.malformed}
         for key in Array(demux.buffers.keys){try demux.flush(key)}
         guard demux.audio.audioTail.isEmpty else{throw bad}
         if !audioOnly && (demux.video.samples.first?.sync != true || demux.video.sps.isEmpty){throw bad}
@@ -372,8 +389,13 @@ enum TransportMux {
             contents.append(atom);duration=max(duration,len)
         }
         let header=box("mvhd",zeros(12),be32(1000),be32(duration),be32(65536),short(256),zeros(10),matrix,zeros(24),be32(3))
+        try Task.checkCancellation()
+        let footer=Int64(8+header.count+contents.count)
+        guard Int64(dataEnd)<=DownloadBudget.maximumTransferBytes-footer else{throw DownloadBudget.Failure.tooLarge}
+        guard DownloadBudget.permitsWrite(footer,at:output) else{throw DownloadBudget.Failure.space}
         try sink.write(contentsOf:box("moov",header,contents))
         try sink.synchronize()
+        try sink.close()
         success=true
     }
 }

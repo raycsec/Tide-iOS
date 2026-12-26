@@ -10,18 +10,43 @@ actor RecordCoverStore {
     }
     private var work=[Key:Task<UIImage?,Never>]()
     private var epoch=UUID()
-    private let memory=NSCache<NSUUID,UIImage>()
-    init(){memory.totalCostLimit=18*1024*1024}
+    private let memory=NSCache<NSString,UIImage>()
+    private var addedBytes=0
+    private var addedCount=0
+    private var trimming=false
+    init(){memory.totalCostLimit=18*1024*1024;memory.countLimit=128}
     func purge(){epoch=UUID();work.values.forEach{$0.cancel()};work.removeAll();memory.removeAllObjects()}
-    private func remember(_ image:UIImage,id:UUID){
-        memory.setObject(image,forKey:id as NSUUID,cost:Int(image.size.width*image.size.height*4))
+    private func remember(_ image:UIImage,key:NSString){
+        let cost=image.cgImage.map{$0.bytesPerRow*$0.height} ?? Int(image.size.width*image.size.height*image.scale*image.scale*4)
+        if cost<=memory.totalCostLimit {memory.setObject(image,forKey:key,cost:cost)}
+    }
+    // Commit on this actor so purge() fences off all previous writers. Check
+    // the disk budget during long sessions as well as on the next launch.
+    private func store(_ data:Data,for item:Transfer,ticket:UUID) {
+        guard ticket==epoch,!Task.isCancelled,!data.isEmpty,data.count<=1024*1024,
+              StorageMaintenance.directory(Space.root),StorageMaintenance.directory(item.folder) else{return}
+        do {try data.write(to:item.file("thumbnail.png"),options:.atomic)} catch {return}
+        addedBytes+=data.count
+        addedCount+=1
+        scheduleTrim()
+    }
+    private func scheduleTrim() {
+        guard !trimming,addedBytes>=1024*1024 || addedCount>=32 else{return}
+        addedCount=0;addedBytes=0;trimming=true
+        Task {
+            await Task.detached(priority:.utility) {StorageMaintenance.trimThumbnails(in:Space.root,all:false)}.value
+            trimming=false
+            scheduleTrim()
+        }
     }
     func image(for item:Transfer) async ->UIImage? {
         // Album covers use AlbumPreview's versioned cache after a fresh
         // access check. A deleted or newly restricted asset must not survive
         // in the unversioned download thumbnail cache.
         let album=item.saved && item.phase == .finished
-        if !album,let image=memory.object(forKey:item.id as NSUUID){return image}
+        let cacheKey:NSString? = !album && item.phase == .finished
+            ? (item.id.uuidString+item.generation.uuidString) as NSString : nil
+        if let cacheKey,let image=memory.object(forKey:cacheKey){return image}
         let key=Key(id:item.id,generation:item.generation,completed:item.phase == .finished)
         if let current=work[key] {return await current.value}
         let ticket=epoch
@@ -39,19 +64,21 @@ actor RecordCoverStore {
                 if let image=await still(item.primary){return image}
                 if item.asset.kind == .live,let image=await still(item.resultURL){return image}
             }
-            if let saved=await still(disk){return saved}
+            if let stamp=StorageMaintenance.Stamp(disk),stamp.bytes<=1024*1024,let saved=await still(disk){return saved}
             let videos=item.asset.kind == .video ? [item.resultURL,item.primary] : item.asset.kind == .live ? [item.secondary]:[]
             let available=videos.first{fm.fileExists(atPath:$0.path)}
-            if let poster=item.asset.preview {
-                if let cached=await ImagePipeline.shared.cached(poster,pixels:640) {return cached}
-                if available==nil,let img=await ImagePipeline.shared.load(poster,site:item.site,pixels:280) {return img}
+            let poster=item.asset.preview
+            if let poster,let cached=await ImagePipeline.shared.existingPreview([poster],site:item.site) {
+                return cached
             }
             if let url=available {
                 if let image=await PreviewPoster.frame(url,pixels:300), !Task.isCancelled {
-                    if fm.fileExists(atPath:item.folder.path) {try? image.pngData()?.write(to:disk,options:.atomic)}
+                    if let data=image.pngData() {await self.store(data,for:item,ticket:ticket)}
                     return image
                 }
-                if let remote=item.asset.preview {return await ImagePipeline.shared.load(remote,site:item.site,pixels:280)}
+            }
+            if let poster,!item.asset.urls.contains(poster),item.asset.photoSource != poster {
+                return await ImagePipeline.shared.load(poster,site:item.site,pixels:280)
             }
             return nil
         }
@@ -59,7 +86,7 @@ actor RecordCoverStore {
         let result=await task.value
         guard epoch==ticket else{return nil}
         work[key]=nil
-        if !album,let image=result,item.phase == .finished {remember(image,id:item.id)}
+        if let cacheKey,let image=result {remember(image,key:cacheKey)}
         return result
     }
 }

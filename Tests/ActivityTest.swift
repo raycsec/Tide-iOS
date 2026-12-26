@@ -54,7 +54,10 @@ enum ActivityTest {
         var local = ActivityTotals()
         local.include(.complete, album: true, savedToPhotos: false)
         let localResult = local.snapshot(at: now, minutes: 1)
-        precondition(localResult.detail == tr("已下载，未存入相册"))
+        precondition(localResult.resultTitle == tr("未能存入相册"))
+        precondition(localResult.detail == tr("已保存在下载中"))
+        precondition(localResult.resultAction == tr("在下载中重新存入相册"))
+        precondition(localResult.compact != tr("完成"))
         var uncertain = ActivityTotals()
         uncertain.include(.running, progress: .nan, received: .max)
         uncertain.include(.running, progress: .infinity, received: .max)
@@ -76,8 +79,11 @@ enum ActivityTest {
         let last = many.snapshot(at: now, minutes: 60)
         precondition(last.total == 10001 && last.completed == 10000 && last.phase == .running && last.percent < 100)
         try checkCurrentFile(now: now)
+        try checkReadouts(now: now)
+        checkOutcomes(now: now)
         print("PASS: Live Activity phases, retention, Photos fallback, large batch, payload and legacy decoding")
         print("PASS: current file vs. batch progress, unknown sizes, bounded thumbnail and display strings")
+        print("PASS: connection, retry, verified totals, accessible counters, private routes and actionable results")
     }
 
     private static func checkCurrentFile(now: Date) throws {
@@ -101,7 +107,14 @@ enum ActivityTest {
         batch.current = current(0.375)
         precondition(batch.percent == 79 && batch.completed == 2 && batch.total == 3)
         precondition(batch.current?.percent == 37 && batch.current?.received == 375_000)
+        for percent in 0..<100 {
+            var integer = batch
+            integer.progress = Double(percent) / 100
+            precondition(integer.percent == percent && current(integer.progress).percent == percent)
+        }
         precondition(batch.current?.media == .photo && batch.media == .mixed && batch.received == 3_375_000)
+        precondition(batch.spokenValue.contains("79%") && batch.spokenValue.contains("37%"))
+        precondition(batch.spokenValue.contains(batch.doneCount) && !batch.spokenValue.contains(filename))
 
         precondition(batch.mediaSymbol == "photo" && batch.compact == "79%")
         let picture = Data(repeating: 0, count: State.thumbnailLimit)
@@ -150,5 +163,93 @@ enum ActivityTest {
         let messy = current(0.5, name: "月光\r\n影集\u{0} 🤿" + String(repeating: "\u{0300}", count: 8000))
         precondition(!messy.name.isEmpty && messy.name.utf8.count < 300)
         precondition(messy.name.rangeOfCharacter(from: .controlCharacters) == nil)
+    }
+
+    private static func checkReadouts(now: Date) throws {
+        typealias Attributes = TransferAttributes
+        typealias File = Attributes.Current
+        let item = UUID(), group = UUID()
+        let attrs = Attributes(title: "山海.mp4", batchID: group)
+        var totals = ActivityTotals()
+        totals.include(.running, message: "https://media.invalid/signed?token=private", kind: .video)
+        var state = totals.snapshot(at: now, minutes: nil)
+        precondition(!state.detail.contains("private"))
+        for step in [File.Step.queued, .connecting, .retry] {
+            state.current = File(id: item, name: attrs.title, index: 1, media: .video,
+                                 progress: nil, received: nil, stage: step.compact, step: step)
+            precondition(!state.hasAmount && !state.showsBytes && state.fraction == nil)
+            precondition(state.compact == step.compact && state.compact != "0%")
+            precondition(state.spokenLabel == step.compact && state.spokenValue.isEmpty)
+        }
+
+        func file(_ progress: Double?, _ received: Int64, _ expected: Int64?) -> File {
+            File(id: item, name: attrs.title, index: 1, media: .video, progress: progress,
+                 received: received, stage: tr("正在下载"), expected: expected, step: .receiving)
+        }
+        state.received = 900_000
+        state.current = file(nil, 900_000, nil)
+        state.progress = 0.55 // A completed track cannot determine the length of its sibling.
+        precondition(state.current?.unknownSize == true && state.showsBytes && state.fraction == nil)
+        precondition(state.compact == state.current?.byteLabel && state.spokenValue.contains(tr("大小未知")))
+        precondition(file(0.45, 900_000, -1).expected == nil)
+        precondition(file(0.45, 900_000, 899_999).expectedLabel == nil)
+        state.current = file(0.45, 900_000, 2_000_000)
+        state.progress = 0.45
+        precondition(!state.showsBytes && state.compact == "45%" && state.current?.expectedLabel != nil)
+        precondition(state.spokenValue.contains(tr("文件大小")) && state.spokenValue.contains("45%"))
+        precondition(state.spokenValue.contains(state.current!.byteLabel!) && state.spokenValue.contains(state.current!.expectedLabel!))
+        precondition(state.current?.unknownSize == false)
+        let payload = try JSONEncoder().encode(state)
+        let decoded = try JSONDecoder().decode(Attributes.ContentState.self, from: payload)
+        precondition(decoded == state && decoded.current?.expected == 2_000_000)
+        var old = try JSONSerialization.jsonObject(with: payload) as! [String: Any]
+        var oldFile = old["current"] as! [String: Any]
+        oldFile["expected"] = nil
+        oldFile["step"] = nil
+        old["current"] = oldFile
+        let legacy = try JSONDecoder().decode(Attributes.ContentState.self, from: JSONSerialization.data(withJSONObject: old))
+        precondition(legacy.current?.expected == nil && legacy.current?.step == nil && legacy.current?.id == item)
+
+        let route = attrs.downloadURL(for: state)?.absoluteString
+        precondition(route == "tide://downloads?transfer=\(item.uuidString)&activity=\(group.uuidString)")
+        state.ended = true
+        precondition(attrs.downloadURL(for: state)?.absoluteString == "tide://downloads?activity=\(group.uuidString)")
+        precondition(Attributes(title: "ignored").downloadURL(for: state)?.absoluteString == "tide://downloads")
+        for suffix in ["https://cdn.invalid/p", "//cdn.invalid", "xhslink.com/o/a", "cdn.example.org/p?key",
+                       "https%3A%2F%2Fcdn.invalid", "file:///private/p", "name@example.org", "Authorization: Bearer key",
+                       "access_token = key", "tOkEn:key", "SESSIONID=value", "cookie: hello"] {
+            precondition(Attributes.short("山海.mp4 " + suffix) == "山海.mp4", suffix)
+        }
+        precondition(Attributes.short("\n海风\t03.MOV") == "海风 03.MOV")
+    }
+
+    private static func checkOutcomes(now: Date) {
+        var selected = ActivityTotals()
+        for _ in 0..<3 { selected.include(.complete, album: true, savedToPhotos: true, kind: .photo) }
+        let done = selected.snapshot(at: now, minutes: 1)
+        precondition(done.selection == MediaText.photos(3) && done.resultTitle == tr("下载完成"))
+        precondition(done.detail == fmt("已存入相册 %ld 项", 3) && done.resultAction == nil)
+        selected.include(.failed, kind: .video, issueCode: 404)
+        selected.include(.complete, album: true, kind: .live)
+        let mixed = selected.snapshot(at: now, minutes: 1)
+        precondition(mixed.phase == .partial && mixed.warning && mixed.failed == 1 && mixed.completed == 4)
+        precondition(mixed.detail.components(separatedBy: fmt("%ld 项未存入相册", 1)).count == 2)
+        precondition(mixed.resultAction == tr("在下载中重试失败项"))
+        precondition(mixed.selection == MediaText.summary(photos: 3, live: 1, videos: 1))
+
+        for (code, label) in [(401, "需要登录"), (403, "服务器拒绝访问"), (410, "资源不存在或已过期"),
+                              (429, "请求过于频繁"), (503, "服务器暂时不可用"), (-1001, "连接超时"),
+                              (-1009, "网络未连接"), (-1103, "文件超过大小上限"), (-3003, "写入失败，请检查剩余空间。"),
+                              (URLError.Code.cannotDecodeContentData.rawValue, "文件返回不完整。")] {
+            var failed = ActivityTotals()
+            failed.include(.failed, message: "private.example.org/path", issueCode: code)
+            let result = failed.snapshot(at: now, minutes: 1)
+            precondition(result.resultTitle == tr("下载失败") && result.detail == tr(label))
+            precondition(result.resultAction != nil && result.resultAction != result.detail)
+        }
+        var generic = ActivityTotals()
+        generic.include(.failed, message: "sensitive text")
+        let failure = generic.snapshot(at: now, minutes: nil)
+        precondition(failure.detail == tr("轻点查看下载") && failure.resultAction == nil)
     }
 }

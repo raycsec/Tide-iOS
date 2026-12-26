@@ -3,54 +3,47 @@ import Foundation
 /// Use an allowlist of error labels. NSError text may include signed URLs,
 /// local paths or account details, so it must not be stored in task history.
 enum TransferIssue {
-    static func network(_ error:Error)->String {
-        let key:String
-        switch (error as? URLError)?.code {
-        case .timedOut:key="连接超时"
-        case .networkConnectionLost:key="网络连接中断"
-        case .notConnectedToInternet:key="网络未连接"
-        case .cannotConnectToHost:key="无法连接服务器"
-        case .cannotFindHost,.dnsLookupFailed:key="域名解析失败"
-        case .dataNotAllowed,.internationalRoamingOff:key="当前网络受限"
-        case .cancelled:key="系统已取消传输"
-        case .backgroundSessionWasDisconnected:key="后台会话已断开"
-        case .backgroundSessionInUseByAnotherProcess:key="后台会话正被使用"
-        case .userAuthenticationRequired:key="需要登录"
-        case .secureConnectionFailed,.serverCertificateUntrusted,.serverCertificateHasBadDate,
-             .serverCertificateHasUnknownRoot,.serverCertificateNotYetValid:key="安全连接失败"
-        case .cannotWriteToFile,.cannotCreateFile,.cannotMoveFile:key="无法写入文件"
-        case .badServerResponse,.cannotParseResponse:key="服务器响应异常"
-        default:key="网络异常"
-        }
-        return tr(key)+" · "+String((error as NSError).code)
+    static func network(_ error: Error) -> String {
+        let label = TransferIssueLabel.network((error as? URLError)?.code)
+        return label + " · " + String((error as NSError).code)
     }
-    static func http(_ status:Int)->String {
-        let key:String
-        switch status {
-        case 401:key="需要登录"
-        case 403:key="服务器拒绝访问"
-        case 404,410:key="资源不存在或已过期"
-        case 408,504:key="连接超时"
-        case 412,416:key="分段信息已失效"
-        case 429:key="请求过于频繁"
-        case 500...599:key="服务器暂时不可用"
-        case 200...299:key="返回内容不是媒体"
-        default:key="服务器响应异常"
-        }
-        return status>0 ? "HTTP \(status) · "+tr(key):tr(key)
+
+    static func http(_ status: Int) -> String {
+        let label = TransferIssueLabel.http(status)
+        return status > 0 ? "HTTP \(status) · " + label : label
     }
 }
 
 extension Transfer {
     var elapsedMS:Int? {Int(exactly:max(0,(-created.timeIntervalSinceNow*1000).rounded()))}
     var lengthUnknown:Bool {primaryUnknown==true || secondaryUnknown==true}
-    var primaryBytes:Int64 {max(0,(receivedBytes ?? 0)-(secondaryBytes ?? 0))}
+    var primaryBytes:Int64 {max(0,max(0,receivedBytes ?? 0)-max(0,secondaryBytes ?? 0))}
+
+    /// Transfer.progress weights the tracks and reserves time for merging.
+    /// When both lengths are verified, every display uses the actual byte
+    /// fraction. Keep the final percent until the result is safely committed.
+    var visibleProgress: Double? {
+        if phase == .finished { return 1 }
+        guard progress.isFinite, !lengthUnknown || phase == .processing else { return nil }
+        if progress > 1 { return 0.99 }
+        if !lengthUnknown, let total = expectedBytes, let bytes = receivedBytes, bytes > 0 {
+            guard bytes <= total else { return nil }
+            return min(0.99, Double(bytes) / Double(total))
+        }
+        // Receiving one track tells us nothing about the eventual size
+        // of its sibling. Do not promote the track weighting to a percent.
+        if phase != .processing, dual, expectedBytes == nil,
+           primaryTotalBytes != nil || secondaryTotalBytes != nil || plan != nil { return nil }
+        return progress > 0 ? min(0.99, progress) : nil
+    }
 
     /// Counts are absolute per logical track, never the sum of delegate deltas.
     /// Retrying a track replaces its old partial count but keeps its sibling.
     mutating func recordBytes(_ bytes:Int64,secondary:Bool,unknown:Bool=false) {
         let value=max(0,bytes)
-        let other=secondary ? primaryBytes:(secondaryBytes ?? 0)
+        let other=secondary ? primaryBytes:max(0,secondaryBytes ?? 0)
+        if secondary && (value==0 || unknown) {secondaryTotalBytes=nil}
+        if !secondary && (value==0 || unknown) {primaryTotalBytes=nil}
         if secondary {
             secondaryBytes=value>0 ? value:nil
             secondaryUnknown=unknown && value>0
@@ -62,16 +55,20 @@ extension Transfer {
 
     mutating func observe(bytes:Int64,expected:Int64,part:Int?,partner:Bool) {
         guard bytes>0 else{return}
-        if let index=part,var state=plan,state.pieces.indices.contains(index){
+        if let index=part,var state=plan,state.pieces.indices.contains(index),state.total>0{
             state.pieces[index].bytes=min(state.pieces[index].count,bytes)
             plan=state
-            let total=state.pieces.reduce(Int64(0)){$0+$1.bytes}
+            let total=state.pieces.reduce(Int64(0)){$0+min(state.total-$0,max(0,$1.bytes))}
+            primaryTotalBytes=state.total
             recordBytes(total,secondary:false)
             progress=Double(total)/Double(state.total)*(dual ? 0.55:0.95)+companionProgress
             return
         }
-        recordBytes(bytes,secondary:partner || isSecond,unknown:expected<=0)
-        guard expected>0 else{return}
+        let known=expected>=bytes
+        recordBytes(bytes,secondary:partner || isSecond,unknown:!known)
+        guard known else{return}
+        if partner || isSecond {secondaryTotalBytes=expected}
+        else {primaryTotalBytes=expected}
         let f=min(1,Double(bytes)/Double(expected))
         if partner {
             let primary=max(0,progress-companionProgress)
@@ -102,7 +99,9 @@ extension Transfers {
                   !type.contains("json"),!type.contains("mpegurl") else{return}
             if source.plan==nil || partner {
                 // A probe's Content-Length describes its slice, not the movie.
-                if response.statusCode==206 {length=SizeHeader.partial(response)?.total ?? -1}
+                let encoding=response.value(forHTTPHeaderField:"Content-Encoding")?.lowercased()
+                if encoding != nil && encoding != "identity" {length = -1}
+                else if response.statusCode==206 {length=SizeHeader.partial(response)?.total ?? -1}
                 else if length<=0 {length=SizeHeader.length(response) ?? -1}
             }
         }else if index != nil && source.plan==nil {length = -1}
@@ -115,7 +114,7 @@ extension Transfers {
     func reconcileStalled(){
         let now=Date()
         let candidates=rows.filter{
-            ($0.phase == .running || $0.phase == .waiting) &&
+            !$0.pendingAdmission && ($0.phase == .running || $0.phase == .waiting) &&
             ($0.session==Space.own || callbacks[$0.session] != nil) &&
             now.timeIntervalSince($0.lastProgressAt ?? $0.created)>=8
         }
@@ -130,6 +129,7 @@ extension Transfers {
                     for case let task as URLSessionDownloadTask in tasks {
                         guard let item=self.row(task,in:channel),ids.contains(item.id) else{continue}
                         let sample=TransferRecovery.Sample(task)
+                        if sample.received>0,!self.enforceBudget(item,task:task,written:sample.received,expected:sample.expected) {continue}
                         if sample.received>0,let owner=TransferRecovery.owners([item])[task.taskIdentifier] {
                             sample.record(item,owner:owner,taskID:task.taskIdentifier,pass:0,
                                           started:started,baseline:RequestTrace.now)

@@ -43,28 +43,93 @@ struct StreamSlice:Codable,Hashable,Sendable {
     var protection:Protection?=nil
     var isInit=false
 }
+
+/// Bound expansion as well as input. A short DASH repeat or a short HLS
+/// relative URL can otherwise produce millions of requests and file names.
+enum StreamLimits {
+    static let slices=32_768
+    static let variants=512
+    static let urlBytes=12*1024*1024
+    static let documentBytes=6*1024*1024
+    static let planBytes=24*1024*1024
+
+    struct Budget {
+        private(set) var remaining=StreamLimits.slices
+        private var available=StreamLimits.urlBytes
+        private(set) var declared:Int64=0
+        mutating func add(_ slice:StreamSlice)throws {
+            try Task.checkCancellation()
+            let n=slice.url.absoluteString.utf8.count
+            let k=slice.protection?.locator.absoluteString.utf8.count ?? 0
+            guard remaining>0,n<=8192,k<=8192,n+k<=available else{throw StreamIssue.tooLarge}
+            if let r=slice.range {
+                guard StreamSlice.Interval(r.offset,r.count) != nil else{throw StreamIssue.invalid}
+                guard r.count<=Int64.max-declared else{throw StreamIssue.tooLarge}
+                declared+=r.count
+            }
+            available-=n+k
+            remaining-=1
+        }
+    }
+}
+
 struct StreamPlan:Codable,Sendable {
     var video:[StreamSlice]
     var sound:[StreamSlice]=[]
     var count:Int {video.count+sound.count}
     subscript(_ i:Int)->StreamSlice {i<video.count ? video[i]:sound[i-video.count]}
+    init(video:[StreamSlice],sound:[StreamSlice]=[]){self.video=video;self.sound=sound}
+    init(from decoder:Decoder)throws {
+        let contents=try decoder.container(keyedBy:CodingKeys.self)
+        func read(_ key:CodingKeys,limit:Int)throws->[StreamSlice] {
+            var values=try contents.nestedUnkeyedContainer(forKey:key)
+            guard (values.count ?? 0)<=limit else{throw StreamIssue.tooLarge}
+            var result=[StreamSlice]()
+            while !values.isAtEnd {
+                guard result.count<limit else{throw StreamIssue.tooLarge}
+                try Task.checkCancellation()
+                result.append(try values.decode(StreamSlice.self))
+            }
+            return result
+        }
+        video=try read(.video,limit:StreamLimits.slices)
+        sound=try read(.sound,limit:StreamLimits.slices-video.count)
+    }
     func validated()throws->Self {
-        guard !video.isEmpty else{throw StreamIssue.invalid}
-        var total=0
+        guard count<=StreamLimits.slices else{throw StreamIssue.tooLarge}
+        guard video.last?.isInit==false,sound.isEmpty || sound.last?.isInit==false else{throw StreamIssue.invalid}
+        var budget=StreamLimits.Budget()
+        var whole=Set<URL>(),ranges=[URL:[StreamSlice.Interval]]()
         for index in 0..<count {
             let slice=self[index]
-            total+=slice.url.absoluteString.utf8.count+(slice.protection?.locator.absoluteString.utf8.count ?? 0)
-            guard total<=12*1024*1024 else{throw StreamIssue.tooLarge}
+            try budget.add(slice)
             guard WebLink.isPublic(slice.url) else{throw StreamIssue.invalid}
             if let p=slice.protection {guard WebLink.isPublic(p.locator),p.iv.count==16 else{throw StreamIssue.invalid}}
-            if let r=slice.range {guard StreamSlice.Interval(r.offset,r.count) != nil else{throw StreamIssue.invalid}}
+            if slice.isInit && index != 0 && index != video.count {throw StreamIssue.invalid}
+            // Two independently joined tracks can require the same init box.
+            if index==video.count,slice.isInit,slice==video.first {continue}
+            // Distinct tracks may interleave ranges of the same source file.
+            // Check intervals without changing their original playback order.
+            if let r=slice.range {
+                guard !whole.contains(slice.url) else{throw StreamIssue.invalid}
+                ranges[slice.url,default:[]].append(r)
+            }else{
+                guard ranges[slice.url]==nil,whole.insert(slice.url).inserted else{throw StreamIssue.invalid}
+            }
+        }
+        for parts in ranges.values where parts.count>1 {
+            var end:Int64 = -1
+            for r in parts.sorted(by:{$0.offset<$1.offset}) {
+                guard r.offset>end else{throw StreamIssue.invalid}
+                end=r.last
+            }
         }
         return self
     }
 }
 
 enum HLS {
-    private static let pattern=try! NSRegularExpression(pattern:#"(?i)([A-Z0-9-]+)\s*=\s*("[^"]*"|[^,\n\r]+)"#)
+    private static let pattern=try! NSRegularExpression(pattern:#"(?i)(?:^|[:,])\s*([A-Z0-9-]+)\s*=\s*("[^"]*"|[^,\n\r]+)"#)
     static func fields(_ s:String)->[String:String] {
         var map=[String:String]()
         let text=s as NSString
@@ -76,8 +141,18 @@ enum HLS {
         return map
     }
     static func lines(_ text:String)throws->[String] {
-        let rows=text.trimmingCharacters(in:CharacterSet(charactersIn:"\u{feff} \t\r\n"))
-            .split(whereSeparator:\.isNewline).map{$0.trimmingCharacters(in:.whitespaces)}.filter{!$0.isEmpty}
+        try Task.checkCancellation()
+        guard text.utf8.count<=StreamLimits.documentBytes else{throw StreamIssue.tooLarge}
+        let cap=StreamLimits.slices*6
+        let lines=text.trimmingCharacters(in:CharacterSet(charactersIn:"\u{feff} \t\r\n"))
+            .split(maxSplits:cap,whereSeparator:\.isNewline)
+        guard lines.count<=cap else{throw StreamIssue.tooLarge}
+        var rows=[String]()
+        for line in lines {
+            guard line.utf8.count<=16_384 else{throw StreamIssue.tooLarge}
+            let row=line.trimmingCharacters(in:.whitespaces)
+            if !row.isEmpty {rows.append(row)}
+        }
         guard rows.first=="#EXTM3U" else{throw StreamIssue.invalid}
         return rows
     }
@@ -105,6 +180,7 @@ enum HLS {
                 if f["TYPE"]=="AUDIO",let id=f["GROUP-ID"],let u=WebLink.target(f["URI"],at:page.url),
                    sounds[id]==nil || f["DEFAULT"]=="YES" {
                     sounds[id]=u
+                    guard sounds.count<=StreamLimits.variants else{throw StreamIssue.tooLarge}
                 }
             }
         }
@@ -113,6 +189,7 @@ enum HLS {
             guard !line.hasPrefix("#"),let f=pending else{continue}
             pending=nil
             guard let u=WebLink.target(line,at:page.url),seen.insert(u).inserted,u != page.url else{continue}
+            guard seen.count<=StreamLimits.variants else{throw StreamIssue.tooLarge}
             let codec=f["CODECS"] ?? ""
             let meta:Object=["codecs":codec,"fps":f["FRAME-RATE"] ?? ""]
             if f["RESOLUTION"]==nil && meta.encoding==nil && codec.lowercased().hasPrefix("mp4a"){continue}
@@ -169,6 +246,7 @@ enum HLS {
         guard rows.contains("#EXT-X-ENDLIST") else{throw StreamIssue.live}
         var seq:UInt64=0,locator:URL?,iv:Data?,pendingRange:String?
         var slices=[StreamSlice]()
+        var budget=StreamLimits.Budget()
         var map:StreamSlice?
         for line in rows {
             if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
@@ -182,26 +260,28 @@ enum HLS {
                       let url=WebLink.target(raw,at:page.url) else{throw StreamIssue.missingKey}
                 locator=url;iv=try f["IV"].map(explicitIV)
             } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
+                guard pendingRange==nil else{throw StreamIssue.invalid}
                 pendingRange=String(line.dropFirst("#EXT-X-BYTERANGE:".count))
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 let f=fields(line)
-                guard let u=WebLink.target(f["URI"],at:page.url) else{throw StreamIssue.invalid}
+                guard let u=WebLink.target(f["URI"],at:page.url),u != page.url else{throw StreamIssue.invalid}
                 var initPart=StreamSlice(url:u,range:try interval(f["BYTERANGE"],for:u,previous:map),isInit:true)
                 if let locator {
                     guard let iv else{throw StreamIssue.invalid}
                     initPart.protection = .init(locator:locator,iv:iv)
                 }
                 if let map, map != initPart {throw StreamIssue.conversion}
-                if map==nil {slices.append(initPart);map=initPart}
+                if map==nil {try budget.add(initPart);slices.append(initPart);map=initPart}
             } else if line=="#EXT-X-GAP" || line.hasPrefix("#EXT-X-SKIP:") || line=="#EXT-X-I-FRAMES-ONLY" {
                 throw StreamIssue.invalid
             } else if !line.hasPrefix("#") {
-                guard let url=WebLink.target(line,at:page.url),seq<UInt64.max else{throw StreamIssue.invalid}
+                guard let url=WebLink.target(line,at:page.url),url != page.url,seq<UInt64.max else{throw StreamIssue.invalid}
                 let range=try interval(pendingRange,for:url,previous:slices.last)
                 let key=locator.map{StreamSlice.Protection(locator:$0,iv:iv ?? sequenceIV(seq))}
-                slices.append(StreamSlice(url:url,range:range,protection:key))
+                let slice=StreamSlice(url:url,range:range,protection:key)
+                try budget.add(slice)
+                slices.append(slice)
                 seq+=1;pendingRange=nil
-                try Task.checkCancellation()
             }
         }
         guard slices.contains(where:{!$0.isInit}),pendingRange==nil else{throw StreamIssue.invalid}

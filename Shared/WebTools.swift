@@ -198,6 +198,7 @@ struct ClipSelection {
 struct WebMovies:View {
     let groups:[ClipGroup]
     let source:URL
+    var site: Site = .web
     let history:Bool
     @Binding var selection:ClipSelection
     let play:(Resource)->Void
@@ -225,7 +226,7 @@ struct WebMovies:View {
                         HStack{
                             VStack(alignment:.leading,spacing:5){
                                 Text(item.quality).font(.body.weight(.medium))
-                                if item.stream==nil {FileSizeText(sources:item.fileComponents,site:.web).font(.caption).foregroundStyle(.secondary)}
+                                if item.stream==nil {FileSizeText(sources:item.fileComponents,site:site).font(.caption).foregroundStyle(.secondary)}
                             }
                             Spacer()
                             if selection.choice(group)?.id==item.id {Image(systemName:"checkmark").foregroundStyle(Color.tide)}
@@ -244,7 +245,7 @@ struct WebMovies:View {
                 Button{play(video)}label:{
                     ZStack{
                         Color.well
-                        MediaThumbnail(source:PreviewSource(video,site:.web,source:source),postCover:index == 0)
+                        MediaThumbnail(source:PreviewSource(video,site:site,source:source),postCover:index == 0)
                         Image(systemName:"play.fill").foregroundStyle(.white).frame(width:36,height:36)
                             .background(.black.opacity(0.5),in:Circle())
                     }.frame(width:94,height:72).clipShape(.rect(cornerRadius:13))
@@ -252,7 +253,7 @@ struct WebMovies:View {
                 VStack(alignment:.leading,spacing:5){
                     Text(name.isEmpty ? fmt("视频 %ld",index+1):name).font(.subheadline.weight(.semibold)).lineLimit(2).truncationMode(.middle)
                     if video.stream==nil {
-                        PreviewFileSize(source:PreviewSource(video,site:.web,source:source)).font(.caption).foregroundStyle(.secondary)
+                        PreviewFileSize(source:PreviewSource(video,site:site,source:source)).font(.caption).foregroundStyle(.secondary)
                     }else{Text("分片视频").font(.caption).foregroundStyle(.secondary)}
                 }
                 Spacer(minLength:0)
@@ -279,10 +280,11 @@ struct WebMovies:View {
         .background(Color.surface,in:.rect(cornerRadius:20))
         .task(id:group.id){
             guard !history else{return}
-            let rows=group.choices.filter{$0.stream==nil && selection.facts[$0.id]==nil}
+            let rows = group.choices.prefix(8).filter { $0.stream == nil && selection.facts[$0.id] == nil }
             if !rows.isEmpty {
-                let metadata=try? await WebConcurrency.ordered(rows,workers:WebConcurrency.workers){item in
-                    (item.id,await WebMovieInfo.inspect(item))
+                let sourceSite = site
+                let metadata=try? await WebConcurrency.ordered(rows,workers:min(3, WebConcurrency.workers)){item in
+                    (item.id,await WebMovieInfo.inspect(item, site: sourceSite))
                 }
                 guard !Task.isCancelled else{return}
                 if let metadata {
@@ -292,8 +294,8 @@ struct WebMovies:View {
         }
         .task(id:video.id){
             guard !history else{return}
-            if !(await PreviewSource(video,site:.web,source:source).hasLocalMedia()) {
-                await ForegroundPlan.prepare(video,site:.web)
+            if !(await PreviewSource(video,site:site,source:source).hasLocalMedia()) {
+                await ForegroundPlan.prepare(video,site:site)
             }
         }
     }

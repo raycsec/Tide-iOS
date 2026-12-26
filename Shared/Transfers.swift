@@ -55,6 +55,8 @@ struct Transfer:Identifiable,Codable {
     var progress=0.0
     var receivedBytes:Int64?=nil
     var secondaryBytes:Int64?=nil
+    var primaryTotalBytes:Int64?=nil
+    var secondaryTotalBytes:Int64?=nil
     var primaryUnknown:Bool?=nil
     var secondaryUnknown:Bool?=nil
     var lastProgressAt:Date?=nil
@@ -70,6 +72,9 @@ struct Transfer:Identifiable,Codable {
     var traceID:UUID?=nil
     var linkBatch:String?=nil
     var linkNumber:Int?=nil
+    enum Pending:String,Codable {case start,retry,resume}
+    var pendingStart:Pending?=nil
+    var pendingAdmission:Bool {pendingStart != nil}
     var folder:URL {Space.root.appendingPathComponent(id.uuidString,isDirectory:true)}
     func file(_ s:String)->URL {folder.appendingPathComponent(s)}
     var primary:URL {
@@ -86,15 +91,66 @@ struct Transfer:Identifiable,Codable {
         var seen=Set<URL>()
         return paths.filter{FileManager.default.fileExists(atPath:$0.path) && seen.insert($0).inserted}
     }
-    func write(){
-        try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
-        try? JSONEncoder().encode(self).write(to:file("task.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+    @discardableResult
+    func write() -> Bool { writeFailure() == nil }
+
+    func writeFailure() -> DownloadBudget.Failure? {
+        guard safeRecord else{return .invalid}
+        guard StorageMaintenance.directory(Space.root) else{return .space}
+        do {
+            var data=try JSONEncoder().encode(self)
+            if data.count>DownloadBudget.maximumRecordBytes {
+                // Keep a terminal record after rejecting pathological metadata.
+                // It must not resurrect a previous active generation on disk.
+                guard !active else{return .tooLarge}
+                var summary=self
+                summary.title=String(title.unicodeScalars.prefix(256))
+                summary.message=String(message.unicodeScalars.prefix(256))
+                summary.diagnostic=nil;summary.linkBatch=nil
+                summary.source=source.flatMap{$0.absoluteString.utf8.count<=16384 ? $0:nil}
+                summary.asset.sounds=[]
+                summary.asset.urls=Self.shortList(asset.urls)
+                summary.asset.audio=Self.shortList(asset.audio)
+                summary.asset.motion=Self.shortList(asset.motion)
+                summary.asset.preview=nil;summary.asset.photoSource=nil
+                summary.asset.key=String(asset.key.unicodeScalars.prefix(256))
+                summary.asset.tag=String(asset.tag.unicodeScalars.prefix(256))
+                summary.asset.videoGroup=nil
+                data=try JSONEncoder().encode(summary)
+                guard data.count<=DownloadBudget.maximumRecordBytes else{return .tooLarge}
+            }
+            try StorageMaintenance.ensureDirectory(folder)
+            try data.write(to:file("task.json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+            return nil
+        } catch {return .space}
+    }
+    static func shortList(_ urls:[URL])->[URL] {
+        Array(urls.lazy.filter{$0.absoluteString.utf8.count<=16384}.prefix(8))
+    }
+
+    /// A same-directory rename normally works even if the volume is too full
+    /// to atomically write another JSON file. Recovery treats it as stopped.
+    func quarantineStaleRecord() {
+        guard !active,StorageMaintenance.directory(folder) else{return}
+        let prior=file("task.json"),backup=file("interrupted.json")
+        guard StorageMaintenance.Stamp(prior) != nil else{return}
+        try? StreamOutput.install(prior,at:backup)
     }
     static func readAll()->[Transfer] {
-        let dirs=(try? FileManager.default.contentsOfDirectory(at:Space.root,includingPropertiesForKeys:nil)) ?? []
-        return dirs.compactMap{u -> Transfer? in
-            guard let d=try? Data(contentsOf:u.appendingPathComponent("task.json")) else{return nil}
-            return try? JSONDecoder().decode(Transfer.self,from:d)
+        guard StorageMaintenance.directory(Space.root),
+              let dirs=try? FileManager.default.contentsOfDirectory(at:Space.root,includingPropertiesForKeys:nil) else{return []}
+        let decoder=JSONDecoder()
+        return dirs.compactMap { u -> Transfer? in
+            guard let id=UUID(uuidString:u.lastPathComponent),u.lastPathComponent==id.uuidString else{return nil}
+            let normal=StorageMaintenance.read(u.appendingPathComponent("task.json"),limit:DownloadBudget.maximumRecordBytes)
+            guard let data=normal ?? StorageMaintenance.read(u.appendingPathComponent("interrupted.json"),limit:DownloadBudget.maximumRecordBytes),
+                  var item=try? decoder.decode(Transfer.self,from:data),item.id==id,item.safeRecord else{return nil}
+            if normal==nil {
+                item.phase = .failed;item.taskIDs=nil;item.companion=nil;item.pendingStart=nil
+                item.responseIssueCode=URLError.Code.cannotWriteToFile.rawValue
+                item.message=tr("写入失败，请检查剩余空间。")
+            }
+            return item
         }.sorted{$0.created>$1.created}
     }
 }
@@ -107,6 +163,9 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     var rows: [Transfer] { store.rows }
     var activeCount: Int { store.activeCount }
     func transfer(_ id: UUID) -> Transfer? { store.transfer(id) }
+    func canHandoff(_ ids:Set<UUID>)->Bool {
+        ids.isDisjoint(with:uncheckpointed) && ids.isDisjoint(with:dirtyRecords)
+    }
 
     /// Before resuming work after an await, reject both removed and retried
     /// tasks. A retry may reuse the same row ID with a different generation.
@@ -123,6 +182,16 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     var processing=Set<UUID>()
     var joining=Set<UUID>()
     var streamWork=[UUID:StreamWork]()
+    var assemblyTasks=[UUID:Task<Void,Never>]()
+    var stoppingWriters=[UUID:Task<Void,Never>]()
+    var admission=TransferAdmission()
+    var draining=Set<String>()
+    var uncheckpointed=Set<UUID>()
+    private var dirtyRecords=Set<UUID>()
+    private var retryWaiters=Set<UUID>()
+    var monitor=DownloadBudget.Monitor()
+    var responseBudgets=[ObjectIdentifier:DownloadBudget.Body]()
+    var budgetOwners=[ObjectIdentifier:(session:String,transfer:UUID,generation:UUID)]()
     var streamLoaders=[UUID:Task<Void,Never>]()
     var pendingValidation=[UUID:String]()
     var recoveryChecks=Set<String>()
@@ -137,6 +206,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     private override init(){
         super.init()
         store=TransferStore(Transfer.readAll())
+        rebuildAdmission()
         events.summary.update(.reset,activeCount:store.activeCount)
         notices.restore(from:self)
     }
@@ -154,7 +224,9 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         // its own lane count, so a previous low limit must not cap later jobs.
         config.httpMaximumConnectionsPerHost=8
         config.timeoutIntervalForRequest=TransferRecovery.requestTimeout
-        config.timeoutIntervalForResource=3*86400
+        config.timeoutIntervalForResource=12*3600
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache=nil
         config.waitsForConnectivity=true
         let s=URLSession(configuration:config,delegate:self,delegateQueue:OperationQueue.main)
         sessions[name]=s
@@ -203,12 +275,23 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         if flushed.contains(name) {checkTransfers(in:name);release(name)}
     }
     func reload(){
+        // A previous write may have failed on a full volume. Never revive
+        // a stale running record over its newer in-memory terminal state.
+        for id in Array(dirtyRecords) {
+            guard let item=transfer(id) else{dirtyRecords.remove(id);continue}
+            if item.write() {dirtyRecords.remove(id)}
+        }
         let disk=Transfer.readAll()
-        let own=Dictionary(uniqueKeysWithValues:rows.filter{$0.session==Space.own && $0.active}.map{($0.id,$0)})
+        let own=Dictionary(uniqueKeysWithValues:rows.filter{
+            ($0.session==Space.own && $0.active) || dirtyRecords.contains($0.id)
+        }.map{($0.id,$0)})
         let ids=Set(disk.map(\.id))
         previewSnapshot=nil
-        store=TransferStore(disk.map{own[$0.id] ?? $0}+own.values.filter{!ids.contains($0.id)})
+        store=TransferStore(disk.map{own[$0.id] ?? $0}+rows.filter{!ids.contains($0.id) && own[$0.id] != nil})
+        rebuildAdmission()
         notices.restore(from:self)
+        drain(Space.own)
+        for name in callbacks.keys where name != Space.own {drain(name)}
         events.send(.reset,activeCount:store.activeCount)
         for name in Set(rows.filter{$0.canResume && $0.plan==nil && ($0.session==Space.own || callbacks[$0.session] != nil)}.map(\.session)) {
             suspendPausedTasks(in:name)
@@ -229,8 +312,25 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         }
         #endif
     }
-    func put(_ t:Transfer,persist:Bool=true,progressOrigin:String="state_update"){
-        if let previous=transfer(t.id) {
+    @discardableResult
+    func put(_ t:Transfer,persist:Bool=true,progressOrigin:String="state_update") -> Bool {
+        // Do not start a task whose identity cannot survive a relaunch.
+        // A terminal error is still visible in memory on a full volume.
+        let failure=persist ? t.writeFailure():nil
+        if let failure,t.active {
+            stopForBudget(t,failure:failure)
+            return false
+        }
+        let committed=failure==nil
+        if persist {
+            if committed {dirtyRecords.remove(t.id)}
+            else {
+                dirtyRecords.insert(t.id)
+                t.quarantineStaleRecord()
+            }
+        }
+        let before=transfer(t.id)
+        if let previous=before {
             if previous.phase == .finished || t.phase == .finished {previewSnapshot=nil}
             // Covers tiny files delivered directly to didFinishDownloadingTo.
             // lastProgressAt survives a retry even when the byte count resets.
@@ -256,12 +356,18 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
             if t.phase == .finished {previewSnapshot=nil}
         }
         let change=store.put(t)
+        settleAdmission(t,previous:before)
+        if !t.active {
+            releaseBudget(for:t.id)
+        } else if let before,before.generation != t.generation {
+            releaseBudget(for:t.id,generation:before.generation)
+        }
         events.send(change,activeCount:store.activeCount)
-        if persist {t.write()}
         if !t.active {notices.changed(t,in:self)}
         #if MAIN_APP
         liveDownloads.changed(t,rows:rows)
         #endif
+        return committed
     }
     func noteWaiting(_ item:Transfer,code:Int?=nil){
         // One entry per stall, and at most one additional entry if the
@@ -299,15 +405,22 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         for i in new.indices {new[i].liveBatch=batch}
         #endif
         // A missing URL can fail synchronously on the first start().
-        for i in new.indices {notices.prepare(&new[i])}
+        for i in new.indices {
+            notices.prepare(&new[i])
+            if !admission.admit(new[i].id,in:new[i].session) {
+                new[i].phase = .waiting
+                new[i].pendingStart = .start
+            }
+        }
         let change=store.prepend(Array(new.reversed()))
         events.send(change,activeCount:store.activeCount)
-        for item in new {
+        for item in new where !item.pendingAdmission {
             DiagnosticLog.record(.queued,task:item.id,trace:item.traceID,fields:item.traceFields)
             start(item)
             DiagnosticLog.record(.started,task:item.id,elapsedMS:item.elapsedMS,trace:item.traceID)
         }
-        confirmSubmission(new)
+        checkpoint(new.filter(\.pendingAdmission))
+        confirmSubmission(new.filter{!$0.pendingAdmission})
         #if MAIN_APP
         ContinuedDownloads.shared.track(new, activity:liveDownloads, title:title, intent:liveIntent, post:coverPost)
         #endif
@@ -340,7 +453,12 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         item.phase = .running
         item.message=item.attempt>0 ? (index>0 ? tr("备用地址"):fmt("重试 %ld",item.attempt)) : item.isSecond ? (item.asset.kind == .live ? tr("实况视频"):tr("音轨")) : ""
         let partner=prepareCompanion(&item)
-        defer {partner?.resume()}
+        defer {
+            if let partner {
+                if let current=transfer(item.id),current.active,current.ownsCompanion(partner) {partner.resume()}
+                else {partner.cancel()}
+            }
+        }
         let probe=item.asset.kind == .video && !item.isSecond && item.plain != true && lanes>1
         if probe && startKnownSegments(item,url:url) {return}
         if probe {
@@ -359,13 +477,15 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         item.taskIDs=[(probe ? 0:-1):task.taskIdentifier]
         if item.attempt>0 {task.earliestBeginDate=Date(timeIntervalSinceNow:Double(min(5,item.attempt)))}
         traceStart(item,task,stage:probe ? "download.rangeProbe":item.isSecond ? "download.secondary":"download.main",part:probe ? 0:nil)
-        put(item);task.resume()
+        guard put(item) else{task.cancel();return}
+        task.resume()
     }
     func urlSession(_ session:URLSession,taskIsWaitingForConnectivity task:URLSessionTask){
         if let item=row(task,in:session){noteWaiting(item)}
     }
     func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64){
         guard var item=row(downloadTask,in:session) else{return}
+        guard enforceBudget(item,task:downloadTask,written:totalBytesWritten,expected:totalBytesExpectedToWrite) else{return}
         if item.isStream {
             streamProgress(item,task:downloadTask,bytes:totalBytesWritten,expected:totalBytesExpectedToWrite)
             return
@@ -388,6 +508,11 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
             return
         }
         sessionResets.remove(item.session)
+        guard let info=try? location.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+              info.isRegularFile==true,info.isSymbolicLink != true,let bytes=info.fileSize,bytes>=0 else{
+            stopForBudget(item,failure:.invalid);return
+        }
+        guard enforceBudget(item,task:downloadTask,written:Int64(bytes),expected:downloadTask.countOfBytesExpectedToReceive,final:true) else{return}
         let diagnostic=requestTrace(downloadTask,for:item)
         diagnostic?.received(downloadTask,location:location)
         if item.isStream {receiveStream(item,task:downloadTask,file:location);return}
@@ -454,15 +579,13 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         }
         let dest=(partner || item.isSecond) ? item.secondary:item.primary
         do {
-            if let bytes=try? location.resourceValues(forKeys:[.fileSizeKey]).fileSize {
-                item.recordBytes(Int64(bytes),secondary:partner || item.isSecond)
-            }
-            try? FileManager.default.removeItem(at:dest)
-            try FileManager.default.moveItem(at:location,to:dest)
+            try StreamOutput.install(location,at:dest,capacity:DownloadBudget.permitsWrite)
+            item.recordBytes(Int64(bytes),secondary:partner || item.isSecond)
+            if partner || item.isSecond {item.secondaryTotalBytes=Int64(bytes)}
+            else {item.primaryTotalBytes=Int64(bytes)}
         } catch {
             diagnostic?.log(.decodingError,task:downloadTask,more:RequestTrace.error(error).merging(["operation":"file.move"]){$1})
-            if partner {invalid("写入失败，请检查剩余空间。","file.move")}
-            else {fail(item,"写入失败，请检查剩余空间。")}
+            stopForBudget(item,failure:.space)
             return
         }
         if partner {companionProgress(item,fraction:1,saved:true);return}
@@ -471,10 +594,12 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     func advance(_ original:Transfer) {
         var item=original
         item.handoffs=nil;item.taskIDs=nil
+        if !item.isSecond && item.primaryBytes>0 {item.primaryTotalBytes=item.primaryBytes}
         if item.dual && !item.isSecond {takeCompanion(item)}
         else {finish(item)}
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError e:Error?) {
+        releaseBudget(ObjectIdentifier(task))
         defer {requestTraces.removeObject(forKey:task)}
         if let e,DiagnosticLog.isEnabled {
             let trace=requestTraces.object(forKey:task) ?? row(task,in:session).flatMap{requestTrace(task,for:$0)}
@@ -485,6 +610,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
             ]){$1},code:(e as NSError).code)
         }
         guard var item=row(task,in:session) else{return}
+        if let e,let failure=Self.storageFailure(e) {stopForBudget(item,failure:failure);return}
         if let e {item.responseIssueCode=(e as? URLError)?.code.rawValue}
         if item.isStream {
             if let error=e,let index=segment(task),item.taskIDs?[index]==task.taskIdentifier {
@@ -535,7 +661,13 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         t.responseIssueCode=nil
         t.phase = .processing;t.progress=0.96
         t.message=t.asset.kind == .live ? tr("合成实况"):t.dual ? tr("合并音视频"):tr("保存中")
-        put(t)
+        guard put(t) else{
+            #if MAIN_APP
+            ProcessingWindow.shared.end(input.id)
+            #endif
+            processing.remove(input.id);release(input.session)
+            return
+        }
         let operation=t.asset.kind == .live ? "live.pair":t.dual ? "media.mux":"file.finalize"
         DiagnosticLog.record(.processing,task:t.id,bytes:t.receivedBytes,elapsedMS:t.elapsedMS,trace:t.traceID,
                              fields:t.traceFields.merging(["operation":operation]){$1})
@@ -574,6 +706,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
             }catch{
                 DiagnosticLog.record(.decodingError,task:t.id,code:(error as NSError).code,trace:t.traceID,
                                      fields:RequestTrace.error(error).merging(["stage":"media.assemble","operation":operation]){$1})
+                if let failure=Self.storageFailure(error) {stopForBudget(t,failure:failure);return}
                 let detail=(error as? Problem)?.errorDescription ?? (tr("媒体处理失败")+" · "+String((error as NSError).code))
                 fail(t,detail+(t.exportFiles.isEmpty ? "" : tr(" 原件已保留。")))
             }
@@ -618,6 +751,15 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     func retry(_ item:Transfer,liveIntent:Bool=false) {
         guard var t=transfer(item.id,generation:item.generation),
               t.phase == .failed || t.phase == .cancelled else{return}
+        if joining.contains(item.id),let worker=stoppingWriters[item.id] ?? assemblyTasks[item.generation] {
+            guard retryWaiters.insert(item.id).inserted else{return}
+            Task { @MainActor in
+                await worker.value
+                retryWaiters.remove(item.id)
+                retry(item,liveIntent:liveIntent)
+            }
+            return
+        }
         DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:0,code:t.responseIssueCode,trace:t.traceID,fields:t.traceFields.merging(["retry_source":"user"]){$1})
         t.session=Space.own
         t.handoffs=nil
@@ -628,6 +770,10 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         t.liveBatch=UUID()
         #endif
         notices.prepare(&t,replacing:item)
+        offer(t,action:.retry)
+    }
+    func retryAdmitted(_ item:Transfer) {
+        var t=item
         if t.isStream && !FileManager.default.fileExists(atPath:t.primary.path) {
             if [401,403,404,410].contains(t.responseIssueCode ?? 0) ||
                 t.message==tr(StreamIssue.failed.rawValue) || t.message==tr(StreamIssue.malformed.rawValue){
@@ -635,7 +781,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
             }
             t.attempt=0;startStream(t);return
         }
-        if t.plan != nil && t.phase == .failed {
+        if t.plan != nil {
             if t.attempt<=t.retries {t.attempt=0}
             restoreParts(t)
             return
@@ -655,6 +801,8 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         if t.isStream {dropStream(t,files:true)}
         cancelCompanion(t)
         clearParts(t)
+        assemblyTasks[t.generation]?.cancel()
+        t.generation=UUID();t.taskIDs=nil;t.pendingStart=nil
         t.plan=nil;t.companion=nil;t.phase = .cancelled;t.message=tr("已停止");put(t)
     }
     func remove(_ item:Transfer){remove([item])}
@@ -663,18 +811,22 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         for item in items {
             guard !processing.contains(item.id),let stored=transfer(item.id),
                   stored.generation==item.generation,!stored.active,
-                  removed.insert(stored.id).inserted else{continue}
+                  !removed.contains(stored.id),!joining.contains(stored.id) else{continue}
+            if stored.canResume {stopTasks(stored);cancelCompanion(stored)}
+            if stored.isStream {dropStream(stored,files:false)}
+            PhotoIndex.preserveBeforeRemoval(stored)
+            do {try FileManager.default.removeItem(at:stored.folder)}
+            catch let error as CocoaError where error.code == .fileNoSuchFile {}
+            catch {continue}
+            removed.insert(stored.id)
             #if MAIN_APP
             liveDownloads.removed(stored)
             #endif
             RequestTrace.action("download.remove",trace:stored.traceID,task:stored.id,values:stored.traceFields)
-            if stored.canResume {stopTasks(stored);cancelCompanion(stored)}
-            if stored.isStream {dropStream(stored,files:false)}
-            PhotoIndex.preserveBeforeRemoval(stored)
-            try? FileManager.default.removeItem(at:stored.folder)
         }
         guard !removed.isEmpty else{return}
         previewSnapshot=nil
+        dirtyRecords.subtract(removed)
         let change=store.remove(removed)
         events.send(change,activeCount:store.activeCount)
     }
@@ -686,7 +838,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         release(name)
     }
     func release(_ name:String){
-        guard flushed.contains(name),!recoveryChecks.contains(name),!pendingValidation.values.contains(name),
+        guard flushed.contains(name),!draining.contains(name),!recoveryChecks.contains(name),!pendingValidation.values.contains(name),
               !notices.isDelivering(in:name),
               !rows.contains(where:{$0.session==name && (processing.contains($0.id) || joining.contains($0.id))}) else{return}
         guard let handlers=callbacks.removeValue(forKey:name) else{return}

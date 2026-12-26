@@ -1,5 +1,78 @@
 import UserNotifications
 import UIKit
+import SwiftUI
+
+/// A response belongs to its destination scene. Keep cold-launch responses
+/// until that scene can consume them, even if another iPad window is active.
+struct ShareRequest: Identifiable {
+    let id = UUID()
+    let packet: ShareDelivery
+    let scene: String?
+    let resultBatch: UUID?
+}
+
+struct ShareSceneReader: UIViewRepresentable {
+    @Binding var identifier: String?
+
+    final class Reader: UIView {
+        var identifier: Binding<String?>?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            Task { @MainActor [weak self] in
+                guard let self, let scene = self.window?.windowScene else { return }
+                self.identifier?.wrappedValue = scene.session.persistentIdentifier
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> Reader {
+        let view = Reader()
+        view.identifier = $identifier
+        view.isUserInteractionEnabled = false
+        return view
+    }
+    func updateUIView(_ view: Reader, context: Context) { view.identifier = $identifier }
+}
+
+/// A fresh identity also resets search and scrolling for repeated taps on
+/// the same link. Keep IDs, never a stale copy of a transfer's phase.
+struct DownloadDestination: Identifiable {
+    let id = UUID()
+    let ids: [UUID]? // nil opens all downloads. An empty list means the records were removed.
+
+    private static func ordered(_ rows: [Transfer], matching: (Transfer) -> Bool) -> Self {
+        var problems = [UUID](), others = [UUID]()
+        for row in rows where matching(row) {
+            if row.phase == .failed || (row.phase == .finished && row.album && !row.saved) {
+                problems.append(row.id)
+            } else { others.append(row.id) }
+        }
+        return Self(ids: problems + others)
+    }
+
+    @MainActor static func result(_ batch: UUID, in center: Transfers) -> Self {
+        ordered(center.rows) { $0.resultBatch == batch }
+    }
+
+    @MainActor static func activity(_ url: URL, in center: Transfers) -> Self {
+        guard url.absoluteString.utf8.count <= 512,
+              let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return Self(ids: nil) }
+        func value(_ key: String) -> UUID? {
+            guard let token = query.first(where: { $0.name == key })?.value, token.utf8.count == 36 else { return nil }
+            return UUID(uuidString: token)
+        }
+        // The visible item may belong to a second background session sharing
+        // the same Island. Its own ID is more precise than the card's batch.
+        let item = value("transfer")
+        if let item, center.transfer(item) != nil { return Self(ids: [item]) }
+        if let batch = value("activity") {
+            let linked = DownloadActivity.linkedBatches(batch)
+            return ordered(center.rows) { $0.liveBatch.map(linked.contains) == true }
+        }
+        return Self(ids: item == nil ? nil : [])
+    }
+}
 
 final class ShareReceiver: NSObject, UNUserNotificationCenterDelegate {
     static let shared = ShareReceiver()
@@ -15,7 +88,9 @@ final class ShareReceiver: NSObject, UNUserNotificationCenterDelegate {
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
               let packet = ShareDelivery.read(request) else { completionHandler(); return }
         Task { @MainActor in
-            Incoming.shared.shareRequests.append(packet)
+            let scene = response.targetScene?.session.persistentIdentifier
+            let batch = DownloadResults.Notice.batchID(in: request)
+            Incoming.shared.shareRequests.append(ShareRequest(packet: packet, scene: scene, resultBatch: batch))
             completionHandler()
         }
     }
@@ -23,7 +98,6 @@ final class ShareReceiver: NSObject, UNUserNotificationCenterDelegate {
 
 extension Root {
     @MainActor static func acceptShare(_ packet: ShareDelivery, center: Transfers) {
-        center.reload()
         guard !packet.selection.isEmpty else { return }
         let known = Set(center.rows.map(\.id))
         let retries = Space.defaults.object(forKey:"retries") as? Int ?? 2

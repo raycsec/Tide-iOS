@@ -17,12 +17,18 @@ enum DASH {
     }
     private final class Reader:NSObject,XMLParserDelegate {
         var nodes=[Node("root",[:])]
+        var elements=0,representations=0
         var error:StreamIssue?
         func parser(_ parser:XMLParser,didStartElement elementName:String,namespaceURI:String?,
                     qualifiedName qName:String?,attributes attrs:[String:String]=[:]){
             let name=elementName.split(separator:":").last.map(String.init) ?? elementName
             if name.lowercased()=="contentprotection" || name.lowercased()=="pssh" {error = .protected;parser.abortParsing();return}
-            if nodes.count>=32 {error = .tooLarge;parser.abortParsing();return}
+            elements+=1
+            if name=="Representation" {representations+=1}
+            if Task.isCancelled || nodes.count>=32 || elements>3*StreamLimits.slices ||
+                representations>StreamLimits.variants || attrs.count>128 {
+                error = .tooLarge;parser.abortParsing();return
+            }
             let n=Node(name,attrs)
             nodes.last?.children.append(n);nodes.append(n)
         }
@@ -30,7 +36,9 @@ enum DASH {
             if nodes.count>1 {nodes.removeLast()}
         }
         func parser(_ parser:XMLParser,foundCharacters string:String){
-            if nodes.last?.name=="BaseURL" {nodes.last?.content+=string}
+            guard let node=nodes.last,node.name=="BaseURL" else{return}
+            guard node.content.utf8.count+string.utf8.count<=8192 else{error = .tooLarge;parser.abortParsing();return}
+            node.content+=string
         }
     }
     private struct Track {
@@ -56,17 +64,23 @@ enum DASH {
         return result.isFinite && result>0 && result<=864000 ? result:nil
     }
     private static func tracks(_ page:Resolver.Page)throws->([Track],Track?) {
+        try Task.checkCancellation()
+        guard page.body.utf8.count<=StreamLimits.documentBytes else{throw StreamIssue.tooLarge}
         guard !page.body.localizedCaseInsensitiveContains("<!DOCTYPE"),
               !page.body.localizedCaseInsensitiveContains("<!ENTITY") else{throw StreamIssue.invalid}
         let reader=Reader(),parser=XMLParser(data:Data(page.body.utf8))
         parser.delegate=reader;parser.shouldResolveExternalEntities=false
-        guard parser.parse(),let root=reader.nodes.first?.first("MPD") else{throw reader.error ?? StreamIssue.invalid}
+        let parsed=parser.parse()
+        try Task.checkCancellation()
+        guard parsed,reader.error==nil,let root=reader.nodes.first?.first("MPD") else{throw reader.error ?? StreamIssue.invalid}
         guard root.attrs["type"] != "dynamic" else{throw StreamIssue.live}
         guard root.all("Period").count==1,let period=root.first("Period") else{throw StreamIssue.conversion}
         let seconds=duration(period.attrs["duration"]) ?? duration(root.attrs["mediaPresentationDuration"])
         var videos=[Track](),audios=[Track]()
         for (a,set) in period.all("AdaptationSet").enumerated(){
             for (i,rep) in set.all("Representation").enumerated() {
+                try Task.checkCancellation()
+                if let id=rep.attrs["id"],id.utf8.count>8192 {throw StreamIssue.tooLarge}
                 var base=page.url,explicit=false
                 let lineage=[root,period,set,rep]
                 for level in lineage {
@@ -111,7 +125,9 @@ enum DASH {
     private static func expand(_ input:String,_ track:Track,number:Int64,time:Int64)throws->URL{
         guard !input.isEmpty,input.utf8.count<=4096 else{throw StreamIssue.invalid}
         let result=NSMutableString(string:input),original=input as NSString
-        for match in token.matches(in:input,range:NSRange(location:0,length:original.length)).reversed(){
+        let matches=token.matches(in:input,range:NSRange(location:0,length:original.length))
+        guard matches.count<=32 else{throw StreamIssue.tooLarge}
+        for match in matches.reversed(){
             let name=match.range(at:1)
             var v="$"
             if name.location != NSNotFound {
@@ -131,16 +147,19 @@ enum DASH {
         guard let url=WebLink.target(result as String,at:track.base) else{throw StreamIssue.invalid}
         return url
     }
-    private static func segments(_ track:Track)throws->[StreamSlice] {
+    private static func segments(_ track:Track,budget:inout StreamLimits.Budget)throws->[StreamSlice] {
         var slices=[StreamSlice]()
+        func append(_ slice:StreamSlice)throws {
+            try budget.add(slice)
+            slices.append(slice)
+        }
         if let list=track.nodes.reversed().compactMap({$0.first("SegmentList")}).first {
             for node in list.children where node.name=="Initialization" || node.name=="SegmentURL" {
                 let header=node.name=="Initialization"
                 let value=node.attrs[header ? "sourceURL":"media"]
                 let link=value == nil ? (track.direct ? track.base:nil):WebLink.target(value,at:track.base)
                 guard let url=link else{throw StreamIssue.invalid}
-                slices.append(StreamSlice(url:url,range:try interval(node.attrs[header ? "range":"mediaRange"]),isInit:header))
-                try Task.checkCancellation()
+                try append(StreamSlice(url:url,range:try interval(node.attrs[header ? "range":"mediaRange"]),isInit:header))
             }
             guard slices.contains(where:{!$0.isInit}) else{throw StreamIssue.invalid}
             return slices
@@ -148,7 +167,8 @@ enum DASH {
         let templates=track.nodes.compactMap{$0.first("SegmentTemplate")}
         guard !templates.isEmpty else{
             guard track.direct,!track.base.hasDirectoryPath else{throw StreamIssue.invalid}
-            return [StreamSlice(url:track.base)]
+            try append(StreamSlice(url:track.base))
+            return slices
         }
         var attr=[String:String]()
         for element in templates {attr.merge(element.attrs){_,last in last}}
@@ -158,18 +178,20 @@ enum DASH {
         else{throw StreamIssue.invalid}
         var t:Int64=0
         if let initPattern=attr["initialization"] {
-            slices.append(StreamSlice(url:try expand(initPattern,track,number:num,time:0),isInit:true))
+            try append(StreamSlice(url:try expand(initPattern,track,number:num,time:0),isInit:true))
         }
         let end=track.seconds.map{Int64(ceil($0*Double(scale)))+origin}
-        var urlBudget=0
         func add(_ d:Int64)throws {
-            try Task.checkCancellation()
-            guard urlBudget<=12*1024*1024 else{throw StreamIssue.tooLarge}
             guard num<Int64.max,t>=0,d>0,t<=Int64.max-d else{throw StreamIssue.invalid}
             let u=try expand(media,track,number:num,time:t)
-            urlBudget+=u.absoluteString.utf8.count
-            slices.append(StreamSlice(url:u))
+            try append(StreamSlice(url:u))
             num+=1;t+=d
+        }
+        // Compute ceil((end - t) / d) without overflowing Int64.
+        func until(_ end:Int64,step d:Int64)throws {
+            guard end>t else{throw StreamIssue.invalid}
+            guard (end-t-1)/d<Int64(budget.remaining) else{throw StreamIssue.tooLarge}
+            while t<end {try add(d)}
         }
         if let timeline=templates.reversed().compactMap({$0.first("SegmentTimeline")}).first {
             let entries=timeline.all("S")
@@ -180,16 +202,21 @@ enum DASH {
                 if let raw=n.attrs["t"] {guard let start=Int64(raw),start>=0 else{throw StreamIssue.invalid};t=start}
                 if repeatCount == -1 {
                     let next=i+1<entries.count ? Int64(entries[i+1].attrs["t"] ?? ""):end
-                    guard let next,next>t else{throw StreamIssue.invalid}
-                    while t<next {try add(d)}
-                }else{for _ in 0...repeatCount {try add(d)}}
+                    guard let next else{throw StreamIssue.invalid}
+                    try until(next,step:d)
+                }else{
+                    guard repeatCount<budget.remaining else{throw StreamIssue.tooLarge}
+                    for _ in 0...repeatCount {try add(d)}
+                }
             }
         }else {
             guard let d=Int64(attr["duration"] ?? ""),d>0 else{throw StreamIssue.invalid}
             t=origin
-            if let last=Int64(attr["endNumber"] ?? "") {
+            if let raw=attr["endNumber"] {
+                guard let last=Int64(raw),last>=num else{throw StreamIssue.invalid}
+                guard last-num<Int64(budget.remaining) else{throw StreamIssue.tooLarge}
                 while num<=last {try add(d)}
-            } else if let end {while t<end {try add(d)}}
+            } else if let end {try until(end,step:d)}
             else{throw StreamIssue.invalid}
         }
         guard slices.contains(where:{!$0.isInit}) else{throw StreamIssue.invalid}
@@ -198,6 +225,10 @@ enum DASH {
     static func plan(_ page:Resolver.Page,ref:StreamRef)throws->StreamPlan {
         let (videos,audio)=try tracks(page)
         guard let track=videos.first(where:{$0.id==ref.videoID}),audio?.id==ref.audioID else{throw StreamIssue.invalid}
-        return try StreamPlan(video:segments(track),sound:audio.map(segments) ?? []).validated()
+        var budget=StreamLimits.Budget()
+        let video=try segments(track,budget:&budget)
+        let sound=try audio.map{try segments($0,budget:&budget)} ?? []
+        guard !video.contains(where:{$0.url==page.url}),!sound.contains(where:{$0.url==page.url}) else{throw StreamIssue.invalid}
+        return try StreamPlan(video:video,sound:sound).validated()
     }
 }

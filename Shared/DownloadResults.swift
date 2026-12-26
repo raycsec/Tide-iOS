@@ -5,12 +5,24 @@ import Foundation
 struct DownloadResults {
     enum Outcome {
         case saved, local, albumFailed, failed, paused, cancelled
+
+        // The last callback may belong to an unrelated success or stop.
+        // Describe an item that actually needs attention first.
+        var priority: Int {
+            switch self {
+            case .failed: return 3
+            case .albumFailed: return 2
+            case .saved, .local: return 1
+            case .paused, .cancelled: return 0
+            }
+        }
     }
 
     struct Notice {
         private static let prefix = "app.raysec.tide.result."
         let batch: UUID
         let title: String
+        let subtitle: String
         let body: String
         var identifier: String { Self.prefix + batch.uuidString }
 
@@ -68,7 +80,10 @@ struct DownloadResults {
         }
     }
 
-    mutating func finish(_ id: UUID, in batch: UUID, as outcome: Outcome) -> Notice? {
+    /// Look up a name only at settlement. Keeping metadata out of the ledger
+    /// avoids copying titles or transfer records for large or restored batches.
+    mutating func finish(_ id: UUID, in batch: UUID, as outcome: Outcome,
+                         metadata: (UUID) -> (title: String, issueCode: Int?)? = { _ in nil }) -> Notice? {
         guard batches[batch]?.pending.remove(id) != nil else {
             // An explicit Photos retry can change a completed sibling's status.
             if batches[batch]?.results[id] != nil { batches[batch]?.results[id] = outcome }
@@ -82,26 +97,37 @@ struct DownloadResults {
         }
 
         var totals = ActivityTotals()
-        for result in closed.results.values {
+        var focus = id, priority = outcome.priority
+        let single = closed.results.count == 1 ? metadata(id) : nil
+        for (key, result) in closed.results {
+            if result.priority > priority || (result.priority == priority && key < focus) {
+                focus = key
+                priority = result.priority
+            }
             switch result {
             case .saved:       totals.include(.complete, album: true, savedToPhotos: true)
             case .local:       totals.include(.complete)
             case .albumFailed: totals.include(.complete, album: true)
-            case .failed:      totals.include(.failed)
+            case .failed:      totals.include(.failed, issueCode: single?.issueCode)
             case .paused:      totals.include(.paused)
             case .cancelled:   totals.include(.cancelled)
             }
         }
-        // A user's stop is silent, but it must not hide an earlier download
-        // or Photos error that was waiting for the rest of this batch.
-        if outcome == .paused || outcome == .cancelled {
-            guard totals.failed > 0 || totals.missing > 0 else { return nil }
-        }
+        // Order-independent: stopping any part is silent unless a transfer
+        // or Photos error still needs attention.
+        guard totals.done == totals.total || totals.failed > 0 || totals.missing > 0 else { return nil }
         let state = totals.snapshot(at: Date(), minutes: 0)
-        var body = state.detail
-        if state.phase == .partial, let misses = state.albumMisses, misses > 0 {
-            body += " · " + fmt("%ld 项未存入相册", misses)
+        // A just-deleted sibling may count towards the totals without a
+        // remaining title. Never label a failure with a successful file.
+        var source = single
+        if totals.total > 1 {
+            source = metadata(focus)
+            if source == nil, focus != id, priority == outcome.priority { source = metadata(id) }
         }
-        return Notice(batch: batch, title: state.phase.label, body: body)
+        let name = TransferAttributes.short(source?.title ?? "", maxBytes: 96)
+        let count = totals.total > 1 ? fmt("%ld 项", totals.total) : ""
+        let subtitle = [count, String(name.prefix(36))].filter { !$0.isEmpty }.joined(separator: " · ")
+        let body = [state.detail, state.resultAction].compactMap { $0 }.joined(separator: " · ")
+        return Notice(batch: batch, title: state.resultTitle, subtitle: subtitle, body: body)
     }
 }

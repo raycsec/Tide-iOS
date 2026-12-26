@@ -98,7 +98,9 @@ import Foundation
                     rank = (row.lastProgressAt ?? .distantFuture) >= stale ? 5 : 3
                 } else { rank = 2 }
             case .processing: rank = 4
-            case .waiting: rank = 1
+            // A staged batch may have thousands of rows that have not
+            // entered URLSession yet. An admitted row always wins.
+            case .waiting: rank = row.pendingAdmission ? 0 : 1
             case .paused, .finished, .failed, .cancelled: continue
             }
             if rank == 5, row.id == current { return row }
@@ -123,26 +125,40 @@ import Foundation
         // DownloadActivity retains totals for deleted siblings. Their original
         // positions still count toward this batch's progress and item number.
         let index = ordinals[row.id] ?? 1
-        let known = row.phase == .processing || (!row.lengthUnknown && row.progress > 0)
+        let (step, label) = Self.stage(row)
         return Current(id: row.id, name: row.title, index: index, media: ActivityTotals.media(row),
-                       progress: known ? row.progress : nil, received: row.receivedBytes,
-                       stage: Self.stage(row))
+                       progress: row.visibleProgress, received: row.receivedBytes,
+                       stage: label, expected: row.lengthUnknown ? nil : row.expectedBytes, step: step)
     }
 
-    private static func stage(_ row: Transfer) -> String {
-        // Do not send diagnostics, URLs, or the task's free-form message.
-        if row.phase == .waiting { return tr("正在排队") }
+    static func stage(_ row: Transfer) -> (Current.Step, String) {
+        // Compare only known stage labels. No diagnostics or free-form
+        // message from the source goes to the widget.
+        if row.phase == .waiting { return (.queued, tr("正在排队")) }
         if row.phase == .processing {
-            if row.plan != nil { return tr("校验分段") }
-            if row.asset.kind == .live { return tr("合成实况") }
-            if row.dual { return tr("合并音视频") }
-            return tr("保存中")
+            if row.plan != nil { return (.processing, tr("校验分段")) }
+            if row.isStream, row.message == tr("正在合并分片…") {
+                return (.processing, tr("正在合并分片…"))
+            }
+            if row.asset.kind == .live { return (.processing, tr("合成实况")) }
+            if row.dual { return (.processing, tr("合并音视频")) }
+            return (.processing, tr("保存中"))
         }
-        if row.isSecond { return row.asset.kind == .live ? tr("实况视频") : tr("音轨") }
-        if (row.receivedBytes ?? 0) == 0 && row.progress <= 0 {
-            return row.attempt > 0 ? fmt("重试 %ld", row.attempt) : tr("正在连接")
+        if row.responseIssueCode != nil, row.message == tr("正在重新连接") {
+            return (.retry, tr("正在重新连接"))
         }
-        return tr("正在下载")
+        // On a dual-track retry the completed track can still contribute
+        // bytes and progress. Check the retried track, not the aggregate.
+        let trackBytes = row.isSecond ? (row.secondaryBytes ?? 0) : row.primaryBytes
+        if trackBytes == 0, row.attempt > 0 {
+            return (.retry, row.message == tr("备用地址") ? tr("备用地址") : fmt("重试 %ld", row.attempt))
+        }
+        if row.isStream, row.message == tr("正在读取播放列表…") {
+            return (.connecting, tr("正在读取播放列表…"))
+        }
+        if row.isSecond { return (.receiving, row.asset.kind == .live ? tr("实况视频") : tr("音轨")) }
+        if (row.receivedBytes ?? 0) == 0 && row.progress <= 0 { return (.connecting, tr("正在连接")) }
+        return (.receiving, tr("正在下载"))
     }
 
     private func use(_ row: Transfer) {
@@ -173,6 +189,9 @@ import Foundation
         guard let row = items.first(where: { $0.id == focused && $0.active })
                 ?? Self.focus(items, current: focused, first: lead?.id) else { return }
         if row.id != focused { use(row) }
+        // Reuse any cached preview while waiting. Don't start a separate
+        // poster request ahead of admission into the download queue.
+        guard !row.pendingAdmission else { return }
         let source = Lookup(row)
         guard picture == nil, attempted != source else { return }
         let initial = attempted == nil

@@ -111,7 +111,7 @@ struct ShareRoot:View {
             if !current.contains(where:\.active) {
                 await center.notices.waitForResult(of:first)
                 guard !Task.isCancelled else{return}
-                if current.allSatisfy({$0.phase == .finished && (!$0.album || $0.saved)}) {done()}
+                if center.canHandoff(wanted) && current.allSatisfy({$0.phase == .finished && (!$0.album || $0.saved)}) {done()}
                 else {submission.request=nil}
                 return
             }
@@ -124,7 +124,11 @@ struct ShareRoot:View {
             let held=Set(registered.lazy.filter{$0.state == .running}.compactMap{
                 TransferRecovery.tag(for:$0,among:current).map{String($0.prefix(36))}
             })
-            if !local && current.allSatisfy({!$0.active || held.contains($0.generation.uuidString)}) {
+            // Deferred records have no system tasks yet. At least one owned,
+            // registered transfer must be able to wake the app to drain them.
+            let hasWake=current.contains{$0.active && !$0.pendingAdmission && held.contains($0.generation.uuidString)}
+            if !local && hasWake && center.canHandoff(wanted) &&
+                current.allSatisfy({!$0.active || $0.pendingAdmission || held.contains($0.generation.uuidString)}) {
                 RequestTrace.action("share.handoff.background",values:["count":String(ids.count)])
                 done()
                 return

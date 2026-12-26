@@ -87,7 +87,7 @@ struct PermissionsView:View {
                 LabeledContent("实时活动",value:!activity ? tr("已关闭"):allowed ? tr("可用"):tr("未允许"))
                 LabeledContent("下载结果通知",value:notices ? tr("已开启"):tr("已关闭"))
             } footer:{
-                Text("仅在下载完成或出错时通知。粘贴提示由系统在读取时显示。")
+                Text("实时活动显示进度。每批仅在完成或出错时通知一次，轻点查看本次下载。粘贴提示由系统显示。")
             }
             Section {
                 LabeledContent("传输方式",value:continued.mode)

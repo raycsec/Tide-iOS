@@ -9,7 +9,36 @@ enum StreamFiles {
     static func part(_ folder:URL,_ index:Int)->URL {folder.appendingPathComponent("s\(index)")}
     static func directory(_ folder:URL)->URL {folder.appendingPathComponent("stream-parts",isDirectory:true)}
 
-    static func copy(_ file:URL,into output:FileHandle,key:Data?,iv:Data?)throws {
+    private struct WritePlan {
+        let folder:URL
+        var sizes=[Int64]()
+        var remaining:Int64=0
+        var untilCheck:Int64=0
+
+        init(_ plan:StreamPlan,folder:URL)throws {
+            self.folder=folder
+            sizes.reserveCapacity(plan.count)
+            for i in 0..<plan.count {
+                try Task.checkCancellation()
+                guard let size=try? StreamOutput.length(part(folder,i)),
+                      plan[i].range.map({$0.count==size}) ?? true else{throw StreamIssue.malformed}
+                guard size<=DownloadBudget.maximumTransferBytes-remaining else{throw DownloadBudget.Failure.tooLarge}
+                sizes.append(size);remaining+=size
+            }
+            try check(0)
+        }
+        mutating func check(_ n:Int64)throws {
+            guard n<=remaining else{throw StreamIssue.malformed}
+            if untilCheck<=0 {
+                guard DownloadBudget.permitsWrite(remaining,at:folder) else{throw DownloadBudget.Failure.space}
+                untilCheck=8*1024*1024
+            }
+            untilCheck-=n
+            remaining-=n
+        }
+    }
+
+    private static func copy(_ file:URL,into output:FileHandle,size:Int64,budget:inout WritePlan,key:Data?,iv:Data?)throws {
         let source=try FileHandle(forReadingFrom:file)
         defer{try? source.close()}
         var cipher:CCCryptorRef?
@@ -22,8 +51,12 @@ enum StreamFiles {
             guard status==kCCSuccess,cipher != nil else{throw StreamIssue.failed}
         } else if key != nil || iv != nil {throw StreamIssue.missingKey}
         defer{if let cipher {CCCryptorRelease(cipher)}}
-        while let bytes=try source.read(upToCount:262144),!bytes.isEmpty {
+        var left=size
+        while left>0 {
             try Task.checkCancellation()
+            guard let bytes=try source.read(upToCount:Int(min(left,262144))),!bytes.isEmpty else{throw StreamIssue.malformed}
+            try budget.check(Int64(bytes.count))
+            left-=Int64(bytes.count)
             guard let cipher else{try output.write(contentsOf:bytes);continue}
             var buffer=Data(count:bytes.count+2*kCCBlockSizeAES128)
             var produced=0
@@ -35,6 +68,7 @@ enum StreamFiles {
             guard status==kCCSuccess else{throw StreamIssue.failed}
             try output.write(contentsOf:buffer.prefix(produced))
         }
+        guard try source.read(upToCount:1)?.isEmpty != false else{throw StreamIssue.malformed}
         if let cipher {
             var last=Data(count:kCCBlockSizeAES128),produced=0
             let status=last.withUnsafeMutableBytes{dest in CCCryptorFinal(cipher,dest.baseAddress,dest.count,&produced)}
@@ -69,42 +103,49 @@ enum StreamFiles {
         if data.starts(with:Data("OggS".utf8)) {return "ogv"}
         return nil
     }
-    private static func join(_ slices:[StreamSlice],offset:Int,folder:URL,out:URL,key:KeyProvider)async throws{
-        let fm=FileManager.default
-        guard fm.createFile(atPath:out.path,contents:nil) else{throw StreamIssue.conversion}
+    private static func join(_ slices:[StreamSlice],offset:Int,folder:URL,out:URL,budget:inout WritePlan,key:KeyProvider)async throws{
+        try Data().write(to:out,options:.withoutOverwriting)
         let sink=try FileHandle(forWritingTo:out)
         defer{try? sink.close()}
         var lastURL:URL?,secret:Data?
         for (i,slice) in slices.enumerated() {
             try Task.checkCancellation()
             let source=part(folder,offset+i)
-            guard let bytes=try source.resourceValues(forKeys:[.fileSizeKey]).fileSize,bytes>0,
-                  slice.range.map({$0.count==Int64(bytes)}) ?? true else{throw StreamIssue.malformed}
+            let size=budget.sizes[offset+i]
             if let protection=slice.protection {
                 if lastURL != protection.locator {
                     secret=try await key(protection.locator)
                     lastURL=protection.locator
                 }
-                try copy(source,into:sink,key:secret,iv:protection.iv)
-            }else{try copy(source,into:sink,key:nil,iv:nil)}
+                try copy(source,into:sink,size:size,budget:&budget,key:secret,iv:protection.iv)
+            }else{try copy(source,into:sink,size:size,budget:&budget,key:nil,iv:nil)}
         }
+        try Task.checkCancellation()
         try sink.synchronize()
+        try sink.close()
     }
 
     /// Returns the extension of the complete result. Exports do not transcode.
     static func assemble(_ plan:StreamPlan,folder:URL,to destination:URL,key:KeyProvider={ url in try await WebNetwork.identity(url) })async throws->String {
         let fm=FileManager.default
+        guard StorageMaintenance.directory(folder) else{throw StreamIssue.malformed}
         let temporary=folder.appendingPathComponent("assembly",isDirectory:true)
         if fm.fileExists(atPath:temporary.path){try fm.removeItem(at:temporary)}
+        try Task.checkCancellation()
+        var budget=try WritePlan(plan.validated(),folder:folder)
         try fm.createDirectory(at:temporary,withIntermediateDirectories:false)
         defer{try? fm.removeItem(at:temporary)}
         let raw=temporary.appendingPathComponent("primary.mp4")
-        try await join(plan.video,offset:0,folder:folder,out:raw,key:key)
+        try await join(plan.video,offset:0,folder:folder,out:raw,budget:&budget,key:key)
         let data=try prefix(raw)
         var movie=raw,ext="mp4"
         if ts(data) {
             let converted=temporary.appendingPathComponent("remuxed.mp4")
-            do {try TransportMux.remux(raw,to:converted);movie=converted}
+            do {
+                try TransportMux.remux(raw,to:converted)
+                movie=converted
+                try fm.removeItem(at:raw)
+            }
             catch let issue as StreamIssue where issue == .conversion && plan.sound.isEmpty {
                 // Keep the complete original stream for players supporting its codec.
                 ext="ts"
@@ -112,25 +153,33 @@ enum StreamFiles {
         }else if !iso(data) {throw StreamIssue.malformed}
         if !plan.sound.isEmpty {
             let audio=temporary.appendingPathComponent("audio.m4a")
-            try await join(plan.sound,offset:plan.video.count,folder:folder,out:audio,key:key)
+            budget.untilCheck=0
+            try await join(plan.sound,offset:plan.video.count,folder:folder,out:audio,budget:&budget,key:key)
             let header=try prefix(audio)
             var track=audio
             if ts(header) {
                 track=temporary.appendingPathComponent("remuxed.m4a")
                 try TransportMux.remux(audio,to:track,audioOnly:true)
+                try fm.removeItem(at:audio)
             } else if !iso(header) {
                 guard header.count>7,header[0]==255,header[1]&0xf6==0xf0 else{throw StreamIssue.conversion}
                 track=temporary.appendingPathComponent("audio.aac")
                 try fm.moveItem(at:audio,to:track)
             }
             let combined=temporary.appendingPathComponent("merged.mov")
+            let mainBytes=try StreamOutput.length(movie),trackBytes=try StreamOutput.length(track)
+            guard mainBytes<=DownloadBudget.maximumTransferBytes-trackBytes else{throw DownloadBudget.Failure.tooLarge}
+            guard DownloadBudget.permitsWrite(mainBytes+trackBytes,at:temporary) else{throw DownloadBudget.Failure.space}
+            try Task.checkCancellation()
             try await Library.merge(movie,audio:track,out:combined)
+            guard iso(try prefix(combined)) else{throw StreamIssue.conversion}
             movie=combined;ext="mov"
         }
         try Task.checkCancellation()
+        guard budget.remaining==0 else{throw StreamIssue.malformed}
+        guard try StreamOutput.length(movie)<=DownloadBudget.maximumTransferBytes else{throw DownloadBudget.Failure.tooLarge}
         let file=destination.appendingPathExtension(ext)
-        if fm.fileExists(atPath:file.path) {try fm.removeItem(at:file)}
-        try fm.moveItem(at:movie,to:file)
+        try StreamOutput.install(movie,at:file)
         return ext
     }
 }

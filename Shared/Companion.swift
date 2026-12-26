@@ -38,6 +38,7 @@ extension Transfers {
             item.companion=latest.companion
         }
         guard item.companion==nil,!FileManager.default.fileExists(atPath:item.secondary.path) else{return nil}
+        item.recordBytes(0,secondary:true)
         var request=Resolver.request(url,site:item.site)
         request.timeoutInterval=TransferRecovery.requestTimeout
         let task=session(item.session).downloadTask(with:request)
@@ -88,6 +89,7 @@ extension Transfers {
         if let current {
             if let bytes=current.secondaryBytes {
                 t.recordBytes(bytes,secondary:true,unknown:current.secondaryUnknown==true)
+                t.secondaryTotalBytes=current.secondaryTotalBytes
             }
             t.diagnostic=current.diagnostic ?? t.diagnostic
         }
@@ -107,13 +109,13 @@ extension Transfers {
         if let reason=partner.failure {
             t.responseIssueCode=partner.responseCode ?? partner.networkCode
             if let code=partner.networkCode {
-                put(t)
+                guard put(t) else{return}
                 if handleInterruption(NSError(domain:NSURLErrorDomain,code:code),item:t) {return}
             }
             error(t,reason)
             return
         }
-        put(t)
+        guard put(t) else{return}
         // A suspended app may have lost the companion after its original
         // handoff. Confirm its presence before scheduling any replacement.
         checkTransfers(in:t.session)

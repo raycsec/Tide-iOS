@@ -78,9 +78,10 @@ import Combine
             return bytes>=8*1024*1024
         }
         guard needsTime else{return}
-        let name=TransferAttributes.short(items.first?.title ?? title)
+        let focused=ActivityPresentation.focus(items,current:nil,first:items.first?.id)
+        let name=TransferAttributes.short(focused?.title ?? title)
         let requestTitle=name.isEmpty ? tr("拾流"):name
-        let subtitle=tr("正在下载")
+        let subtitle=focused.map { ActivityPresentation.stage($0).1 } ?? tr("正在下载")
         ids=Set(items.map(\.id))
         let token=UUID()
         submission=token
@@ -164,7 +165,7 @@ import Combine
         guard !items.isEmpty else {complete(false);return}
         let state=ActivityTotals.summarize(items).snapshot(at:Date(),minutes:0)
         if state.ended {
-            job.updateTitle(state.phase.label,subtitle:state.detail)
+            job.updateTitle(state.resultTitle,subtitle:state.detail)
             complete(state.phase == .complete)
             return
         }
@@ -172,7 +173,10 @@ import Combine
         let focused=ActivityPresentation.focus(items,current:focusID,first:nil)
         focusID=focused?.id
         let name=TransferAttributes.short(focused?.title ?? "")
-        job.updateTitle(name.isEmpty ? tr("拾流"):name,subtitle:"\(state.compact) · \(state.detail)")
+        let stage=focused.map { ActivityPresentation.stage($0).1 } ?? state.detail
+        let detail=state.total > 1 && state.hasAmount ? state.doneCount : stage
+        let subtitle=state.hasAmount ? "\(state.compact) · \(detail)" : detail
+        job.updateTitle(name.isEmpty ? tr("拾流"):name,subtitle:subtitle)
     }
 
     private func complete(_ success:Bool){

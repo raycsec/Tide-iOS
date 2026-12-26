@@ -2,6 +2,7 @@ import Foundation
 
 enum WebTest {
     static func run()throws {
+        try SourceChecks.run()
         let url=URL(string:"https://example.org/work/index.html")!
         let root=Resolver.Page(url:url,body:#"""
         <title>Example Gallery</title>
@@ -109,5 +110,234 @@ enum WebTest {
         let plan=try DASH.plan(list,ref:clip.stream!)
         precondition(plan.count==2 && plan.video[1].range?.count==900)
         print("PASS: HLS variants, audio, rotated AES-128 declarations, byte ranges, static DASH and protected-stream rejection")
+        try StreamLimitChecks.run()
+    }
+}
+
+/// Synthetic public metadata only. These fixtures never contact the sites.
+private enum SourceChecks {
+    static func run() throws {
+        try platformRows()
+        try documents()
+        limits()
+        print("PASS: platform metadata, selected posts, Live Photos, multiple movies, article captions and bounded scans")
+    }
+
+    private static func platformRows() throws {
+        func page(_ url: String, _ body: String) -> Resolver.Page { .init(url: URL(string:url)!, body:body) }
+        let xhs = page("https://www.rednote.com/explore/selected", #"""
+        <script>window.__INITIAL_STATE__={"note":{"noteDetailMap":{
+          "different":{"note":{"desc":"Other post","imageList":[{"url":"https://cdn.example.org/other.jpg"}]}},
+          "selected":{"note":{"title":"Note","desc":"Key:undefined, [话题]#","missing":undefined,"user":{"nickName":"Author"},
+          "image_list":[null,{"url_original":"https://cdn.example.org/one.jpg","live_photo":{"media":{"stream":{
+          "h264":[{"master_url":"https://cdn.example.org/live.mp4","duration":2600}]}}}},
+          {"url":"https://cdn.example.org/one.jpg"},{"url":"https://cdn.example.org/wrong.mp4"}],
+          "video":{"media":{"stream":{"hevc":[{"master_url":"https://cdn.example.org/main.mp4",
+            "backup_urls":["https://cdn.example.org/main.mp4","https://cdn.example.org/backup.mp4"]},
+            {"master_url":"https://cdn.example.org/private.mp4","is_drm":true}]}}}}}
+        }}};</script>
+        """#)
+        guard let note = Resolver.red(xhs) else { preconditionFailure("Expected RedNote data") }
+        precondition(note.images.count == 1 && note.images[0].motionMillis == 2600)
+        precondition(note.videos.count == 1 && note.videos[0].urls.count == 2)
+        precondition(note.author == "Author" && note.caption == "Note\n\nKey:undefined, #")
+        precondition(Resolver.red(page("https://www.rednote.com/explore/missing",xhs.body)) == nil)
+
+        let douyin = page("https://www.douyin.com/note/123456789012", #"""
+        _ROUTER_DATA={"loaderData":{"detail":{"itemList":[
+          {"awemeId":"999999999999","desc":"Other post","images":[]},
+          {"awemeId":"123456789012","desc":"A post","author":{"nickName":"Writer"},
+           "imagePostInfo":{"images":[{"displayImage":{"urlList":["https://cdn.example.org/d.png"]},
+           "video":{"playAddr":{"urlList":["https://cdn.example.org/motion.mov"]}}}]},
+           "video":{"bitRate":[{"gearName":"HD","playAddr":{"urlList":["https://cdn.example.org/movie.mp4"]}},
+               {"playAddr":{"urlList":["https://cdn.example.org/block.mp4"],"isEncrypted":1}}],
+             "playAddr":{"urlList":["https://cdn.example.org/movie.mp4"]}}}
+        ]}}}
+        """#)
+        guard let clip = Resolver.douyin(douyin) else { preconditionFailure("Expected Douyin data") }
+        precondition(clip.images.first?.motion.first?.lastPathComponent == "motion.mov")
+        precondition(clip.videos.count == 1 && clip.videos.first?.tag == "HD")
+        precondition(clip.caption == "A post" && clip.author == "Writer")
+
+        let weibo = page("https://m.weibo.cn/detail/1234567890", #"""
+        $render_data=[{"status":{"idstr":"1234567890","text":"short","user":{"screen_name":"Author"},
+        "longText":{"longTextContent":"First<br>Second &amp; &#x4E09;"},
+        "pic_ids":["b","a"],"pic_infos":{"a":{"large":{"url":"https://img.example.org/a.jpg"}},
+        "b":{"largest":{"url":"https://img.example.org/b.jpg"}}},
+        "mix_media_info":{"items":[{"type":"video","data":{"media_info":{"playback_list":[
+          {"play_info":{"url":"https://media.example.org/v1.mp4","width":1920}},
+          {"play_info":{"url":"https://media.example.org/v1-alt.mp4","width":960}}]}}},
+          {"type":"video","data":{"media_info":{"stream_url":"https://media.example.org/v2.mp4"}}}]}}}]
+        """#)
+        guard let status = Resolver.weiboPage(weibo) else { preconditionFailure("Expected Weibo status") }
+        precondition(status.images.map { $0.urls[0].lastPathComponent } == ["b.jpg","a.jpg"])
+        precondition(status.videos.count == 3 && status.clipGroups.count == 2)
+        precondition(status.caption == "First\nSecond & 三" && status.author == "Author")
+
+        let part = URL(string:"https://www.bilibili.com/video/BV1234567890?p=2")!
+        let video: Object = ["title":"Series","desc":"Body","pages":[["part":"First"],
+            ["part":"Second","dimension":["width":640,"height":360],"first_frame":"https://img.example.org/p2.jpg"]]]
+        let direct: Object = ["durl":[["url":"https://cdn.example.org/clear.mp4"]]]
+        let selected = Resolver.biliPost(url:part,info:video,play:direct)
+        precondition(selected.title == "Series · Second" && selected.videos.first?.w == 640)
+        precondition(selected.cover?.lastPathComponent == "p2.jpg")
+        let restricted = Resolver.biliPost(url:part,info:video,play:direct.merging(["is_drm":1]) { $1 })
+        precondition(restricted.videos.isEmpty && restricted.warning != nil)
+        let dynamic: Object = ["modules":["module_author":["name":"Host"],"module_dynamic":["desc":["text":"Look"],
+            "major":["draw":["items":[["src":"https://img.example.org/art.jpg"]]]]]]]
+        precondition(Resolver.biliDynamic(dynamic,url:part)?.images.first?.urls.first?.lastPathComponent == "art.jpg")
+
+        let youtube = page("https://www.youtube.com/watch?v=AAAAAAAAAAA", #"""
+        ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"microformat":{"playerMicroformatRenderer":{
+          "title":{"simpleText":"Title"},"description":{"runs":[{"text":"Scene "},{"text":"notes"}]},
+          "ownerChannelName":"Presenter","thumbnail":{"thumbnails":[{"url":"https://img.example.org/large.jpg","width":1920,"height":1080},
+          {"url":"https://img.example.org/small.jpg","width":480,"height":270}]}}},
+          "streamingData":{"formats":[{"mimeType":"video/mp4","url":"https://v.googlevideo.com/play","isEncrypted":true},
+            {"mimeType":"video/mp4","url":"https://example.org/wrong-host.mp4"},
+            {"mimeType":"video/mp4","url":"https://v.googlevideo.com/clear.mp4"}]}}
+        """#)
+        let movie = try YouTubeSource.extract(youtube)
+        precondition(movie.caption == "Title\n\nScene notes" && movie.author == "Presenter")
+        precondition(movie.videos.count == 1 && movie.cover?.lastPathComponent == "large.jpg" && movie.images[0].urls.count == 2)
+    }
+
+    private static func documents() throws {
+        let source = URL(string: "https://example.org/feature/")!
+        let html = #"""
+          <meta property="og:description" content="Teaser">
+          <script type="application/ld+json">
+          {"@graph":[{"@type":["NewsArticle","Article"],"headline":"A &amp; B","author":[{"name":"Editor"}],
+           "articleBody":"First\nSecond &#x1F30A;","image":["photo.jpg",{"@type":"ImageObject","contentUrl":"raw?id=2"}],
+           "video":{"@type":"VideoObject","contentUrl":"video?id=1","encodingFormat":"video/mp4","width":720},
+           "publisher":{"logo":{"contentUrl":"ignore.jpg"}}},
+           {"@type":"VideoObject","contentUrl":"protected.mp4","drmType":1}]}
+          </script>
+          <main><article>Fallback</article></main>
+          <img src="photo.jpg#anchor"><img src="wrong.pdf"><video src="ignore.png"></video>
+          <video><source type="text/html" src="bad.mp4"></video>
+        """#
+        let post = ExpandedWeb.extract(.init(url:source,body:html),site:.web)
+        precondition(post.caption == "A & B\n\nFirst\nSecond 🌊" && post.author == "Editor")
+        precondition(post.images.count == 2 && post.videos.count == 1 && post.videos[0].w == 720)
+        let meta = ExpandedWeb.extract(.init(url:source,body:#"""
+            <meta property="og:video" content="/movie?id=1"><meta property="og:video:type" content="video/mp4">
+            <meta property="og:video:width" content="1080"><meta property="og:video" content="/movie?id=2">
+            <meta property="og:video:type" content="video/mp4"><meta property="og:video:width" content="720">
+            <meta property="og:video" content="invalid.mp4"><meta property="og:video:type" content="text/html">
+            """#),site:.web)
+        precondition(meta.videos.map { $0.w } == [1080,720])
+        precondition(PageText.html("Visible<script>hidden") == "Visible")
+        let fallback = ExpandedWeb.extract(.init(url:source,body:"<title>Headline</title><article><nav>Nav</nav><p>One</p><p>Two &lt; 3</p></article>"),site:.web)
+        precondition(fallback.caption == "Headline\n\nOne\nTwo < 3")
+        let text = ExpandedWeb.extract(.init(url:source,body:"  Plain\n\nText  ",mime:"text/plain"),site:.web)
+        precondition(text.hasCaption && text.caption == "Plain\n\nText")
+        let json = ExpandedWeb.extract(.init(url:source,body:#"{"@type":"Article","headline":"Title only"}"#,mime:"application/ld+json"),site:.web)
+        precondition(json.hasCaption && json.caption == "Title only")
+        let placeholder = Post(source:source,site:.web,title:"Example",generatedTitle:true)
+        precondition(!placeholder.hasCaption && !Post(source:source,site:.web,title:"\u{200B}",text:"\u{FEFF} \n").hasCaption)
+        let legacy = try JSONDecoder().decode(Post.self,from:JSONEncoder().encode(text))
+        precondition(legacy.hasCaption && legacy.caption == text.caption)
+    }
+
+    private static func limits() {
+        precondition(PageText.limit("a🌊b",bytes:4) == "a")
+        precondition(PageJSON.decode(String(repeating:"[",count:64)+"0"+String(repeating:"]",count:64)) == nil)
+        precondition(PageJSON.decode(String(repeating:" ",count:WebLimits.metadataBytes+1)) == nil)
+        precondition(WebNetwork.permitsDocument("application/ld+json") && !WebNetwork.permitsDocument("application/pdf"))
+        let source = URL(string:"https://example.org/")!
+        let links = (0..<(WebLimits.alternatives+12)).map { source.appendingPathComponent("\($0).jpg") }
+        var catalog = WebCatalog(url:source)
+        catalog.image(links,origin:.page)
+        catalog.image([links.first!, links.last!], origin:.dynamic)
+        precondition(catalog.post.images.count == 1 && catalog.post.images[0].urls.count == WebLimits.alternatives)
+        for index in 0...WebLimits.dependencies {
+            catalog.dependency(source.appendingPathComponent("\(index).css"),mode:.css,depth:1)
+        }
+        precondition(catalog.dependencies.count == WebLimits.dependencies && catalog.info.omitted > 0)
+        for index in 0...WebLimits.manifests {
+            catalog.video(source.appendingPathComponent("\(index).m3u8"),origin:.page)
+        }
+        precondition(catalog.post.videos.count == WebLimits.manifests)
+        let budget = WebReadBudget(consumed: WebLimits.supplementalBudget - 5)
+        precondition(budget.charge(5) && !budget.charge(1) && !budget.charge(-1) && budget.remaining == 0)
+        precondition(WebLink.target("https://127.0.0.1/unsafe",at:source) == nil)
+        precondition(WebLink.target("https://user@example.org/hide",at:source) == nil)
+        precondition(WebLink.target(String(repeating:"a",count:WebLimits.urlBytes+1),at:source) == nil)
+        precondition(Object(dictionaryLiteral:("fps","1e309")).frames == nil)
+    }
+}
+
+private enum StreamLimitChecks {
+    static func run() throws {
+        let base=URL(string:"https://media.example.org/path/source.mpd")!
+        let direct=StreamSlice(url:base.appendingPathExtension("mp4"))
+        func part(_ start:Int64,_ length:Int64)->StreamSlice {
+            StreamSlice(url:direct.url,range:StreamSlice.Interval(start,length)!)
+        }
+        let ordered=StreamPlan(video:[part(300,10),part(100,100)],sound:[part(200,100)])
+        let restored=try JSONDecoder().decode(StreamPlan.self,from:JSONEncoder().encode(ordered)).validated()
+        precondition(restored[0].range?.offset==300 && restored.count==3)
+        for plan in [
+            StreamPlan(video:[direct,direct]),
+            StreamPlan(video:[direct,part(10,20)]),
+            StreamPlan(video:[part(100,100),part(199,20)]),
+            StreamPlan(video:[part(100,30)],sound:[part(120,20)]),
+            StreamPlan(video:Array(repeating:direct,count:StreamLimits.slices+1))
+        ] {precondition((try? plan.validated())==nil)}
+        precondition(StreamSlice.Interval(Int64.max,1)==nil)
+        let repeated="#EXTM3U\n#EXT-X-BYTERANGE:10@0\n#EXT-X-BYTERANGE:10@10\nclip.ts\n#EXT-X-ENDLIST"
+        precondition((try? HLS.media(.init(url:base,body:repeated)))==nil)
+        let recursive="#EXTM3U\nsource.mpd\n#EXT-X-ENDLIST"
+        precondition((try? HLS.media(.init(url:base,body:recursive)))==nil)
+        for template in [
+            #"<SegmentTemplate media="c-$Number$.m4s" duration="1" endNumber="9223372036854775807"/>"#,
+            #"<SegmentTemplate media="c-$Time$.m4s"><SegmentTimeline><S d="1" r="9223372036854775807"/></SegmentTimeline></SegmentTemplate>"#,
+            #"<SegmentTemplate media="c-$Time$.m4s"><SegmentTimeline><S d="1" r="-1"/><S t="9223372036854775807" d="1"/></SegmentTimeline></SegmentTemplate>"#
+        ] {
+            let document="<MPD><Period><AdaptationSet contentType='video'>"+template+"<Representation id='v'/></AdaptationSet></Period></MPD>"
+            do {
+                _=try DASH.plan(.init(url:base,body:document),ref:StreamRef(kind:.dash,videoID:"0/v"))
+                preconditionFailure("unbounded DASH template")
+            }catch StreamIssue.tooLarge {}
+        }
+
+        let fm=FileManager.default,folder=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:folder)}
+        let original=Data("still intact".utf8),out=folder.appendingPathComponent("video.mp4")
+        try original.write(to:out)
+        let staged=folder.appendingPathComponent("received.bin")
+        try Data([1,2,3]).write(to:staged)
+        for length:Int64 in [2,4] {
+            do {
+                try StreamOutput.copyAcrossVolumes(staged,at:out,size:length,capacity:{_,_ in true})
+                preconditionFailure("published changed source")
+            }catch let failure as CocoaError {precondition(failure.code == .fileReadCorruptFile)}
+            precondition((try? Data(contentsOf:out))==original)
+            precondition(!fm.fileExists(atPath:out.appendingPathExtension("incoming").path))
+        }
+        try StreamOutput.copyAcrossVolumes(staged,at:out,size:3,capacity:{_,_ in true})
+        precondition((try? Data(contentsOf:out))==Data([1,2,3]) && !fm.fileExists(atPath:staged.path))
+        try original.write(to:out)
+        var plan=SegmentPlan.foreground(8*SegmentPlan.first,lanes:2,validator:"\"a\"")!
+        for i in plan.pieces.indices {
+            let bytes=Data(repeating:UInt8(i),count:Int(plan.pieces[i].count))
+            try bytes.write(to:folder.appendingPathComponent("part-\(i)"))
+            plan.pieces[i].done=true
+        }
+        do {
+            _=try plan.stage(at:folder){_ in throw CocoaError(.fileWriteOutOfSpace)}
+            preconditionFailure("ignored capacity check")
+        }catch let failure as CocoaError {precondition(failure.code == .fileWriteOutOfSpace)}
+        let bad=folder.appendingPathComponent("part-1")
+        try Data().write(to:bad)
+        precondition((try? StreamOutput.install(bad,at:out))==nil)
+        precondition((try? plan.concatenate(at:folder,output:out))==nil)
+        precondition((try? Data(contentsOf:out))==original)
+        precondition(!fm.fileExists(atPath:folder.appendingPathComponent("assembled.tmp").path))
+        precondition((try? StreamOutput.length(folder.appendingPathComponent("part-0")))==plan.pieces[0].count)
+        let malformed=Segment(start:Int64.min,end:Int64.max,done:true)
+        precondition(malformed.count==0)
+        print("PASS: bounded HLS and DASH expansion, disjoint ranges, interrupted assembly preserves previous output and verified pieces")
     }
 }

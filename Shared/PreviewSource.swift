@@ -112,11 +112,12 @@ actor PreviewIndex {
         legacy.removeAll()
     }
     private func decode(_ url: URL) -> PhotoIndex.Reference? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(PhotoIndex.Reference.self, from: data)
+        PhotoIndex.readReference(url)
     }
     private func refresh() {
         let root = PhotoIndex.root
+        guard StorageMaintenance.directory(Space.root), StorageMaintenance.directory(root)
+        else { purge(); return }
         let time = (try? FileManager.default.attributesOfItem(atPath: root.path)[.modificationDate]) as? Date
         if time == stamp { return }
         purge()
@@ -141,7 +142,8 @@ actor PreviewIndex {
             if let cached = references[key] { refs += cached }
             else if let files = paths[key] {
                 let saved = files.compactMap { decode($0) }
-                references[key] = saved
+                if references.count >= 512, let old = references.keys.first { references[old] = nil }
+                if saved.count <= 64 { references[key] = saved }
                 refs += saved
             }
         }

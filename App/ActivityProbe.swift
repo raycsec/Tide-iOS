@@ -94,6 +94,7 @@ import UIKit
         let source = try await cover(failed ? "failed" : "partial", image, for: asset, site: post.site)
         var row = Transfer(title:post.title,site:post.site,asset:asset,album:true,retries:0,source:address,traceID:post.id)
         row.phase = .failed
+        row.responseIssueCode = URLError.Code.timedOut.rawValue
         let presentation = ActivityPresentation()
         presentation.include(row)
         var rows = [row]
@@ -104,6 +105,7 @@ import UIKit
                 other.asset = Resource(kind:kind,urls:[address])
                 if kind == .video {post.videos.append(other.asset)} else {post.images.append(other.asset)}
                 other.phase = .finished
+                other.responseIssueCode = nil
                 other.saved = true
                 rows.append(other)
             }
@@ -156,8 +158,12 @@ import UIKit
         var row = Transfer(title: post.title, site: post.site, asset: selected, album: true, retries: 2,
                            source: post.source, traceID: post.id)
         row.phase = .running
-        row.receivedBytes = 4_500_000
-        row.progress = 0.375
+        // Exercise the actual callback path. The engine reserves a portion
+        // for saving, but the file and queue must agree with 4.5 / 12 MB.
+        row.observe(bytes: 4_500_000, expected: 12_000_000, part: nil, partner: false)
+        guard row.visibleProgress == 0.375, TransferReadout.amount(row) == "37%" else {
+            throw Problem("queue amount disagrees with verified byte ratio")
+        }
         var other = row
         other.id = UUID()
         other.asset = post.images[0]
@@ -168,7 +174,17 @@ import UIKit
         queued.created = row.created.addingTimeInterval(-1)
         queued.phase = .waiting
         queued.receivedBytes = nil
+        queued.primaryTotalBytes = nil
         queued.progress = 0
+
+        var deferred = other
+        deferred.phase = .waiting
+        deferred.pendingStart = .resume
+        guard ActivityPresentation.focus([deferred, queued], current: deferred.id, first: deferred.id)?.id == queued.id,
+              ActivityPresentation.focus([queued, row, deferred], current: deferred.id, first: deferred.id)?.id == row.id,
+              ActivityPresentation.stage(deferred).0 == .queued else {
+            throw Problem("an unsubmitted file stole focus from an admitted transfer")
+        }
 
         let images = ActivityPresentation()
         for item in [other, queued, row] { images.include(item) }
@@ -195,6 +211,7 @@ import UIKit
         guard let info = active.overview, info.platform == post.site.label, info.contents == post.summary,
               active.total == 3, active.completed == 2, active.percent == 79, active.picture == fifth,
               let file = active.current, file.id == row.id, file.percent == 37,
+              file.expected == 12_000_000, file.expectedLabel != nil, file.step == .receiving,
               file.index == 3, file.name == row.title, file.received == row.receivedBytes else {
             throw Problem("focused file, image or batch counters")
         }
@@ -210,8 +227,25 @@ import UIKit
         unknown.overview = singleton.describe([stream])
         unknown.current = singleton.select([stream])
         unknown = unknown.withThumbnail(singleton.picture, attributes: attributes)
+        var waiting = row
+        waiting.phase = .waiting
+        waiting.receivedBytes = nil
+        waiting.primaryTotalBytes = nil
+        waiting.progress = 0
+        let queuedStep = singleton.select([waiting])?.step
+        waiting.phase = .running
+        let connection = singleton.select([waiting])?.step
+        waiting.attempt = 1
+        let retry = singleton.select([waiting])
+        waiting.phase = .processing
+        let saving = singleton.select([waiting])?.step
         singleton.cancel()
+        guard queuedStep == .queued, connection == .connecting, retry?.step == .retry,
+              retry?.stage == fmt("重试 %ld", 1), retry?.percent == nil, saving == .processing else {
+            throw Problem("queue, connection, retry or save represented as measurable progress")
+        }
         guard let unbounded = unknown.current, unbounded.index == 1, unbounded.percent == nil, unbounded.byteLabel != nil,
+              unbounded.expected == nil, unbounded.unknownSize, unknown.showsBytes, unknown.fraction == nil,
               unknown.picture == fifth else { throw Problem("unknown-length file must show received bytes") }
 
         // Force a focus change through an uncached intermediate resource.
@@ -274,7 +308,8 @@ import UIKit
 
     static func systemFixture() async throws -> SystemFixture {
         if FileManager.default.fileExists(atPath: SystemFixture.file.path) {
-            return try JSONDecoder().decode(SystemFixture.self, from: Data(contentsOf: SystemFixture.file))
+            let sample = try JSONDecoder().decode(SystemFixture.self, from: Data(contentsOf: SystemFixture.file))
+            if sample.state.current?.expected == 12_000_000 { return sample }
         }
         let item = Resource(kind: .image, urls: [])
         let bytes = try await cover("current file", galleryPhoto(), for: item, site: .red)
@@ -285,7 +320,7 @@ import UIKit
         totals.include(.running, progress: 0.375, received: 4_500_000, kind: .photo)
         var state = totals.snapshot(at: Date(), minutes: 15)
         state.current = .init(id: UUID(), name: title, index: 3, media: .photo, progress: 0.375,
-                              received: state.received, stage: tr("正在下载"))
+                              received: state.received, stage: tr("正在下载"), expected: 12_000_000, step: .receiving)
         state.overview = .init(platform: Site.red.label, contents: MediaText.photos(3))
         return SystemFixture(attributes: attributes, state: state.withThumbnail(bytes, attributes: attributes))
     }
@@ -309,15 +344,15 @@ import UIKit
             .background(.black, in: Circle())
     }
 
-    private static func expanded(_ title: String, state: State) -> some View {
+    private static func expanded(_ title: String, state: State, stale: Bool = false) -> some View {
         VStack(spacing: 5) {
             HStack(spacing: 0) {
                 IslandHeaderLeading(state: state)
                 Spacer(minLength: 108)
-                IslandHeaderTrailing(state: state)
+                IslandHeaderTrailing(state: state, stale: stale)
             }
-            IslandHeaderCenter(state: state)
-            DownloadActivityView(title: title, state: state, expanded: true)
+            IslandHeaderCenter(state: state, stale: stale)
+            DownloadActivityView(title: title, state: state, expanded: true, stale: stale)
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
         .background(.black, in: .rect(cornerRadius: 36))
@@ -327,6 +362,43 @@ import UIKit
         DownloadActivityView(title: title, state: state)
             .padding(.horizontal, 18).padding(.vertical, 15)
             .background(Color.surface, in: .rect(cornerRadius: 24))
+    }
+
+    // Measure intrinsic content before imposing an ActivityKit height. A frame
+    // capped at 160 would hide overflow from the test. The full-size boards
+    // below exercise regular type at 358 pt. Here use the narrower proposal
+    // and the largest supported text size, including all fallback paths.
+    private static func verifyRegions(_ fixture: ArtFixture) throws {
+        func measure<V: View>(_ view: V, _ name: String, width: CGFloat, height: CGFloat) throws {
+            let host = UIHostingController(rootView: view.dynamicTypeSize(.accessibility3))
+            host.safeAreaRegions = []
+            let size = host.sizeThatFits(in: CGSize(width: width, height: 400))
+            guard size.width > 0, size.width <= width + 0.5, size.height > 0, size.height <= height else {
+                throw Problem("\(name) has size \(size) with a \(width) × \(height) pt budget")
+            }
+        }
+        let active = fixture.active, unknown = fixture.unknown, failure = fixture.failure.state
+        var totals = ActivityTotals()
+        totals.include(.complete, album: true, kind: .photo)
+        let warning = totals.snapshot(at: Date(), minutes: 15)
+        guard active.spokenLabel == tr("正在下载"), active.spokenValue.contains("79%"),
+              active.spokenValue.contains("37%"), active.spokenValue.contains(active.doneCount),
+              !active.spokenValue.contains(fixture.post.title),
+              let bytes = unknown.amountBytes, unknown.spokenValue.contains(bytes),
+              unknown.spokenValue.contains(tr("大小未知")), !unknown.spokenValue.contains("%"),
+              failure.spokenLabel == tr("下载失败"), failure.spokenValue == tr("连接超时"),
+              warning.spokenLabel == tr("未能存入相册"), warning.spokenValue == tr("已保存在下载中"),
+              UIImage(systemName: warning.statusSymbol) != nil else {
+            throw Problem("unlabeled progress, missing file size or inconsistent outcome in VoiceOver text")
+        }
+        for state in [active, unknown, fixture.complete, fixture.partial.state, failure, warning] {
+            let name = state.resultTitle
+            try measure(IslandValue(state: state, limited: true), name + " limited", width: 28, height: 28)
+            try measure(IslandMark(state: state, minimal: true), name + " minimal", width: 28, height: 28)
+            try measure(expanded(fixture.post.title, state: state), name + " expanded", width: 320, height: 160)
+            try measure(lockScreen(fixture.post.title, state: state), name + " lock", width: 320, height: 160)
+        }
+        try measure(expanded(fixture.post.title, state: active, stale: true), "stale", width: 320, height: 160)
     }
 
     private static func gallery(_ fixture: ArtFixture, dark: Bool) -> some View {
@@ -425,6 +497,7 @@ import UIKit
             return
         }
         var symbols = Set(TransferAttributes.Phase.allCases.map(\.symbol))
+        symbols.formUnion(TransferAttributes.Current.Step.allCases.map(\.symbol))
         for kind in TransferAttributes.Media.allCases {
             symbols.insert(kind.symbol(count: 1))
             symbols.insert(kind.symbol(count: 3))
@@ -448,6 +521,8 @@ import UIKit
         }
         lines.append("PASS: four distinct Live Activity thumbnails for running, complete, partial and failed")
         do {
+            try verifyRegions(fixture)
+            lines.append("PASS: VoiceOver readouts, 28 pt gauges, 320 pt expanded and Lock Screen layouts within 160 pt")
             let attributes = TransferAttributes(title:TransferAttributes.short(String(repeating:"🟡",count:300)),batchID:UUID())
             let payload = fixture.active.withThumbnail(fixture.active.picture, attributes:attributes)
             let cost = try JSONEncoder().encode(attributes).count + JSONEncoder().encode(payload).count
@@ -536,19 +611,20 @@ import UIKit
         // A slow progress callback followed by a burst must publish the
         // latest measurement, even if no further callback arrives.
         for percent in 55...60 {
-            row.progress = Double(percent) / 100
-            row.receivedBytes = Int64(percent) * 100_000
+            row.observe(bytes: Int64(percent) * 100_000, expected: 10_000_000, part: nil, partner: false)
             currentRows = [row]
             subject.changed(row, rows: currentRows)
         }
         for _ in 0..<40 {
             let state = card.content.state
-            if state.picture == fixture.active.picture, state.current?.id == row.id, state.current?.percent == 60 { break }
+            if state.picture == fixture.active.picture, state.current?.id == row.id, state.current?.percent == 60,
+               state.current?.expected == row.expectedBytes { break }
             try? await Task.sleep(for:.milliseconds(80))
         }
         let observedState = card.content.state
         let activeImage = observedState.picture
-        if activeImage == fixture.active.picture, observedState.current?.id == row.id, observedState.current?.percent == 60 {
+        if activeImage == fixture.active.picture, observedState.current?.id == row.id, observedState.current?.percent == 60,
+           observedState.current?.expected == 10_000_000 {
             lines.append("PASS: ActivityKit delivered the selected file with its own progress and thumbnail")
         } else {
             lines.append("NOTE: simulator did not deliver the active file and progress together")

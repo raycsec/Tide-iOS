@@ -63,6 +63,41 @@ final class ViewerControls: XCTestCase {
         XCTAssertTrue(pick.waitForExistence(timeout:8))
         XCTAssertEqual(confirm.label,saved)
         print("BATCH-HIT",initial,saved)
+        checkCaptionSelection(in:app)
+    }
+
+    @MainActor
+    private func checkCaptionSelection(in app:XCUIApplication) {
+        // The first sample contains a real body and two local media choices.
+        // Exercise the text branch without invoking Files or the pasteboard.
+        let picker=app.descendants(matching:.any)["batch.media"]
+        XCTAssertTrue(picker.waitForExistence(timeout:8),app.debugDescription)
+        picker.tap()
+        // Native inline picker menus can expose just the localized title.
+        let option=app.descendants(matching:.any).matching(NSPredicate(
+            format:"identifier == %@ OR label == %@ OR label == %@","batch.captionMode","文案","Caption"
+        )).firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout:8),app.debugDescription)
+        option.tap()
+        let save=app.buttons["batch.saveCaptions"]
+        XCTAssertTrue(save.waitForExistence(timeout:8),app.debugDescription)
+        XCTAssertTrue(app.buttons["batch.download"].waitForNonExistence(timeout:5))
+        let all=app.buttons["batch.selectAll"]
+        all.tap() // The previous check left the first post unchecked.
+        XCTAssertTrue(save.isEnabled)
+        let full=save.label
+        all.tap()
+        XCTAssertFalse(save.isEnabled)
+        app.buttons["batch.pick.0"].tap()
+        XCTAssertTrue(save.isEnabled && save.isHittable)
+        XCTAssertNotEqual(save.label,full)
+        let single=save.label
+        app.buttons["batch.preview.0"].tap()
+        let detail=app.buttons["detail.saveCaption"]
+        if !detail.waitForExistence(timeout:6) || !detail.isHittable {app.swipeUp()}
+        XCTAssertTrue(detail.waitForExistence(timeout:8),app.debugDescription)
+        XCTAssertTrue(detail.isEnabled && detail.isHittable,app.debugDescription)
+        print("BATCH-HIT caption",full,single,detail.label)
     }
 
     @MainActor

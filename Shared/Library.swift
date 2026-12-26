@@ -14,19 +14,72 @@ enum Library {
     static func add(_ item:Transfer) async throws {
         guard await prepare() else {throw Problem("请允许添加到相册，文件仍保留在下载中。")}
         let main=item.resultURL
-        let marker=PhotoIndex.Pending()
-        try await PHPhotoLibrary.shared().performChanges {
-            let create=PHAssetCreationRequest.forAsset()
-            create.addResource(with:item.asset.kind == .video ? .video:.photo,fileURL:main,options:nil)
-            if item.asset.kind == .live {
-                create.addResource(with:.pairedVideo,fileURL:item.file("paired.mov"),options:nil)
+        let files=item.asset.kind == .live ? [main,item.file("paired.mov")]:[main]
+        try await MediaAssembly.perform(files,at:main) { _ in
+            try Task.checkCancellation()
+            let marker=PhotoIndex.Pending()
+            try await PHPhotoLibrary.shared().performChanges {
+                let create=PHAssetCreationRequest.forAsset()
+                create.addResource(with:item.asset.kind == .video ? .video:.photo,fileURL:main,options:nil)
+                if item.asset.kind == .live {
+                    create.addResource(with:.pairedVideo,fileURL:item.file("paired.mov"),options:nil)
+                }
+                marker.id=create.placeholderForCreatedAsset?.localIdentifier
             }
-            marker.id=create.placeholderForCreatedAsset?.localIdentifier
+            if let id=marker.id {PhotoIndex.append(id,transfer:item)}
         }
-        if let id=marker.id {PhotoIndex.append(id,transfer:item)}
     }
+
+    private struct TrackLength {
+        let kind: AVMediaType
+        let seconds: Double
+        let fps: Double
+        init(_ track: AVAssetTrack, seconds: Double) async {
+            kind=track.mediaType
+            self.seconds=seconds
+            fps=track.mediaType == .video ? Double((try? await track.load(.nominalFrameRate)) ?? 0):0
+        }
+    }
+
+    /// A complete video track can conceal truncated audio in the overall
+    /// movie duration. Compare each kind independently of track order.
+    private static func validateTracks(_ asset:AVURLAsset,against expected:[TrackLength])async throws {
+        for kind in [AVMediaType.video,.audio] {
+            let source=expected.filter{$0.kind==kind}.sorted{$0.seconds>$1.seconds}
+            guard !source.isEmpty else{continue}
+            let tracks=try await asset.loadTracks(withMediaType:kind)
+            guard tracks.count>=source.count else{throw DownloadBudget.Failure.invalid}
+            var durations=[Double]()
+            for track in tracks {
+                try Task.checkCancellation()
+                let duration=try await track.load(.timeRange).duration.seconds
+                guard duration.isFinite,duration>=0 else{throw DownloadBudget.Failure.invalid}
+                durations.append(duration)
+            }
+            for (before,after) in zip(source,durations.sorted(by:>)) {
+                guard MediaAssembly.completeDuration(after,expected:before.seconds,fps:before.fps) else{
+                    throw DownloadBudget.Failure.invalid
+                }
+            }
+        }
+    }
+
     static func merge(_ input:URL,audio:URL,out:URL) async throws {
+        try Task.checkCancellation()
+        let working=out.appendingPathExtension("building.mov")
+        try await MediaAssembly.perform([input,audio],at:out,prepare:{
+            let fm=FileManager.default
+            if fm.fileExists(atPath:working.path) {try fm.removeItem(at:working)}
+        }) { allowance in
+            defer {try? FileManager.default.removeItem(at:working)}
+            try await mergeTracks(input,audio:audio,working:working,allowance:allowance)
+            try Task.checkCancellation()
+            try StreamOutput.install(working,at:out)
+        }
+    }
+    private static func mergeTracks(_ input:URL,audio:URL,working:URL,allowance:Int64)async throws {
         let c=AVMutableComposition()
+        var expected=[TrackLength]()
         for (url,kind) in [(input,AVMediaType.video),(audio,AVMediaType.audio)] {
             let src=AVURLAsset(url:url)
             guard let track=try await src.loadTracks(withMediaType:kind).first,
@@ -34,42 +87,46 @@ enum Library {
                 throw Problem("当前设备不能合并此编码，两个原始文件均已保留。")
             }
             let range=try await track.load(.timeRange)
+            guard range.duration.seconds.isFinite,range.duration.seconds>0 else{throw DownloadBudget.Failure.invalid}
+            expected.append(await TrackLength(track,seconds:range.duration.seconds))
             try dest.insertTimeRange(range,of:track,at:.zero)
             if kind == .video {dest.preferredTransform=try await track.load(.preferredTransform)}
         }
-        try? FileManager.default.removeItem(at:out)
+        try Task.checkCancellation()
         guard let exporter=AVAssetExportSession(asset:c,presetName:AVAssetExportPresetPassthrough) else{throw Problem("原始轨道无法合并，可在下载中导出。")}
-        try await exporter.export(to:out,as:.mov)
+        exporter.fileLengthLimit=allowance
+        let limit=MediaAssembly.OutputLimit(file:working,maximum:allowance)
+        try await limit.observe {try await exporter.export(to:working,as:.mov)}
+        try MediaAssembly.validate([working],maximum:allowance)
+        let written=AVURLAsset(url:working)
+        let duration=try await written.load(.duration).seconds
+        let sourceDuration=try await c.load(.duration).seconds
+        guard MediaAssembly.completeDuration(duration,expected:sourceDuration) else{throw DownloadBudget.Failure.invalid}
+        try await validateTracks(written,against:expected)
     }
     static func pair(_ photo:URL,motion:URL,output:URL,video:URL) async throws {
         try Task.checkCancellation()
-        let fm=FileManager.default
-        // Keep both originals and any existing pair intact while writing.
-        // A killed preview must not leave a half-written MOV in PairCache.
-        let stillWork=output.appendingPathExtension("building.jpg")
-        let movieWork=video.appendingPathExtension("building.mov")
-        for file in [stillWork,movieWork] where fm.fileExists(atPath:file.path) {try fm.removeItem(at:file)}
-        defer {
-            try? fm.removeItem(at:stillWork)
-            try? fm.removeItem(at:movieWork)
+        let pair=MediaAssembly.Pair(still:output,movie:video)
+        try await MediaAssembly.perform([photo,motion],at:video,prepare:{try pair.prepare()}) { allowance in
+            defer {pair.discard()}
+            let id=try LiveJPEG.prepare(photo,output:pair.stagedStill)
+            try Task.checkCancellation()
+            let stillSize=try StreamOutput.length(pair.stagedStill)
+            guard stillSize<allowance else{throw DownloadBudget.Failure.tooLarge}
+            try await pairMotion(motion,with:id,to:pair.stagedMovie,allowance:allowance-stillSize)
+            try Task.checkCancellation()
+            try MediaAssembly.validate([pair.stagedStill,pair.stagedMovie],maximum:allowance)
+            try pair.publish()
         }
-        let id=try LiveJPEG.prepare(photo,output:stillWork)
-        try Task.checkCancellation()
-        try await pairMotion(motion,with:id,to:movieWork)
-        try Task.checkCancellation()
-        // Each private transfer folder has one writer. Publish the movie
-        // last so that a valid cache hit always means both parts are ready.
-        for file in [video,output] where fm.fileExists(atPath:file.path) {try fm.removeItem(at:file)}
-        try fm.moveItem(at:stillWork,to:output)
-        do {try fm.moveItem(at:movieWork,to:video)}
-        catch {try? fm.removeItem(at:output);throw error}
     }
 
-    private static func pairMotion(_ motion:URL,with id:String,to video:URL) async throws {
+    private static func pairMotion(_ motion:URL,with id:String,to video:URL,allowance:Int64) async throws {
         let asset=AVURLAsset(url:motion)
         let duration=try await asset.load(.duration)
         let tracks=try await asset.load(.tracks)
         guard tracks.contains(where:{$0.mediaType == .video}),duration.seconds.isFinite,duration.seconds>0 else{throw Problem("实况缺少动态视频。")}
+        guard tracks.count<=32,duration.seconds<=3600 else{throw DownloadBudget.Failure.tooLarge}
+        let budget=MediaAssembly.PacketBudget(bytes:allowance,output:video)
         let reader=try AVAssetReader(asset:asset)
         let writer=try AVAssetWriter(outputURL:video,fileType:.mov)
         let marker=AVMutableMetadataItem()
@@ -79,8 +136,11 @@ enum Library {
         writer.metadata=[marker]
         typealias Samples = AVAssetReaderOutput.Provider<CMReadySampleBuffer<CMSampleBuffer.DynamicContent>>
         var pipes:[(Samples,AVAssetWriterInput.SampleBufferReceiver,Bool)]=[]
+        var expected=[TrackLength]()
         for t in tracks where t.mediaType == .video || t.mediaType == .audio {
             try Task.checkCancellation()
+            let length=try await t.load(.timeRange).duration.seconds
+            if length.isFinite && length>0 {expected.append(await TrackLength(t,seconds:length))}
             guard let hint=try await t.load(.formatDescriptions).first else {throw Problem("动态视频格式不兼容，原件已保留。")}
             let from=AVAssetReaderTrackOutput(track:t,outputSettings:nil)
             let to=AVAssetWriterInput(mediaType:t.mediaType,outputSettings:nil,sourceFormatHint:hint)
@@ -117,6 +177,7 @@ enum Library {
         // A separate producer per track observes AVFoundation backpressure.
         // Waiting for one input must not prevent the others from advancing.
         try await withThrowingTaskGroup(of:Void.self) { group in
+            group.addTask { try await budget.outputLimit.watch() }
             group.addTask {
                 try Task.checkCancellation()
                 try await metadata.append(stillGroup)
@@ -127,6 +188,7 @@ enum Library {
                     var wrote=false
                     while let packet=try await provider.next() {
                         try Task.checkCancellation()
+                        try budget.consume(packet.totalSampleSize)
                         try await receiver.append(packet)
                         wrote=true
                     }
@@ -135,7 +197,10 @@ enum Library {
                 }
             }
             do {
-                while try await group.next() != nil {}
+                // The guard only exits by throwing. Count metadata plus all
+                // track producers, and then stop its sleeping task.
+                for _ in 0...pipes.count { _=try await group.next() }
+                group.cancelAll()
             } catch {
                 // Unblock sibling producers before the group waits for them.
                 group.cancelAll()
@@ -150,5 +215,11 @@ enum Library {
         }
         await writer.finishWriting()
         guard writer.status == .completed else{throw Problem("实况视频写入失败。")}
+        try Task.checkCancellation()
+        let written=AVURLAsset(url:video)
+        guard let savedMarker=try await written.loadMetadata(for:.quickTimeMetadata).first(where:{$0.identifier == .quickTimeMetadataContentIdentifier}),
+              try await savedMarker.load(.stringValue)==id,
+              !(try await written.loadTracks(withMediaType:.metadata)).isEmpty else{throw DownloadBudget.Failure.invalid}
+        try await validateTracks(written,against:expected)
     }
 }

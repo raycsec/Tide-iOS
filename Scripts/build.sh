@@ -11,6 +11,20 @@ swiftc -parse-as-library -swift-version 5 Shared/Language.swift Shared/ActivityM
 build/check-results >> build/activity-result.txt
 swiftc -swift-version 5 -O Shared/TransferStore.swift Tests/TransferStoreTest.swift -o build/check-store
 build/check-store >> build/activity-result.txt
+swiftc -parse-as-library -swift-version 5 Shared/DownloadBudget.swift Tests/DownloadBudgetTest.swift -o build/check-budget
+build/check-budget >> build/activity-result.txt
+swiftc -parse-as-library -swift-version 5 Shared/CaptionExport.swift Tests/CaptionExportTest.swift -o build/check-caption
+build/check-caption >> build/activity-result.txt
+swiftc -parse-as-library -swift-version 5 Shared/StorageMaintenance.swift Shared/DiagnosticLog.swift Tests/StorageMaintenanceTest.swift -o build/check-storage
+build/check-storage >> build/activity-result.txt
+swiftc -parse-as-library -swift-version 5 Shared/DownloadBudget.swift Shared/Ranges.swift Shared/MediaAssembly.swift Tests/MediaAssemblyTest.swift -o build/check-media
+build/check-media >> build/activity-result.txt
+for target in APP SHARE; do
+  swiftc -parse-as-library -swift-version 5 -D "MAIN_$target" Shared/TransferAdmission.swift Tests/TransferAdmissionTest.swift -o build/check-admission
+  build/check-admission >> build/activity-result.txt
+  swiftc -parse-as-library -swift-version 5 -D "MAIN_$target" Shared/StorageMaintenance.swift Shared/PreviewLimits.swift Tests/PreviewLimitsTest.swift -o build/check-preview
+  build/check-preview >> build/activity-result.txt
+done
 cat build/activity-result.txt
 swift Scripts/icon.swift
 command -v xcodegen || brew install xcodegen
@@ -42,10 +56,16 @@ for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'Pl
   assert '127.0.0.1' not in str(p.get('NSAppTransportSecurity',{}))
   assert p['CFBundleURLTypes'][0]['CFBundleURLName']==identity
  assert p['MinimumOSVersion']=='27.3' and p['DTSDKName'].startswith('iphoneos27.3') and (target/p['CFBundleExecutable']).stat().st_size>10000
+ manifest=target/'PrivacyInfo.xcprivacy'
+ if suffix!='.activity':
+  privacy=plistlib.loads(manifest.read_bytes())
+  assert any(row['NSPrivacyAccessedAPIType']=='NSPrivacyAccessedAPICategoryDiskSpace' and 'E174.1' in row['NSPrivacyAccessedAPITypeReasons'] for row in privacy['NSPrivacyAccessedAPITypes'])
+ else:
+  assert not manifest.exists()
  assert not (target/'embedded.mobileprovision').exists()
  checks.append(' '.join([p['CFBundleIdentifier'],p['DTSDKName'],p['MinimumOSVersion']]))
 metadata=(app/'Metadata.appintents/extract.actionsdata').read_bytes()
-for intent in ['ImportLink','ResolveTideLink','QueueTideMedia','ClipboardDownload','DownloadStatus','RetryLastDownload','CopyTideCaption']:
+for intent in ['ImportLink','ResolveTideLink','QueueTideMedia','ClipboardDownload','DownloadStatus','RetryLastDownload','CopyTideCaption','ExportTideCaptions']:
  assert intent.encode() in metadata, intent
 print('Intent metadata markers',metadata.lower().count(b'tool'),metadata[:12])
 print(checks)

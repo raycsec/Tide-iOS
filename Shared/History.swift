@@ -149,7 +149,8 @@ struct HistoryItem:Codable,Identifiable {
         return parts?.string ?? url.absoluteString
     }
     var hashKey:String {SHA256.hash(data:Data(id.utf8)).map{String(format:"%02x",$0)}.joined()}
-    var snapshotURL:URL {Space.root.appendingPathComponent("Details",isDirectory:true).appendingPathComponent(hashKey+".json")}
+    private static var details:URL {Space.root.appendingPathComponent("Details",isDirectory:true)}
+    var snapshotURL:URL {Self.details.appendingPathComponent(hashKey+".json")}
     private var hiddenKey:String {"history.hidden.work."+HistoryFavorites.key(self)}
     var hiddenBefore:Date? {
         (Space.defaults.object(forKey:hiddenKey) as? Date)
@@ -175,9 +176,10 @@ struct HistoryItem:Codable,Identifiable {
         }
     }
     #endif
-    private func readSnapshot()->Post? {
+    func readSnapshot()->Post? {
         if let queued=pendingSnapshot() {return queued}
-        guard let data=try? Data(contentsOf:snapshotURL,options:.mappedIfSafe) else{return nil}
+        guard StorageMaintenance.directory(Space.root),
+              let data=StorageMaintenance.read(snapshotURL,limit:StorageMaintenance.snapshotLimit) else{return nil}
         return try? JSONDecoder().decode(Post.self,from:data)
     }
     func snapshot() async -> Post? {
@@ -224,6 +226,9 @@ struct HistoryItem:Codable,Identifiable {
     private static var cached:(data:Data,items:[HistoryItem])?
     private static func read() -> [HistoryItem]? {
         do {
+            guard StorageMaintenance.directory(Space.root) else{return nil}
+            let attributes=try FileManager.default.attributesOfItem(atPath:path.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else{return nil}
             let bytes=try Data(contentsOf:path,options:.mappedIfSafe)
             if let cached,cached.data==bytes {return cached.items}
             let decoded=try JSONDecoder().decode([HistoryItem].self,from:bytes)
@@ -231,6 +236,7 @@ struct HistoryItem:Codable,Identifiable {
             cached=(bytes,items)
             return items
         }catch CocoaError.fileReadNoSuchFile {cached=nil;return []}
+        catch CocoaError.fileNoSuchFile {cached=nil;return []}
         catch {cached=nil;return nil}
     }
     static func load()->[HistoryItem] {
@@ -262,11 +268,43 @@ struct HistoryItem:Codable,Identifiable {
             return true
         }catch{return false}
     }
-    // Only touch the work that changed. Never enumerate or expire other snapshots.
+    /// Keep every referenced snapshot, including old and unstarred records.
+    /// A missing, unreadable, replaced or corrupt index is never an empty list.
+    static func maintainSnapshots() {
+        guard !Task.isCancelled, StorageMaintenance.directory(Space.root),
+              let stamp=StorageMaintenance.Stamp(path),
+              let items=mutationLock.withLock({read()}), stamp==StorageMaintenance.Stamp(path)
+        else{return}
+        var names=Set<String>()
+        names.reserveCapacity(items.count)
+        for item in items {
+            if Task.isCancelled {return}
+            names.insert(item.hashKey+".json")
+        }
+        StorageMaintenance.trimSnapshots(in:details,keeping:names,lock:mutationLock) {
+            StorageMaintenance.directory(Space.root) && StorageMaintenance.Stamp(path)==stamp
+        }
+    }
+
+    private static func removeSnapshot(_ item:HistoryItem) {
+        let file=item.snapshotURL
+        mutationLock.withLock {
+            guard let items=read(), !items.contains(where:{$0.id==item.id}),
+                  let stamp=StorageMaintenance.Stamp(file) else{return}
+            StorageMaintenance.remove(file,ifUnchanged:stamp)
+        }
+    }
+
+    // Only the latest pending version owns a gallery. A queue of repeated
+    // refreshes must not retain or rewrite all of its superseded versions.
     private func saveSnapshot(_ post:Post,replacing prior:HistoryItem?=nil) {
         let key=HistoryFavorites.key(self),version=UUID()
         Self.writing[key]=(version,post)
         Self.snapshotQueue.async {
+            guard let latest=Self.mutationLock.withLock({ ()->Post? in
+                guard let pending=Self.writing[key],pending.version==version else{return nil}
+                return pending.post
+            }) else{return}
             defer {
                 Self.mutationLock.lock()
                 if Self.writing[key]?.version==version {Self.writing.removeValue(forKey:key)}
@@ -274,11 +312,14 @@ struct HistoryItem:Codable,Identifiable {
             }
             let file=snapshotURL
             do {
-                try FileManager.default.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
-                try JSONEncoder().encode(post).write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+                let data=try JSONEncoder().encode(latest)
+                guard data.count<=StorageMaintenance.snapshotLimit,StorageMaintenance.directory(Space.root),
+                      Self.mutationLock.withLock({Self.writing[key]?.version==version}) else{return}
+                try StorageMaintenance.ensureDirectory(Self.details)
+                try data.write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
             }catch{return}
             if let prior,prior.url != url,prior.snapshotURL != file {
-                try? FileManager.default.removeItem(at:prior.snapshotURL)
+                Self.removeSnapshot(prior)
             }
         }
     }
@@ -388,7 +429,7 @@ struct HistoryItem:Codable,Identifiable {
         HistoryFavorites.save(favorites)
         Space.defaults.set(Date(),forKey:item.hiddenKey)
         writing.removeValue(forKey:key)
-        snapshotQueue.async {try? FileManager.default.removeItem(at:removed.snapshotURL)}
+        snapshotQueue.async {removeSnapshot(removed)}
         return true
     }
 }

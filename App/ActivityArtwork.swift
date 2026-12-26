@@ -125,8 +125,8 @@ enum ActivityArtwork {
         return covers.object(forKey:id as NSUUID) as Data?
     }
 
-    @MainActor private static func thumbnail(for id: UUID, image: UIImage? = nil) async -> Data? {
-        guard enabled, !Task.isCancelled else { return nil }
+    @MainActor private static func thumbnail(for id: UUID, image: UIImage? = nil, generation: UUID? = nil) async -> Data? {
+        guard enabled, !Task.isCancelled, generation == nil || generation == epoch else { return nil }
         if let bytes = cached(id) { return bytes }
         let ticket = epoch
         let task: Task<Data?, Never>
@@ -156,18 +156,19 @@ enum ActivityArtwork {
     // Never materialize a whole gallery to restore one 32 pt thumbnail.
     static func original(_ row:Transfer, parsed:Resource?) async -> Data? {
         guard enabled, !Task.isCancelled else { return nil }
+        let ticket = await epoch
         var item = parsed
         if item == nil, let source = row.source,
            let snapshot = await HistoryCoverStore.shared.read(HistoryItem(row)),
            snapshot.site == row.site, snapshot.source == source {
             item = snapshot.item
         }
-        guard enabled, !Task.isCancelled else {return nil}
+        guard enabled, !Task.isCancelled, await epoch == ticket else {return nil}
         // Pinning the result cover is speculative. Only the active file
         // should keep a network preview alive after its gallery disappears.
         let local = row.active ? nil : row
         guard let item else { return await read(row.asset, site: row.site, local: local) }
-        if let image = await read(item, site: row.site, local: local) { return image }
+        if let image = await read(item, site: row.site, local: item.id == row.asset.id ? local : nil) { return image }
         return await archived(item,site:row.site,source:row.source)
     }
 
@@ -185,12 +186,13 @@ enum ActivityArtwork {
     // the original resource just for the activity. Cancelling a subscriber
     // leaves any preview still in use by the gallery running.
     static func poster(_ item:Resource, site:Site) async -> Data? {
+        let ticket = await epoch
         guard enabled, !Task.isCancelled, let url = item.preview,
               WebLink.isPublic(url), url != item.photoSource,
               !item.urls.contains(url), !item.motion.contains(url), !item.audio.contains(url),
               let image = await ImagePipeline.shared.load(url, site:site, pixels:640),
               !Task.isCancelled, enabled else {return nil}
-        return await thumbnail(for: item.id, image: image)
+        return await thumbnail(for: item.id, image: image, generation: ticket)
     }
 
     /// A completed video track is usable while audio is still downloading or
@@ -215,8 +217,10 @@ enum ActivityArtwork {
     /// in-flight original, and no network or PhotoKit work in the widget.
     static func read(_ item: Resource, site: Site, local: Transfer? = nil) async -> Data? {
         guard enabled, !Task.isCancelled else { return nil }
-        if let bytes = await thumbnail(for: item.id) { return bytes }
-        let row = local.flatMap { $0.asset.id == item.id && $0.site == site ? $0 : nil }
+        if let local, local.asset.id != item.id || local.site != site { return nil }
+        let row = local
+        let ticket = await epoch
+        if let bytes = await thumbnail(for: item.id, generation: ticket) { return bytes }
         var sources = [item.preview, item.photoSource].compactMap { $0 }
         if item.kind != .video { sources.append(contentsOf: item.urls) }
         var seen = Set<URL>()
@@ -233,16 +237,16 @@ enum ActivityArtwork {
             && row?.isSecond != true && row?.plan?.pieces.first?.done != true
         let pipeline = ImagePipeline.shared
         if let image = await pipeline.existingPreview(sources, site: site, join: join) {
-            return await thumbnail(for: item.id, image: image)
+            return await thumbnail(for: item.id, image: image, generation: ticket)
         }
         for file in files {
             guard !Task.isCancelled, enabled else { return nil }
             if let image = await pipeline.load(file, site: site, pixels: 280) {
-                return await thumbnail(for: item.id, image: image)
+                return await thumbnail(for: item.id, image: image, generation: ticket)
             }
         }
         guard let row, item.kind == .video, !Task.isCancelled, enabled,
               let frame = await movieFrame(row) else { return nil }
-        return await thumbnail(for: item.id, image: frame)
+        return await thumbnail(for: item.id, image: frame, generation: ticket)
     }
 }

@@ -4,7 +4,8 @@ import AVFoundation
 enum StreamPreview {
     /// DASH isn't a playlist understood by AVPlayer. For single-file MPDs use
     /// the original range-readable tracks. Otherwise cache only a short prefix.
-    static func dash(_ media:Resource,folder:URL,session:URLSession)async throws->AVAsset {
+    static func dash(_ media:Resource,area:PreviewScratch,session:URLSession)async throws->AVAsset {
+        let folder=area.folder
         let plan=try await StreamLoader.plan(media)
         if plan.video.count==1 && plan.sound.count<=1 && plan.video[0].range==nil && plan.sound.first?.range==nil {
             let video=AVURLAsset(url:plan.video[0].url)
@@ -22,31 +23,33 @@ enum StreamPreview {
         }
         let snippet=StreamPlan(video:Array(plan.video.prefix(4)),sound:Array(plan.sound.prefix(6)))
         let fm=FileManager.default
-        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
-        var budget=48*1024*1024
+        var budget=PreviewLimits.dash
         for i in 0..<snippet.count {
             try Task.checkCancellation()
             let part=snippet[i]
             var req=Resolver.request(part.url,site:.web)
             req.httpShouldHandleCookies=false
             req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
-            if let range=part.range{req.setValue("bytes=\(range.offset)-\(range.last)",forHTTPHeaderField:"Range")}
-            let (stream,response)=try await session.bytes(for:req)
-            defer{stream.task.cancel()}
-            guard let http=response as? HTTPURLResponse,response.expectedContentLength<=Int64(budget) else{throw StreamIssue.tooLarge}
+            let file=StreamFiles.part(folder,i)
+            guard budget > 0 else {throw StreamIssue.tooLarge}
             if let r=part.range {
-                guard let actual=SizeHeader.partial(http),actual.start==r.offset,actual.end==r.last else{throw StreamIssue.malformed}
-            }else if http.statusCode != 200 {throw StreamIssue.malformed}
-            var data=Data()
-            for try await byte in stream {
-                guard budget>0 else{throw StreamIssue.tooLarge}
-                data.append(byte);budget-=1
+                guard r.count > 0, r.count <= Int64(budget) else {throw StreamIssue.tooLarge}
+                req.setValue("bytes=\(r.offset)-\(r.last)",forHTTPHeaderField:"Range")
+                budget -= try await PreviewLimits.fetch(req,session:session,to:file,limit:budget,quota:area.quota) { http in
+                    guard let actual=SizeHeader.partial(http),actual.start==r.offset,actual.end==r.last
+                    else {throw StreamIssue.malformed}
+                    return Int(r.count)
+                }
+            } else {
+                budget -= try await PreviewLimits.fetch(req,session:session,to:file,limit:budget,quota:area.quota)
             }
-            try Task.checkCancellation()
-            try data.write(to:StreamFiles.part(folder,i))
         }
+        try Task.checkCancellation()
         let path=folder.appendingPathComponent("clip")
+        // The join, optional remux and final mux can coexist briefly.
+        try area.quota.charge(3 * (PreviewLimits.dash - budget) + 2 * PreviewLimits.mib, at:path, forceCheck:true)
         let ext=try await StreamFiles.assemble(snippet,folder:folder,to:path)
+        for i in 0..<snippet.count { try? fm.removeItem(at:StreamFiles.part(folder,i)) }
         return AVURLAsset(url:path.appendingPathExtension(ext))
     }
 }

@@ -50,9 +50,7 @@ struct HistoryListing: Identifiable {
             if Task.isCancelled { return [] }
             entry.files.removeAll { absent.contains($0.id) }
             var keys = entry.record.mediaKeys
-            if keys == nil, !entry.files.isEmpty,
-               let bytes = try? Data(contentsOf: entry.record.snapshotURL, options: .mappedIfSafe),
-               let post = try? JSONDecoder().decode(Post.self, from: bytes) {
+            if keys == nil, !entry.files.isEmpty, let post = entry.record.readSnapshot() {
                 keys = post.historyKeys
             }
             let key = entry.id

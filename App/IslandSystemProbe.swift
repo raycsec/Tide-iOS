@@ -73,7 +73,8 @@ struct IslandSystemProbe: View {
         initial.progress = 0.70
         initial.received = 1_200_000
         initial.current = .init(id: item.id, name: item.name, index: item.index, media: item.media,
-                                progress: 0.10, received: initial.received, stage: item.stage)
+                                progress: 0.10, received: initial.received, stage: item.stage,
+                                expected: item.expected, step: item.step)
         next = state
         do {
             card = try Activity<TransferAttributes>.request(attributes: input.attributes,

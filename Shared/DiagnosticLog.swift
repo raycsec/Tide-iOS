@@ -320,6 +320,10 @@ enum DiagnosticLog {
     static let changed=Notification.Name("TideDiagnosticLogChanged")
     static let maximumBytes=20_000_000
     static let retentionDays=7
+    private static let maximumPackages=128
+    // Rotate before the whole cache fills. Rewriting a 20 MB active log for
+    // every few new lines would multiply disk writes during long downloads.
+    private static let rotationBytes=4_000_000
     static var directory:URL {
         let base=Space.shared?.appendingPathComponent("Library/Caches",isDirectory:true) ?? URL.cachesDirectory
         return base.appendingPathComponent("TideDiagnostics",isDirectory:true)
@@ -335,9 +339,13 @@ enum DiagnosticLog {
     }
 
     private static let queue=DispatchQueue(label:"app.raysec.tide.diagnostics",qos:.utility)
+    // Bound submissions before dispatch. A slow disk must not turn the GCD
+    // queue itself into an unbounded buffer of events or MetricKit payloads.
+    private static let submissionLock=NSLock()
+    private static var pendingCost=0
+    private static var pending=[DiagnosticEntry]()
     // Accessed only on queue. The extension has its own process and run ID.
     private static var current:UUID?
-    private static var pending=[DiagnosticEntry]()
     private static var summaries=[UUID:DiagnosticPackage]()
     private static let encoder=JSONEncoder()
     private static let decoder=JSONDecoder()
@@ -362,11 +370,23 @@ enum DiagnosticLog {
         }
         metadata["at_source"]="\(file):\(line)"
         metadata["function"]=String(describing:function)
-        let entry=DiagnosticEntry(event,task:task,bytes:bytes,attempt:attempt,code:code,elapsedMS:elapsedMS,count:count,trace:trace ?? RequestTrace.current,fields:metadata,systemReport:systemReport)
-        queue.async {
-            pending.append(entry)
-            if pending.count==1 {queue.async {flush()}}
+        guard metadata.count<=256,(systemReport?.count ?? 0)<=4_000_000 else{return}
+        var characters=0
+        for (key,value) in metadata {
+            characters+=key.utf8.count+value.utf8.count
+            if characters>64*1024 {return}
         }
+        // Worst-case JSON escaping and base64 expansion, with room for the
+        // fixed schema, keep a single batch below the total disk budget.
+        let cost=2048+characters*6+metadata.count*8+(systemReport?.count ?? 0)*2
+        let entry=DiagnosticEntry(event,task:task,bytes:bytes,attempt:attempt,code:code,elapsedMS:elapsedMS,count:count,trace:trace ?? RequestTrace.current,fields:metadata,systemReport:systemReport)
+        let schedule=submissionLock.withLock {
+            guard pending.count<1024,pendingCost+cost<=12_000_000 else{return false}
+            pendingCost+=cost
+            pending.append(entry)
+            return pending.count==1
+        }
+        if schedule {queue.async {flush()}}
     }
     private struct File {
         let id:UUID
@@ -379,37 +399,61 @@ enum DiagnosticLog {
     private static func files(_ root:URL)throws->[File] {
         let keys:[URLResourceKey]=[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey,.creationDateKey]
         let paths=try FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:keys,options:.skipsHiddenFiles)
-        return try paths.compactMap {url in
+        return paths.compactMap {url -> File? in
             guard url.pathExtension=="jsonl" else{return nil}
             let name=url.deletingPathExtension().lastPathComponent
             let share=name.hasPrefix("share-")
             guard share || name.hasPrefix("app-"),
                   let id=UUID(uuidString:String(name.dropFirst(share ? 6:4))) else{return nil}
-            let info=try url.resourceValues(forKeys:Set(keys))
-            guard info.isRegularFile==true,info.isSymbolicLink != true,
-                  let bytes=info.fileSize,let date=info.contentModificationDate else{return nil}
-            return File(id:id,url:url,size:bytes,modified:date,created:info.creationDate ?? .distantPast,isExtension:share)
+            guard let info=try? url.resourceValues(forKeys:Set(keys)),
+                  info.isRegularFile==true,info.isSymbolicLink != true,
+                  let bytes=info.fileSize,bytes>=0,let date=info.contentModificationDate else{return nil}
+            return File(id:id,url:url,size:bytes,modified:date,created:info.creationDate ?? date,isExtension:share)
         }.sorted{$0.modified<$1.modified}
     }
     private static func coordinated<T>(_ fallback:T,_ body:@escaping (URL)throws->T)->T {
         var root=directory
         do {try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)}
         catch {return fallback}
+        guard (try? FileManager.default.attributesOfItem(atPath:root.path)[.type] as? FileAttributeType) == .typeDirectory
+        else{return fallback}
         var flags=URLResourceValues()
         flags.isExcludedFromBackup=true
         try? root.setResourceValues(flags)
         var result=fallback
+        #if canImport(Darwin)
         var error:NSError?
         let coordinator=NSFileCoordinator(filePresenter:nil)
         coordinator.coordinate(writingItemAt:root,options:.forMerging,error:&error,byAccessor:{folder in
+            guard (try? FileManager.default.attributesOfItem(atPath:folder.path)[.type] as? FileAttributeType) == .typeDirectory else{return}
             do {result=try body(folder)} catch {result=fallback}
         })
         return error==nil ? result:fallback
+        #else
+        do {result=try body(root)} catch {result=fallback}
+        return result
+        #endif
     }
     private static func removeFile(_ file:File)throws {
         try FileManager.default.removeItem(at:file.url)
         summaries[file.id]=nil
         if current==file.id {current=nil}
+    }
+    // A failed atomic write or an old format can leave files which are not
+    // valid packages. This private cache contains no account or media files.
+    private static func cleanDebris(_ root:URL,all:Bool)throws {
+        let fm=FileManager.default
+        let packages=Set(try files(root).map{$0.url.lastPathComponent})
+        let cutoff=Date(timeIntervalSinceNow:-Double(retentionDays)*86400)
+        for url in try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) {
+            guard !packages.contains(url.lastPathComponent),
+                  let info=try? fm.attributesOfItem(atPath:url.path),
+                  info[.type] as? FileAttributeType == .typeRegular,
+                  let modified=info[.modificationDate] as? Date else{continue}
+            if all || modified<cutoff || url.pathExtension=="jsonl" {
+                try fm.removeItem(at:url)
+            }
+        }
     }
     private static func write(_ data:Data,to url:URL)throws {
         #if os(iOS)
@@ -424,7 +468,7 @@ enum DiagnosticLog {
         return data
     }
     private static func read(_ file:File,offset:Int=0,limit:Int=Int.max,lookup:DiagnosticLookup?=nil,accept:(DiagnosticEntry)->Bool={_ in true})throws->[DiagnosticEntry] {
-        guard limit>0 else{return []}
+        guard limit>0,file.size>0,file.size<=maximumBytes else{return []}
         let bytes=try Data(contentsOf:file.url,options:.mappedIfSafe)
         var rows=[DiagnosticEntry](),skipped=0
         var end=bytes.endIndex
@@ -439,20 +483,12 @@ enum DiagnosticLog {
         }
         return rows
     }
-    /// Keep complete runs whenever possible. Only a single oversized active
-    /// run needs a byte-aligned trim, always on a complete JSON line.
-    private static func bounded(_ data:Data)->Data {
-        guard data.count>maximumBytes else{return data}
-        let target=data.count-maximumBytes+128*1024
-        guard let boundary=data[target...].firstIndex(of:10) else{return Data()}
-        return Data(data[(boundary+1)...])
-    }
-    private static func trim(_ root:URL,reserving bytes:Int=0,protecting id:UUID?=nil)throws->[File] {
+    private static func trim(_ root:URL,reserving bytes:Int=0)throws->[File] {
         var list=try files(root)
         let cutoff=Date(timeIntervalSinceNow:-Double(retentionDays)*86400)
         var changedFiles=false
         for file in list {
-            if file.modified<cutoff || file.size==0 {
+            if file.modified<cutoff || file.size==0 || file.size>maximumBytes {
                 try removeFile(file)
                 changedFiles=true
             }else if file.created<cutoff && (summaries[file.id]?.start ?? .distantPast)<cutoff {
@@ -467,14 +503,19 @@ enum DiagnosticLog {
             }
         }
         if changedFiles {list=try files(root)}
-        var total=list.reduce(bytes){$0+$1.size}
-        for file in list where total>maximumBytes && file.id != id {
-            if file.size>maximumBytes && list.count==1 && bytes==0 {
-                try write(bounded(Data(contentsOf:file.url)),to:file.url)
-                summaries[file.id]=nil
-            }else{try removeFile(file)}
-            total-=file.size
-            changedFiles=true
+        if bytes>0,let active=list.first(where:{$0.id==current}),
+           active.size+bytes>rotationBytes {current=nil}
+        let appending=bytes>0 ? list.first(where:{$0.id==current}):nil
+        var slots=maximumPackages-(bytes>0 ? 1:0)
+        var remaining=maximumBytes-bytes-(appending?.size ?? 0)
+        for file in list.reversed() where file.url != appending?.url {
+            if slots>0 && file.size<=remaining {
+                remaining-=file.size
+                slots-=1
+            }else{
+                try removeFile(file)
+                changedFiles=true
+            }
         }
         if changedFiles {list=try files(root);notify()}
         let ids=Set(list.map(\.id))
@@ -482,28 +523,31 @@ enum DiagnosticLog {
         return list
     }
     private static func flush(){
-        guard !pending.isEmpty else{return}
-        let batch=pending
-        pending.removeAll(keepingCapacity:false)
+        let batch=submissionLock.withLock {
+            let rows=pending
+            pending=[]
+            pendingCost=0
+            return rows
+        }
+        guard !batch.isEmpty else{return}
         let saved=coordinated(false){root in
             let added=try encode(batch)
-            let list=try trim(root,reserving:added.count,protecting:current)
+            guard added.count<=maximumBytes else{return false}
+            let list=try trim(root,reserving:added.count)
             let active=list.first{$0.id==current}
             let id=active?.id ?? UUID()
             let path=root.appendingPathComponent(prefix+id.uuidString+".jsonl")
-            if let active,active.size+added.count<=maximumBytes {
+            if let active {
                 let handle=try FileHandle(forWritingTo:path)
                 defer {try? handle.close()}
-                try handle.seekToEnd()
+                guard try handle.seekToEnd()==UInt64(active.size) else{return false}
                 try handle.write(contentsOf:added)
                 if let old=summaries[id],old.bytes==Int64(active.size) {
                     summaries[id]=DiagnosticPackage.make(id:id,rows:batch,
                         bytes:old.bytes+Int64(added.count),share:old.isExtension,previous:old)
                 }
             }else{
-                var data=try active.map{try Data(contentsOf:$0.url)} ?? Data()
-                data.append(added)
-                try write(bounded(data),to:path)
+                try write(added,to:path)
                 summaries[id]=nil
             }
             current=id
@@ -520,7 +564,7 @@ enum DiagnosticLog {
         }
     }
     static func maintain()async {
-        _=await access(false){root in _=try trim(root);return true}
+        _=await access(false){root in _=try trim(root);try cleanDebris(root,all:false);return true}
     }
     static func packages()async->[DiagnosticPackage] {
         await access([DiagnosticPackage]()){root in
@@ -571,6 +615,7 @@ enum DiagnosticLog {
     static func clear()async->Bool {
         await access(false){root in
             for file in try files(root) {try removeFile(file)}
+            try cleanDebris(root,all:true)
             current=nil
             summaries.removeAll()
             notify()

@@ -42,18 +42,18 @@ final class QueueExport:Identifiable,Sendable {
     private static let disposal=DispatchQueue(label:"app.raysec.tide.export-cleanup",qos:.utility)
     let id:UUID
     let files:[URL]
-    private let folder:URL
-    private init(id:UUID,folder:URL,files:[URL]){
-        self.id=id;self.folder=folder;self.files=files
+    private let lease:StorageMaintenance.ExportLease
+    private init(id:UUID,lease:StorageMaintenance.ExportLease,files:[URL]){
+        self.id=id;self.lease=lease;self.files=files
     }
     static func prepare(_ products:[ShareProduct]) async throws->QueueExport {
         try Task.checkCancellation()
         let worker=Task.detached(priority:.userInitiated){() throws->QueueExport in
             guard !products.isEmpty else{throw Problem("本机文件不完整，请重新下载。")}
-            let fm=FileManager.default,id=UUID()
+            let id=UUID()
             let root=URL.temporaryDirectory.appendingPathComponent("TideExports",isDirectory:true)
             let folder=root.appendingPathComponent(id.uuidString,isDirectory:true)
-            try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+            let lease=try StorageMaintenance.ExportLease(folder)
             do {
                 var files=[URL]()
                 for (index,product) in products.enumerated(){
@@ -61,9 +61,9 @@ final class QueueExport:Identifiable,Sendable {
                     files.append(try product.stage(in:folder,stem:stem))
                 }
                 try Task.checkCancellation()
-                return QueueExport(id:id,folder:folder,files:files)
+                return QueueExport(id:id,lease:lease,files:files)
             }catch{
-                try? fm.removeItem(at:folder)
+                lease.discard()
                 throw error
             }
         }
@@ -76,16 +76,16 @@ final class QueueExport:Identifiable,Sendable {
     #if MAIN_APP
     static func logPackage(_ data:Data,name:String)async throws->QueueExport {
         try await Task.detached(priority:.userInitiated){
-            let fm=FileManager.default,id=UUID()
+            let id=UUID()
             let folder=URL.temporaryDirectory.appendingPathComponent("TideExports",isDirectory:true)
                 .appendingPathComponent(id.uuidString,isDirectory:true)
-            try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+            let lease=try StorageMaintenance.ExportLease(folder)
             do {
                 let target=folder.appendingPathComponent(URL(fileURLWithPath:name).lastPathComponent)
                 try data.write(to:target,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-                return QueueExport(id:id,folder:folder,files:[target])
+                return QueueExport(id:id,lease:lease,files:[target])
             }catch{
-                try? fm.removeItem(at:folder)
+                lease.discard()
                 throw error
             }
         }.value
@@ -115,8 +115,7 @@ final class QueueExport:Identifiable,Sendable {
         }
     }
     func cleanup(){
-        let directory=folder
-        Self.disposal.async {try? FileManager.default.removeItem(at:directory)}
+        Self.disposal.async { [lease] in lease.discard() }
     }
     deinit {cleanup()}
 }

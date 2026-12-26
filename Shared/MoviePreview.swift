@@ -51,19 +51,19 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
             do {
                 let (stream,response)=try await connection.bytes(for:r)
                 defer{stream.task.cancel()}
-                guard let http=response as? HTTPURLResponse,http.statusCode==206,
-                      let n=SizeHeader.length(http),n>start,
-                      let field=http.value(forHTTPHeaderField:"Content-Range"),field.hasPrefix("bytes \(start)-") else{
+                guard let http=response as? HTTPURLResponse,
+                      let range=SizeHeader.partial(http), range.start == start,
+                      range.end == min(range.total - 1, end) else{
                     RequestTrace.readFailure(r,response,stage:stage,reason:"range.invalid",start:began)
                     continue
                 }
-                let count=Int(min(n-1,end)-start+1)
+                let count=Int(range.end-start+1)
                 var chunk=Data();chunk.reserveCapacity(count)
                 for try await byte in stream {
                     chunk.append(byte)
                     if chunk.count>=count {break}
                 }
-                if chunk.count==count {return (chunk,n)}
+                if chunk.count==count {return (chunk,range.total)}
                 RequestTrace.readFailure(r,response,stage:stage,reason:"range.incomplete",start:began)
             }catch {
                 RequestTrace.readFailure(r,stage:stage,reason:"range.transport",start:began,error:error)
@@ -74,15 +74,18 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
     }
     private func provide(_ r:AVAssetResourceLoadingRequest)async throws {
         let data=r.dataRequest
-        var offset=max(data?.requestedOffset ?? 0,data?.currentOffset ?? 0)
         let start=max(0,data?.requestedOffset ?? 0)
-        let requestCount=Int64(data?.requestedLength ?? 2)
+        var offset=max(start,data?.currentOffset ?? 0)
+        let requestCount=max(0,Int64(data?.requestedLength ?? 2))
         let throughEnd=data?.requestsAllDataToEndOfResource==true
         var stop=throughEnd ? Int64.max:min(Int64.max-start,requestCount)+start
         if r.contentInformationRequest != nil && data==nil {stop=2}
+        var length:Int64?
         while offset<stop {
             try Task.checkCancellation()
             let (part,total)=try await self.part(start:offset,end:offset+min(512*1024,stop-offset)-1)
+            guard !part.isEmpty, length == nil || length == total else {throw Problem("视频无法读取。")}
+            length=total
             if let info=r.contentInformationRequest {
                 info.contentLength=total
                 info.contentType=sound ? UTType.mpeg4Audio.identifier:UTType.mpeg4Movie.identifier
@@ -97,20 +100,10 @@ private final class PreviewLoader:NSObject,AVAssetResourceLoaderDelegate,@unchec
     }
 }
 
-// A preview may stay open while another window clears its caches.
-// Reserve its unique folder before creating files, release after AVPlayer.
-enum MovieFolders {
-    private static let lock=NSLock()
-    private static var inUse=Set<String>()
-    static func reserve(_ dir:URL){lock.withLock{_ = inUse.insert(dir.lastPathComponent)}}
-    static func release(_ dir:URL){lock.withLock{_ = inUse.remove(dir.lastPathComponent)}}
-    static func active(_ dir:URL)->Bool {lock.withLock{inUse.contains(dir.lastPathComponent)}}
-}
-
 @MainActor final class PreviewPlayer:ObservableObject {
     let player=AVPlayer()
     private let connection:URLSession
-    init(connection:URLSession = .shared) {self.connection=connection}
+    init(connection:URLSession = PreviewLimits.rangeSession) {self.connection=connection}
     var bufferingLocally:Bool {scratch != nil}
     @Published var loading=true
     @Published var message=""
@@ -120,7 +113,7 @@ enum MovieFolders {
     private var worker:Task<Void,Never>?
     private var timeout:Task<Void,Never>?
     private var identity=UUID()
-    private var scratch:URL?
+    private var scratch:PreviewScratch?
     func stop(){
         identity=UUID()
         worker?.cancel();worker=nil
@@ -128,10 +121,6 @@ enum MovieFolders {
         observation=nil
         player.pause();player.replaceCurrentItem(with:nil)
         loaders.forEach{$0.cancel()};loaders=[]
-        if let scratch=scratch {
-            try? FileManager.default.removeItem(at:scratch)
-            MovieFolders.release(scratch)
-        }
         scratch=nil
     }
     func play(_ source:PreviewSource) {
@@ -220,14 +209,14 @@ enum MovieFolders {
                 self.issue=site == .web ? tr("当前格式无法预览，可下载后用其他播放器打开。"):tr("预览失败，请切换清晰度或重新解析。")
             }
         }
-        if canBuffer {
-            timeout=Task{
-                try? await Task.sleep(for:.seconds(18))
-                if !Task.isCancelled && self.loading {failed()}
-            }
+        timeout=Task{
+            do {try await Task.sleep(for:.seconds(buffer || resource.stream != nil ? 75 : 18))}
+            catch {return}
+            if !Task.isCancelled && self.loading {failed()}
         }
         worker=Task {
             do {
+                guard !Task.isCancelled,self.identity==ticket else{return}
                 let source:AVAsset
                 guard let u=resource.urls.first else{throw Problem("视频无法读取。")}
                 if local {source=AVURLAsset(url:u)}
@@ -235,25 +224,32 @@ enum MovieFolders {
                     if stream.kind == .hls {
                         source=AVURLAsset(url:stream.audio==nil ? u:stream.master ?? u)
                     }else{
-                        let dir=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
-                        MovieFolders.reserve(dir);scratch=dir
-                        source=try await StreamPreview.dash(resource,folder:dir,session:connection)
+                        let area=try PreviewScratch()
+                        scratch=area
+                        defer {withExtendedLifetime(area) {}}
+                        source=try await StreamPreview.dash(resource,area:area,session:bufferSession)
                     }
                 }else if buffer {
-                    let dir=URL.temporaryDirectory.appendingPathComponent("TideMovies",isDirectory:true).appendingPathComponent(UUID().uuidString,isDirectory:true)
-                    MovieFolders.reserve(dir)
-                    scratch=dir
-                    try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+                    let area=try PreviewScratch()
+                    scratch=area
+                    defer {withExtendedLifetime(area) {}}
+                    let dir=area.folder
                     let movie=dir.appendingPathComponent("preview.mp4")
                     let audio=dir.appendingPathComponent("sound.m4a")
-                    let client=self.connection
-                    async let picture:Void=Self.download(resource.urls,site:site,file:movie,session:client)
-                    async let sound:Void=Self.download(resource.audio,site:site,file:audio,session:client)
-                    _=try await (picture,sound)
+                    let client=bufferSession
+                    async let picture=Self.download(resource.urls,site:site,file:movie,session:client,
+                                                    limit:PreviewLimits.movie,quota:area.quota)
+                    async let sound=Self.download(resource.audio,site:site,file:audio,session:client,
+                                                  limit:PreviewLimits.audio,quota:area.quota)
+                    let sizes=try await (picture,sound)
+                    try Task.checkCancellation()
                     if resource.audio.isEmpty {source=AVURLAsset(url:movie)}
                     else {
                         let out=dir.appendingPathComponent("preview.mov")
+                        try area.quota.charge(sizes.0 + sizes.1 + 2 * PreviewLimits.mib, at:out, forceCheck:true)
                         try await Library.merge(movie,audio:audio,out:out)
+                        try? FileManager.default.removeItem(at:movie)
+                        try? FileManager.default.removeItem(at:audio)
                         source=AVURLAsset(url:out)
                     }
                 } else if site == .web && resource.audio.isEmpty {source=AVURLAsset(url:u)}
@@ -292,24 +288,22 @@ enum MovieFolders {
             }}
         }
     }
-    private nonisolated static func download(_ urls:[URL],site:Site,file:URL,session:URLSession) async throws {
-        guard !urls.isEmpty else{return}
+    private var bufferSession:URLSession {
+        connection === PreviewLimits.rangeSession ? PreviewLimits.mediaSession : connection
+    }
+    private nonisolated static func download(_ urls:[URL],site:Site,file:URL,session:URLSession,
+                                             limit:Int,quota:PreviewQuota) async throws -> Int {
+        guard !urls.isEmpty else{return 0}
         for url in urls.prefix(3){
             try Task.checkCancellation()
             let request=Resolver.request(url,site:site)
             let began=RequestTrace.now
             do {
-                let (temp,response)=try await session.download(for:request)
-                defer {try? FileManager.default.removeItem(at:temp)}
-                guard let r=response as? HTTPURLResponse,(200...299).contains(r.statusCode),
-                      !(r.mimeType ?? "").contains("html") else{
-                    RequestTrace.readFailure(request,response,stage:"preview.buffer",reason:"media.invalid",start:began)
-                    continue
-                }
-                try Task.checkCancellation()
-                try FileManager.default.moveItem(at:temp,to:file)
-                return
+                return try await PreviewLimits.fetch(request,session:session,to:file,limit:limit,quota:quota)
+            } catch let issue as PreviewLimits.Issue where issue == .noSpace || issue == .oversized {
+                throw issue
             } catch {
+                try Task.checkCancellation()
                 RequestTrace.readFailure(request,stage:"preview.buffer",reason:"read",start:began,error:error)
                 continue
             }

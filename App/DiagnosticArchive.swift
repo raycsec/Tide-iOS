@@ -11,7 +11,7 @@ enum DiagnosticArchive {
         return c
     }
     static func zip(name:String,text:String)->Data {
-        archive([(name,Data(text.utf8))])
+        (try? archive([(name,Data(text.utf8))])) ?? Data()
     }
     static func package(name:String,entries:[DiagnosticEntry])throws->Data {
         let stream=try DiagnosticLog.jsonLines(entries)
@@ -19,18 +19,26 @@ enum DiagnosticArchive {
         for entry in entries {
             if let report=entry.systemReport {files.append((entry.reportName,report))}
         }
-        return archive(files)
+        return try archive(files)
     }
-    private static func archive(_ files:[(String,Data)])->Data {
+    private static func archive(_ files:[(String,Data)])throws->Data {
         struct Member {
             let name:Data
             let checksum:UInt32
             let size:UInt32
             let offset:UInt32
         }
+        // Classic ZIP uses 16-bit entry counts and 32-bit offsets. Reject
+        // pathological inputs before allocating or converting those fields.
+        guard files.count<=Int(UInt16.max) else{throw CocoaError(.fileWriteOutOfSpace)}
+        var capacity=22
+        for (_,data) in files {
+            guard data.count<=4*DiagnosticLog.maximumBytes-capacity-300 else{throw CocoaError(.fileWriteOutOfSpace)}
+            capacity+=data.count+300
+        }
         var members=[Member]()
         var output=Data()
-        output.reserveCapacity(files.reduce(0){$0+$1.1.count+200})
+        output.reserveCapacity(capacity)
         func word(_ n:UInt16){
             var value=n.littleEndian
             withUnsafeBytes(of:&value){output.append(contentsOf:$0)}

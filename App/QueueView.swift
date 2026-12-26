@@ -63,9 +63,12 @@ struct QueueView:View {
     let center:Transfers
     @ObservedObject private var events:TransferEvents
     let windowWidth:CGFloat
+    @Binding private var destination: DownloadDestination?
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var listWidth:CGFloat=0
-    @State private var completed=[Transfer]()
+    private struct Revision: Equatable { let records: UInt; let scope: UUID? }
+    @State private var history=[Transfer]()
+    @State private var historyScope: UUID?
     @State private var projection=TransferProjection()
     @State private var current:Transfer?
     private struct TaskLog:Identifiable {let id:String}
@@ -74,6 +77,7 @@ struct QueueView:View {
     @State private var decision:QueueDecision?
     @State private var notice:String?
     @State private var search=""
+    @State private var searching=false
     @State private var filter=QueueFilter.all
     @State private var depth=ListDepth()
     @State private var selectionDepth=ListDepth()
@@ -82,10 +86,29 @@ struct QueueView:View {
     @State private var busy=false
     @State private var progress=""
 
-    init(center:Transfers,windowWidth:CGFloat) {
+    init(center:Transfers,windowWidth:CGFloat,destination:Binding<DownloadDestination?> = .constant(nil)) {
         self.center=center
         self.windowWidth=windowWidth
         self.events=center.events
+        self._destination=destination
+    }
+
+    // A matching result may have been hidden by an older successful copy in
+    // deduplicated history. Resolve the exact IDs for the duration of this visit.
+    private var scope: UUID? { destination?.ids == nil ? nil : destination?.id }
+    private var completed: [Transfer] { historyScope == scope ? history : [] }
+    private func rows(where include: (Transfer) -> Bool) -> [Transfer] {
+        guard let ids=destination?.ids else{return center.rows.filter(include)}
+        return ids.compactMap { id in
+            guard let item=center.transfer(id), include(item) else{return nil}
+            return item
+        }
+    }
+    private func showAll() {
+        destination=nil
+        filter = .all
+        search=""
+        searching=false
     }
     private func matches(_ t:Transfer)->Bool {
         filter.matches(t) && (search.isEmpty || t.title.localizedCaseInsensitiveContains(search) || t.site.label.localizedCaseInsensitiveContains(search))
@@ -107,7 +130,13 @@ struct QueueView:View {
                 .safeAreaBar(edge:.bottom,spacing:0) {if selecting {batchBar}}
                 .disabled(busy)
                 .overlay {if busy {status}}
-                .task(id:events.recordRevision){await refresh()}
+                .task(id:Revision(records:events.recordRevision,scope:scope)){await refresh()}
+                .onChange(of:destination?.id,initial:true){_,target in
+                    guard target != nil else{return}
+                    search="";searching=false;filter = .all
+                    current=nil;logItem=nil;decision=nil;notice=nil;sharing=nil
+                    finishSelection()
+                }
                 #if DEBUG && targetEnvironment(simulator)
                 .task {
                     let args=ProcessInfo.processInfo.arguments
@@ -120,7 +149,10 @@ struct QueueView:View {
                 .onChange(of:search){_,_ in pruneSelection()}
                 .onChange(of:filter){_,_ in pruneSelection()}
                 .sheet(item:$current){t in
-                    NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{current=nil})}
+                    NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{
+                        current=nil
+                        if destination != nil {showAll()}
+                    })}
                         .mediaPage(in:windowWidth)
                 }
                 .sheet(item:$sharing){selection in SystemShare(selection:selection)}
@@ -148,7 +180,7 @@ struct QueueView:View {
     }
 
     private var runningRows:[Transfer] {
-        let rows=center.rows.filter{$0.active && matches($0)}
+        let rows=self.rows{$0.active && matches($0)}
         #if DEBUG && targetEnvironment(simulator)
         let args=ProcessInfo.processInfo.arguments
         if args.contains("-TideUITest"),args.contains("-QueuePauseProbe"),
@@ -166,7 +198,7 @@ struct QueueView:View {
     }
 
     private var pausedRows:[Transfer] {
-        let rows=center.rows.filter{$0.canResume && matches($0)}
+        let rows=self.rows{$0.canResume && matches($0)}
         #if DEBUG && targetEnvironment(simulator)
         let args=ProcessInfo.processInfo.arguments
         if args.contains("-TideUITest"),args.contains("-QueuePauseProbe"),
@@ -196,13 +228,13 @@ struct QueueView:View {
             let paused=pausedRows
             let results=completed.filter(matches)
             List {
-                if filter != .all && (!running.isEmpty || !paused.isEmpty || !results.isEmpty) {
+                if (destination?.ids != nil || filter != .all) && (!running.isEmpty || !paused.isEmpty || !results.isEmpty) {
                     Section {
                         HStack {
-                            Label(tr(filter.rawValue),systemImage:filter.icon).foregroundStyle(Color.tide)
+                            Label(filter == .all ? tr("本次下载") : tr(filter.rawValue),systemImage:filter.icon).foregroundStyle(Color.tide)
                             Text(String(running.count+paused.count+results.count)).monospacedDigit().foregroundStyle(.secondary)
                             Spacer()
-                            Button("显示全部"){filter = .all}.buttonStyle(.borderless)
+                            Button("显示全部",action:showAll).buttonStyle(.borderless)
                         }.font(.subheadline)
                     }
                 }
@@ -244,21 +276,26 @@ struct QueueView:View {
                     }
                 }
             }
+            .id(destination?.id)
             .jumpToTop(depth,first:running.first?.id ?? paused.first?.id ?? results.first?.id,
                        last:results.last?.id ?? paused.last?.id ?? running.last?.id,count:running.count+paused.count+results.count)
             .refreshable{center.reload();center.reconcileStalled()}
             .overlay {
-                if center.rows.isEmpty {
+                if let ids=destination?.ids, !ids.contains(where:{center.transfer($0) != nil}) {
+                    ContentUnavailableView {
+                        Label("相关下载记录已移除。",systemImage:"tray")
+                    } actions:{Button("显示全部",action:showAll)}
+                } else if center.rows.isEmpty {
                     ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))
                 } else if running.isEmpty && paused.isEmpty && results.isEmpty {
                     if filter != .all {
                         ContentUnavailableView {
                             Label("无匹配的下载",systemImage:"line.3.horizontal.decrease.circle")
-                        } description:{Text(tr(filter.rawValue))} actions:{Button("显示全部"){filter = .all;search=""}}
+                        } description:{Text(tr(filter.rawValue))} actions:{Button("显示全部",action:showAll)}
                     }else if !search.isEmpty {ContentUnavailableView.search(text:search)}
                 }
             }
-            .searchable(text:$search,placement:.navigationBarDrawer(displayMode:.automatic),prompt:"搜索标题或平台")
+            .searchable(text:$search,isPresented:$searching,placement:.navigationBarDrawer(displayMode:.automatic),prompt:"搜索标题或平台")
         }
     }
 
@@ -297,8 +334,11 @@ struct QueueView:View {
                                 Button("复制失败链接",systemImage:"link"){copySources(problems)}
                             }
                         }
-                        if filter == .album && !ready.isEmpty {
-                            Button("重新存入相册",systemImage:"photo.badge.plus"){checkAlbum(QueueBatch(items:ready))}
+                        if filter == .album || scope != nil {
+                            let missing=ready.filter{$0.album && !$0.saved}
+                            if !missing.isEmpty {
+                                Button("重新存入相册",systemImage:"photo.badge.plus"){checkAlbum(QueueBatch(items:missing))}
+                            }
                         }
                     } label:{
                         Label("筛选下载",systemImage:filter == .all ? "line.3.horizontal.decrease.circle":"line.3.horizontal.decrease.circle.fill")
@@ -453,16 +493,23 @@ struct QueueView:View {
     }
 
     private func refresh() async {
+        if let scope {
+            history=rows{!$0.active && !$0.canResume}
+            historyScope=scope
+            pruneSelection()
+            return
+        }
         guard let result=await projection.build(from:center,including:{!$0.active && !$0.canResume},using:{
             Transfer.deduplicated($0,shouldCancel:{Task.isCancelled})
         }) else{return}
-        completed=result
+        history=result
+        historyScope=nil
         pruneSelection()
         #if DEBUG && targetEnvironment(simulator)
         let args=ProcessInfo.processInfo.arguments
         if args.contains("-TideUITest") && args.contains("-QueueFilterProbe") {
             let preview=SimulatorProbe.example().images[0].urls[0]
-            completed=BatchProbe.makePosts(preview).prefix(2).compactMap { result -> Transfer? in
+            history=BatchProbe.makePosts(preview).prefix(2).compactMap { result -> Transfer? in
                 guard let post=result.post,let asset=post.images.first ?? post.videos.first else{return nil}
                 var item=Transfer(title:post.title,site:post.site,asset:asset,album:true,retries:2,source:post.source)
                 item.phase = .failed

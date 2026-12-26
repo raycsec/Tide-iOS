@@ -12,9 +12,16 @@ enum WebConcurrency {
     }
     static var documentBytes:Int {
         #if MAIN_APP || !canImport(UIKit)
-        return 32*1024*1024
+        return 12*1024*1024
         #else
-        return 10*1024*1024
+        return 4*1024*1024
+        #endif
+    }
+    static var documentWorkers: Int {
+        #if MAIN_APP || !canImport(UIKit)
+        return min(4, workers)
+        #else
+        return 1
         #endif
     }
     /// Only create a task when a slot opens. Results retain their source order.
@@ -29,7 +36,7 @@ enum WebConcurrency {
                     return (i,try await operation(input[i]))
                 }
             }
-            while next<min(input.count,max(1,workers)) {submit(next);next+=1}
+            while next<min(input.count,maximum,max(1,workers)) {submit(next);next+=1}
             var results=[(Int,Output)]()
             while let pair=try await group.next() {
                 try Task.checkCancellation()
@@ -56,9 +63,9 @@ enum ExpandedWeb {
             let asset=Resource(kind:.video,urls:[page.url],tag:ref.label,videoGroup:page.url.absoluteString,stream:ref)
             do {
                 let rows=try variants(page,seed:asset)
-                return Post(source:page.url,site:.web,title:page.url.lastPathComponent,videos:rows)
+                return Post(source:page.url,site:.web,title:page.url.lastPathComponent,videos:rows,generatedTitle:true)
             }catch let e as StreamIssue {
-                return Post(source:page.url,site:.web,title:page.url.lastPathComponent,warning:tr(e.rawValue))
+                return Post(source:page.url,site:.web,title:page.url.lastPathComponent,warning:tr(e.rawValue),generatedTitle:true)
             }
         }
         var catalog=WebCatalog(url:page.url)
@@ -105,6 +112,8 @@ enum ExpandedWeb {
             updated=catalog.result()
             var known=Set(updated.videos.map{($0.urls.first?.absoluteString ?? "")+"|"+($0.stream?.rendition ?? "")})
             for video in old.videos where video.origin == .dynamic {
+                guard updated.images.count + updated.videos.count < WebLimits.media else { break }
+                guard let url = video.urls.first, WebLink.accepts(url, as: .video) else { continue }
                 let key=(video.urls.first?.absoluteString ?? "")+"|"+(video.stream?.rendition ?? "")
                 if known.insert(key).inserted {updated.videos.append(video)}
             }
@@ -128,16 +137,22 @@ enum ExpandedWeb {
         var catalog=initial
         let origin=catalog.post.source
         let existing=Set((skipKnown?.videos ?? []).map(\.id))
-        let workers=WebConcurrency.workers
+        let workers=WebConcurrency.documentWorkers
+        let budget = WebReadBudget(consumed: catalog.info.supplementalBytes)
         var index=0,last=ContinuousClock.now
         while index<catalog.dependencies.count {
             try Task.checkCancellation()
-            let jobs=Array(catalog.dependencies[index...].prefix(workers*2))
+            guard budget.remaining > 0 else {
+                catalog.info.omitted += catalog.dependencies.count - index
+                break
+            }
+            let jobs=Array(catalog.dependencies[index...].prefix(workers))
             index+=jobs.count
+            for job in jobs { catalog.info.fetched.insert(job.url) }
             // Fetch and parse in the child tasks. Only the ordered merge is serial.
             let results:[WebCatalog?]=try await WebConcurrency.ordered(jobs,workers:workers){job in
-                let limit=job.mode == .script || job.mode == .css ? 4*1024*1024:WebConcurrency.documentBytes
-                guard let page=try? await WebNetwork.read(job.url,limit:limit,timeout:6,localOnly:job.mode != .css) else{return nil}
+                let limit = (job.mode == .script || job.mode == .css ? 2 : 4) * 1024 * 1024
+                guard let page=try? await WebNetwork.read(job.url,limit:limit,timeout:6,localOnly:job.mode != .css,budget:budget) else{return nil}
                 try Task.checkCancellation()
                 var part=WebCatalog(url:origin)
                 if page.mime.hasPrefix("image/") {part.image([page.url],origin:.embed)}
@@ -146,6 +161,7 @@ enum ExpandedWeb {
                 else {part.scan(page,mode:job.mode,depth:job.depth)}
                 return part
             }
+            catalog.info.supplementalBytes = budget.consumed
             for result in results {
                 try Task.checkCancellation()
                 if let result {catalog.merge(result)}else{catalog.info.omitted+=1}
@@ -164,17 +180,27 @@ enum ExpandedWeb {
         var post=input
         var info=input.webScan ?? WebSummary()
         let old=Set((skipKnown?.videos ?? []).map(\.id))
-        let candidates=post.videos.filter{$0.stream != nil && !old.contains($0.id)}
+        let budget = WebReadBudget(consumed: info.supplementalBytes)
+        let requested = post.videos.filter{$0.stream != nil && !old.contains($0.id)}
+        let candidates = Array(requested.prefix(max(0, WebLimits.manifests - info.manifestReads)))
+        info.omitted += requested.count - candidates.count
+        var available = max(0, WebLimits.media - post.images.count - (post.videos.count - requested.count))
         var expanded=[UUID:[Resource]]()
         // Do not resolve the same manifest once per duplicate DOM node.
-        let workers=WebConcurrency.workers
+        let workers=WebConcurrency.documentWorkers
         var last=ContinuousClock.now
-        for start in stride(from:0,to:candidates.count,by:workers*2) {
-            let queue=Array(candidates[start...].prefix(workers*2))
+        for start in stride(from:0,to:candidates.count,by:workers) {
+            try Task.checkCancellation()
+            guard budget.remaining > 0, available > 0 else {
+                info.omitted += candidates.count - start
+                break
+            }
+            let queue=Array(candidates[start...].prefix(workers))
+            info.manifestReads += queue.count
             let results:[(UUID,[Resource],StreamIssue?)]=try await WebConcurrency.ordered(queue,workers:workers){video in
                 guard let link=video.urls.first else{return (video.id,[],.invalid)}
                 do {
-                    let page=try await WebNetwork.read(link,limit:WebConcurrency.documentBytes,timeout:6)
+                    let page=try await WebNetwork.read(link,limit:4*1024*1024,timeout:6,budget:budget)
                     return (video.id,try variants(page,seed:video),nil)
                 } catch {
                     if !Task.isCancelled {
@@ -192,8 +218,12 @@ enum ExpandedWeb {
                     if issue == .protected || issue == .unsupported {info.protectedStreams+=1}
                     else {info.unresolvedStreams+=1}
                 }
-                expanded[id]=choices
+                let accepted = min(choices.count, available)
+                expanded[id] = Array(choices.prefix(accepted))
+                available -= accepted
+                info.omitted += choices.count - accepted
             }
+            info.supplementalBytes = budget.consumed
             if let update,ContinuousClock.now-last > .milliseconds(700) {
                 var frame=post
                 frame.webScan=info
@@ -213,7 +243,7 @@ enum ExpandedWeb {
             guard let u=r.urls.first else{return false}
             return known.insert(u.absoluteString+"|"+(r.stream?.rendition ?? "")).inserted
         }
-        if post.images.isEmpty && post.videos.isEmpty && info.protectedStreams==0 {
+        if post.images.isEmpty && post.videos.isEmpty && info.protectedStreams==0 && !post.hasCaption {
             post.warning=tr("页面没有静态媒体，可打开网页扫描动态内容。")
         }else if post.warning==tr("页面没有静态媒体，可打开网页扫描动态内容。"){post.warning=nil}
         post.webScan=info
@@ -227,8 +257,14 @@ enum ExpandedWeb {
     }
     static func verify(_ input:Post,progress:@escaping @Sendable(Int,Int)async->Void)async throws->Verification {
         var seen=Set<URL>()
-        let entries=(input.images+input.videos).flatMap{r in r.urls.map{($0,r.kind)}}
-            .filter{seen.insert($0.0).inserted}
+        var entries = [(URL, Kind)]()
+        for row in (input.images + input.videos).prefix(WebLimits.media) {
+            for url in row.urls.prefix(WebLimits.alternatives) where seen.insert(url).inserted {
+                entries.append((url, row.kind))
+                if entries.count >= WebLimits.references { break }
+            }
+            if entries.count >= WebLimits.references { break }
+        }
         var failed=Set<URL>(),unknown=0,done=0
         await progress(0,entries.count)
         let workers=WebConcurrency.workers

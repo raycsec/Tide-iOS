@@ -5,18 +5,14 @@ import SwiftUI
 struct TransferReadout:View {
     let item:Transfer
 
-    /// Only a committed file can report 100%. Avoid converting an invalid
-    /// transport value to Int or passing it to a SwiftUI progress view.
-    private static func fraction(_ item:Transfer)->Double? {
-        guard item.progress.isFinite, item.progress > 0,
-              !item.lengthUnknown || item.phase == .processing else {return nil}
-        return min(item.phase == .finished ? 1 : 0.99,item.progress)
+    static func amount(_ item:Transfer)->String? {
+        amount(item, fraction: item.visibleProgress)
     }
 
-    static func amount(_ item:Transfer)->String? {
+    private static func amount(_ item: Transfer, fraction: Double?) -> String? {
         let bytes=item.receivedBytes ?? 0
-        if let value=fraction(item),value>=0.01 {
-            return "\(Int(value*100))%"
+        if let fraction, fraction >= 0.01 {
+            return "\(TransferAttributes.percent(fraction, complete: item.phase == .finished))%"
         }
         if bytes>0 {
             let size=ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
@@ -26,6 +22,7 @@ struct TransferReadout:View {
     }
 
     private var stage:String {
+        if item.pendingAdmission { return tr("正在排队") }
         if item.canResume {return item.message.isEmpty ? tr("已暂停"):item.message}
         if !item.message.isEmpty {return item.message}
         if item.phase == .waiting {return tr("正在排队")}
@@ -34,8 +31,8 @@ struct TransferReadout:View {
     }
 
     var body:some View {
-        let amount=Self.amount(item)
-        let fraction=Self.fraction(item)
+        let fraction=item.visibleProgress
+        let amount=Self.amount(item, fraction: fraction)
         let waiting=(amount==nil || fraction==nil) && item.active
         VStack(alignment:.leading,spacing:4) {
             if item.active || item.canResume {
@@ -48,7 +45,7 @@ struct TransferReadout:View {
             }else{
                 Text(item.message).foregroundStyle(item.phase == .failed ? Color.orange:Color.secondary)
             }
-            if let detail=item.diagnostic,!detail.isEmpty,!item.message.contains(detail),
+            if !item.pendingAdmission, let detail=item.diagnostic,!detail.isEmpty,!item.message.contains(detail),
                item.phase == .failed || item.canResume || (item.active && item.attempt>0 && (item.receivedBytes ?? 0)==0) {
                 Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
             }

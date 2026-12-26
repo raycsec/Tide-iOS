@@ -120,10 +120,12 @@ shot() {
 # Run after network probes because XCUITest can reinstall the app.
 system_island() {
   local rc=0 folder=""
+  # An already-running app can be relaunched by the background session
+  # without XCTest launch arguments. Build the fixture scene in isolation.
   xcrun simctl terminate "$PHONE" "$bundle" || true
   xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug \
-    -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator \
-    ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" \
+    -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/IslandSimulator \
+    ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" TIDE_ISLAND_CONDITIONS=TIDE_ISLAND_UI \
     -parallel-testing-enabled NO -only-testing:TideViewerTests/IslandControls \
     -resultBundlePath build/Island.xcresult test > build/island.log 2>&1 || rc=$?
   folder=$(xcrun simctl get_app_container "$PHONE" "$bundle" data || true)
@@ -366,6 +368,7 @@ fi
 # Launch XCTest outside the first-run Photos privacy alert. Its install
 # can change the container, so reacquire it before the next simctl launch.
 system_island
+install "$PHONE"
 data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 # A clean privacy state must trigger the system prompt on the first foreground.
 xcrun simctl terminate "$PHONE" "$bundle" || true

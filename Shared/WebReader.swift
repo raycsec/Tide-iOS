@@ -11,6 +11,7 @@ enum RenderedMedia {
         var type:String?
         var poster:String?
         var alternatives:[String]?
+        var caption: String?
     }
     static let script = #"""
     (() => {
@@ -19,62 +20,104 @@ enum RenderedMedia {
       // return new addresses to Swift, even when all previous nodes remain.
       const seen=(globalThis.__tideSeen ||= new Set());
       const styled=(globalThis.__tideStyles ||= new WeakMap());
-      let size=0;
+      let size=0, nodes=0, styles=0;
+      const budget=(globalThis.__tideBudget ||= {bytes:0, clipped:false});
+      const cap=16384, maxBytes=4194304;
+      function exhausted() {return seen.size>=cap || budget.bytes>=maxBytes}
+      function push(row) {
+        if (row.length>196608 || row.length+budget.bytes>maxBytes) {budget.clipped=true;return}
+        if (size+row.length>196608) flush();
+        out.push(row); size+=row.length; budget.bytes+=row.length;
+      }
       function flush() {
         if (!out.length) return;
         batches.push("["+out.join(",")+"]"); out.length=0; size=0
       }
       function address(value,base) {
-        if (!value || value.startsWith('#') || value.length>8192) return '';
-        try { const u=new URL(value,base); if (!['http:','https:'].includes(u.protocol) || u.username || u.password) return ''; u.hash='';return u.href } catch {return ''}
+        if (!value || typeof value!=='string' || value.length>8192 || value.startsWith('#')) return '';
+        try { const u=new URL(value,base); if (!['http:','https:'].includes(u.protocol) || u.username || u.password) return ''; u.hash='';return u.href.length<=8192 ? u.href : '' } catch {return ''}
       }
       function emit(value,kind,doc,extra={}) {
+        if (exhausted()) {budget.clipped=true;return}
         const url=address(value,doc.baseURI);
         if (!url || seen.has(url)) return;
+        if (kind==='auto' && !/\.(?:apng|png|jpe?g|gif|bmp|avif|webp|heic|heif|svg|jxl|tiff?|m3u8|mpd|mp4|mov|webm|m4v|mkv|avi|ogv|3gp)(?:[?#]|$)/i.test(url)) return;
         seen.add(url);
-        const row=JSON.stringify({url,kind,...extra});
-        if (size+row.length>196608) flush();
-        out.push(row); size+=row.length
+        push(JSON.stringify({url,kind,...extra}));
       }
       function visit(root,doc,depth) {
-        if (!root || depth>7 || visited.has(root)) return;
+        if (!root || depth>7 || visited.has(root) || visited.size>=64) return;
         visited.add(root);
         const w=doc.defaultView;
-        for (const el of root.querySelectorAll('*')) {
+        const cursor=doc.createTreeWalker(root,NodeFilter.SHOW_ELEMENT);
+        let el;
+        while ((el=cursor.nextNode())) {
+          if (++nodes>32768 || exhausted()) {budget.clipped=true;return}
           const tag=el.localName, attr=k=>el.getAttribute(k);
+          if (doc===document && !seen.has('caption') && (tag==='article' || attr('itemprop')==='articleBody')) {
+            const parts=[];
+            let count=0;
+            const lines=doc.createTreeWalker(el,NodeFilter.SHOW_ELEMENT);
+            for (let i=0; i<2048; ++i) {
+              const line=lines.nextNode();
+              if (!line || count>=49152) break;
+              if (!['p','blockquote','h2','h3'].includes(line.localName) ||
+                  line.closest('form,nav,aside,button,footer,[hidden],[aria-hidden="true"],[contenteditable]')) continue;
+              const text=(line.innerText || '').slice(0,49152-count).trim();
+              if (text) {parts.push(text);count+=text.length}
+            }
+            if (parts.length) {
+              seen.add('caption');
+              push(JSON.stringify({kind:'caption',url:'caption',caption:parts.join('\n')}));
+            }
+          }
           if (tag==='img') {
-            let list=[];
-            for (const node of el.parentElement?.localName==='picture' ? el.parentElement.querySelectorAll('img,source'):[el]) {
-              const set=node.getAttribute('srcset') || node.getAttribute('data-srcset') || '';
+            let list=[], scans=0;
+            for (const node of el.parentElement?.localName==='picture' ? el.parentElement.children:[el]) {
+              if (++scans>64 || list.length>=128) break;
+              const set=(node.getAttribute('srcset') || node.getAttribute('data-srcset') || '').slice(0,65536);
               for (const m of set.matchAll(/(?:^|,\s*)([^\s,]+)(?:\s+([\d.]+)[wx])?/g)) {
+                if (list.length>=128) break;
                 list.push([address(m[1],doc.baseURI),Number(m[2]||0)])
               }
             }
             list.sort((a,b)=>b[1]-a[1]);
             const links=[attr('data-original'),attr('data-src'),attr('data-lazy-src'),...list.map(x=>x[0]),el.currentSrc,attr('src')].map(x=>address(x,doc.baseURI)).filter(Boolean);
-            if (links.length) emit(links[0],'image',doc,{alternatives:Array.from(new Set(links))})
+            if (links.length) {
+              let total=0;
+              const alternatives=Array.from(new Set(links)).filter(u=>(total+=u.length)<=98304);
+              emit(links[0],'image',doc,{alternatives})
+            }
           }
           if (tag==='video') {
             const poster=address(el.poster,doc.baseURI);
             if (poster) emit(poster,'image',doc);
-            const src=[attr('src'),...Array.from(el.querySelectorAll('source'),s=>s.getAttribute('src')),el.currentSrc].map(v=>address(v,doc.baseURI)).filter(Boolean);
-            for (const u of src) {
-              const type=Array.from(el.querySelectorAll('source')).find(s=>s.src===u)?.type;
-              emit(u,'video',doc,{poster,group:src[0],type})
+            const src=new Map();
+            function add(value,type) {
+              const u=address(value,doc.baseURI);
+              if (u && !src.has(u)) src.set(u,(type || '').slice(0,128))
             }
+            add(attr('src') || attr('data-src'),attr('type'));
+            for (let i=0; i<Math.min(el.children.length,128); ++i) {
+              const node=el.children[i];
+              if (node.localName==='source') add(node.getAttribute('src') || node.getAttribute('data-src'),node.type)
+            }
+            add(el.currentSrc);
+            const group=src.keys().next().value;
+            for (const [u,type] of src) emit(u,'video',doc,{poster,group,type});
           }
           if (['a','area','image','use'].includes(tag)) emit(attr('href')||attr('xlink:href'),'auto',doc);
           for (const key of ['data-mfp-src','data-full','data-large','data-zoom-image','data-video','data-hls','data-bg','data-src','data-original']) {
             if (el.hasAttribute(key)) emit(attr(key),'auto',doc)
           }
-          if (w && !['script','style','link','meta','head','source'].includes(tag)) {
-            const stamp=(attr('class') || '')+'|'+(attr('style') || '');
+          if (w && styles<4096 && !['script','style','link','meta','head','source'].includes(tag)) {
+            const stamp=(attr('class') || '').slice(0,256)+'|'+(attr('style') || '').slice(0,512);
             if (styled.get(el)!==stamp) {
-              styled.set(el,stamp);
+              styled.set(el,stamp); styles+=1;
               for (const pseudo of [null,'::before','::after']) {
               const cs=w.getComputedStyle(el,pseudo);
               if (!cs) continue;
-              const data=cs.backgroundImage+' '+cs.content+' '+(cs.maskImage || '');
+              const data=(cs.backgroundImage+' '+cs.content+' '+(cs.maskImage || '')).slice(0,32768);
               for (const m of data.matchAll(/url\(["']?([^"')]+)["']?\)/gi)) emit(m[1],'image',doc);
               }
             }
@@ -83,13 +126,17 @@ enum RenderedMedia {
           if (tag==='iframe') {try {if(el.contentDocument) visit(el.contentDocument,el.contentDocument,depth+1)}catch{}}
         }
         if (root===doc) {
-          for (const res of (w?.performance?.getEntriesByType('resource') || [])) {
+          for (const res of (w?.performance?.getEntriesByType('resource') || []).slice(-4096)) {
             if (/\.(?:png|jpe?g|gif|avif|webp|heic|m3u8|mpd|mp4|mov|webm|m4v)(?:[?#]|$)/i.test(res.name))
               emit(res.name,'auto',doc)
           }
         }
       }
       visit(document,document,0);
+      if (budget.clipped && !seen.has('limit')) {
+        seen.add('limit');
+        out.push(JSON.stringify({kind:'limit',url:'limit'}));
+      }
       flush();
       globalThis.__tidePages=batches.reverse();
       return globalThis.__tidePages.pop() || ""
@@ -98,12 +145,19 @@ enum RenderedMedia {
     static func merge(_ items:[Item],into post:Post)async throws->Post {
         var c=WebCatalog(post,scope:.dynamic)
         c.info.dynamic=true
-        for item in items {
+        for item in items.prefix(WebLimits.media + 2) {
             try Task.checkCancellation()
+            if item.kind == "limit" { c.info.omitted += 1; continue }
+            if item.kind == "caption" {
+                if c.post.text.isEmpty, let caption = item.caption {
+                    c.post.text = PageText.limit(caption, bytes: WebLimits.captionBytes)
+                }
+                continue
+            }
             guard let url=WebLink.target(item.url,at:post.source) else{continue}
             switch item.kind {
             case "image":
-                let choices=(item.alternatives ?? []).compactMap{WebLink.target($0,at:post.source)}
+                let choices=(item.alternatives ?? []).prefix(WebLimits.alternatives).compactMap{WebLink.target($0,at:post.source)}
                 c.image([url]+choices,origin:.dynamic)
             case "video":
                 let group=WebLink.target(item.group,at:post.source)?.absoluteString
@@ -170,16 +224,24 @@ enum RenderedMedia {
     func read()async throws->[RenderedMedia.Item] {
         var result=[RenderedMedia.Item]()
         var request=RenderedMedia.script
-        while true {
+        var bytes = 0
+        for _ in 0..<48 {
             try Task.checkCancellation()
             guard let value=try await evaluate(request) as? String else{throw Problem("扫描失败，请等网页加载后重试。")}
             if value.isEmpty {return result}
+            bytes += value.utf8.count
+            guard bytes <= WebLimits.addressBudget, result.count < WebLimits.media + 2 else {
+                result.append(.init(url: "limit", kind: "limit"))
+                return result
+            }
             let chunk=try await Task.detached(priority:.userInitiated){
                 try JSONDecoder().decode([RenderedMedia.Item].self,from:Data(value.utf8))
             }.value
-            result+=chunk
+            result += chunk.prefix(WebLimits.media + 2 - result.count)
             request="globalThis.__tidePages?.pop() || ''"
         }
+        result.append(.init(url: "limit", kind: "limit"))
+        return result
     }
     /// Headless pass initiated only by an explicit work preview. Never click
     /// links, start playback, or accept a permission on behalf of the user.
@@ -197,9 +259,9 @@ enum RenderedMedia {
         }
         var found=[RenderedMedia.Item](),seen=Set<String>()
         var quiet=0,step=0
-        // Stop on a stable page, not a fixed number of screens or resources.
-        // Long/infinite feeds keep yielding new results until the user stops.
-        while true {
+        // A quiet page normally finishes in a few passes. Cap infinite feeds.
+        let stop = ContinuousClock.now.advanced(by: .seconds(45))
+        while step < 128 && ContinuousClock.now < stop && seen.count < WebLimits.media {
             try Task.checkCancellation()
             try await Task.sleep(for:.milliseconds(step==0 ? 420:275))
             let script="(() => {const el=document.scrollingElement;if(!el)return true;const y=el.scrollTop;window.scrollBy(0,Math.max(innerHeight*0.88,420));return el.scrollTop===y||el.scrollTop+innerHeight>=el.scrollHeight-2})()"
@@ -213,7 +275,7 @@ enum RenderedMedia {
                     else {found+=extra}
                 }
                 quiet=(extra.isEmpty && bottom && (!page.busy || step>=24)) ? quiet+1:0
-                if quiet>=4 {break}
+                if quiet>=4 || seen.contains("limit") {break}
             }
             step+=1
         }
@@ -234,7 +296,8 @@ enum RenderedMedia {
                 var found=[RenderedMedia.Item](),seen=Set<String>()
                 if scroll {page.setContentOffset(.zero,animated:false)}
                 var n=0
-                while true {
+                let stop = ContinuousClock.now.advanced(by: .seconds(90))
+                while n < 200 && ContinuousClock.now < stop && seen.count < WebLimits.media {
                     n+=1
                     try Task.checkCancellation()
                     step=n
@@ -245,7 +308,7 @@ enum RenderedMedia {
                         let items=try await read()
                         for item in items where seen.insert(item.url).inserted {found.append(item)}
                     }
-                    if !scroll || atEnd {break}
+                    if !scroll || atEnd || seen.contains("limit") {break}
                     let next=min(last,page.contentOffset.y+max(120,page.bounds.height*0.86))
                     page.setContentOffset(.init(x:0,y:next),animated:false)
                 }

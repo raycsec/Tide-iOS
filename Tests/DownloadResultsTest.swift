@@ -17,6 +17,8 @@ enum DownloadResultsTest {
         precondition(mixed.body.contains(fmt("完成 %ld 项", 2)))
         precondition(mixed.body.contains(fmt("失败 %ld 项", 1)))
         precondition(mixed.body.contains(fmt("%ld 项未存入相册", 1)))
+        precondition(mixed.body.components(separatedBy: fmt("%ld 项未存入相册", 1)).count == 2)
+        precondition(mixed.body.contains(tr("在下载中重试失败项")))
         precondition(queue.finish(c, in: group, as: .failed) == nil)
         precondition(Notice.batchID(for: mixed.identifier) == group)
         precondition(Notice.batchID(for: "app.raysec.tide.share." + group.uuidString) == nil)
@@ -32,6 +34,10 @@ enum DownloadResultsTest {
             queue.begin(b, in: group)
             precondition(queue.finish(a, in: group, as: .saved) == nil)
             precondition(queue.finish(b, in: group, as: action) == nil && queue.isEmpty)
+            queue.begin(a, in: group)
+            queue.begin(b, in: group)
+            precondition(queue.finish(b, in: group, as: action) == nil)
+            precondition(queue.finish(a, in: group, as: .local) == nil && queue.isEmpty)
             for error in [DownloadResults.Outcome.failed, .albumFailed] {
                 queue.begin(a, in: group)
                 queue.begin(b, in: group)
@@ -40,10 +46,17 @@ enum DownloadResultsTest {
                 let detail = error == .failed ? fmt("失败 %ld 项", 1) : fmt("%ld 项未存入相册", 1)
                 precondition(notice.body.contains(detail) && queue.isEmpty)
                 precondition(queue.finish(b, in: group, as: action) == nil)
+                queue.begin(a, in: group)
+                queue.begin(b, in: group)
+                precondition(queue.finish(b, in: group, as: action) == nil)
+                let reversed = queue.finish(a, in: group, as: error)!
+                precondition(reversed.title == notice.title && reversed.body == notice.body && queue.isEmpty)
             }
         }
         queue.begin(a, in: group)
-        precondition(queue.finish(a, in: group, as: .albumFailed)?.body == tr("已下载，未存入相册"))
+        let localOnly = queue.finish(a, in: group, as: .albumFailed)!
+        precondition(localOnly.title == tr("未能存入相册"))
+        precondition(localOnly.body == tr("已保存在下载中") + " · " + tr("在下载中重新存入相册"))
         precondition(queue.finish(a, in: group, as: .saved) == nil)
 
         // Rebuilding after a handoff includes prior siblings but never sends
@@ -114,7 +127,7 @@ enum DownloadResultsTest {
         precondition(cold.finish(d, in: secondBatch, as: .failed) == nil)
         let coldError = cold.finish(c, in: secondBatch, as: .failed)!
         precondition(coldError.identifier == error.identifier && coldError.title == tr("下载失败"))
-        precondition(coldError.body == fmt("失败 %ld 项", 2))
+        precondition(coldError.body == fmt("失败 %ld 项", 2) + " · " + tr("在下载中重试失败项"))
         precondition(cold.finish(b, in: shareBatch, as: .local) != nil && cold.isEmpty)
 
         // Old versions persisted only the Activity ID. It can be rejoined
@@ -127,6 +140,43 @@ enum DownloadResultsTest {
         precondition(nextBatch != group && queue.finish(c, in: nextBatch, as: .saved) != nil)
         precondition(queue.isEmpty)
 
+        // The failure title belongs to the failed entry, even if the final
+        // callback is a success from another post or a restored session.
+        queue.begin(c, in: group)
+        queue.restore(a, in: group, as: .failed)
+        queue.restore(b, in: group, as: .albumFailed)
+        let focus = queue.finish(c, in: group, as: .saved) { id in
+            precondition(id == a)
+            return ("山间日落\nSunset https://private.example/clip?token=secret", 403)
+        }!
+        precondition(focus.subtitle == fmt("%ld 项", 3) + " · 山间日落 Sunset")
+        precondition(focus.title == mixed.title && focus.body == mixed.body)
+        queue.begin(b, in: group)
+        queue.restore(a, in: group, as: .failed)
+        let deleted = queue.finish(b, in: group, as: .saved) { id in
+            id == b ? ("Unrelated success", nil) : nil
+        }!
+        precondition(deleted.subtitle == fmt("%ld 项", 2))
+        for privateText in ["https://example.com/private", "file:///tmp/secret", "test@example.org",
+                            "token=private", "Bearer secret", "//private.example/clip",
+                            "cdn.example.org/p?key", "xhslink.com/o/abc", "https%3A%2F%2Fexample.org"] {
+            queue.begin(a, in: group)
+            let hidden = queue.finish(a, in: group, as: .local) { _ in (privateText, nil) }!
+            precondition(hidden.subtitle.isEmpty && hidden.body == tr("已保存在下载中"))
+        }
+        let longName = String(repeating: "下载🎬", count: 10_000)
+        for code in [URLError.timedOut.rawValue, 403, 404, 200] {
+            queue.begin(a, in: group)
+            let notice = queue.finish(a, in: group, as: .failed) { _ in (longName, code) }!
+            var totals = ActivityTotals()
+            totals.include(.failed, issueCode: code)
+            let card = totals.snapshot(at: Date(), minutes: 0)
+            precondition(notice.title == card.resultTitle && notice.subtitle.utf8.count <= 96)
+            precondition(!notice.subtitle.isEmpty && notice.subtitle.count <= 36 && longName.hasPrefix(notice.subtitle))
+            precondition(notice.body == [card.detail, card.resultAction].compactMap { $0 }.joined(separator: " · "))
+            precondition(!notice.body.contains(String(code)))
+        }
+
         let large = (0..<10_000).map { _ in UUID() }
         for id in large { queue.begin(id, in: group) }
         for id in large.dropLast() { precondition(queue.finish(id, in: group, as: .local) == nil) }
@@ -134,5 +184,6 @@ enum DownloadResultsTest {
         precondition(queue.isEmpty)
         print("PASS: terminal-only results, mixed outcomes, duplicate callbacks, retry, restoration and 10000-item batch")
         print("PASS: fresh result IDs for reused Islands, overlapping share sessions and legacy restoration")
+        print("PASS: activity-aligned outcomes, private titles, trusted reasons and callback order independence")
     }
 }
