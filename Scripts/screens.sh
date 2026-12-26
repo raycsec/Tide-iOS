@@ -146,6 +146,7 @@ for test in json.loads((folder/"manifest.json").read_text()):
                 print("Captured simulator screen:", name)
 for image in ("SystemCompact.png", "SystemExpanded.png"):
     assert (Path("out") / image).stat().st_size > 0
+print("PASS: ActivityKit update after Home press and SpringBoard screenshot capture")
 PY
 }
 # Reuse the iPad job's simulator build. Keep UI automation separate from
@@ -234,7 +235,10 @@ data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 # Run in a fresh foreground app before any other task requests an activity.
 rm -f "$data/Documents/activity-test.txt" "$data/Documents"/Activity{Light,Dark,Island}.png
 xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -TideUITest -ActivityProbe -AppleLanguages "(zh-Hans)"
-for t in $(seq 1 65); do if [ -f "$data/Documents/activity-test.txt" ]; then break; fi; sleep 1; done
+for t in $(seq 1 90); do if [ -f "$data/Documents/activity-test.txt" ]; then break; fi; sleep 1; done
+for image in "$data/Documents"/Activity{Light,Dark,Island}.png; do
+  if [ -s "$image" ]; then cp "$image" out/; fi
+done
 cat "$data/Documents/activity-test.txt" | tee -a out/Build.txt
 if grep -q '^FAIL' "$data/Documents/activity-test.txt"; then exit 1; fi
 grep -q '^PASS: native Live Activity views' out/Build.txt
@@ -242,7 +246,7 @@ grep -q 'Live Activity icons resolved as SF Symbols' out/Build.txt
 grep -q 'PASS: active image, stable parallel focus' out/Build.txt
 grep -q 'PASS: bounded ActivityKit thumbnail' out/Build.txt
 grep -q 'PASS: four distinct Live Activity thumbnails' out/Build.txt
-cp "$data/Documents"/Activity{Light,Dark,Island}.png out/
+for image in out/Activity{Light,Dark,Island}.png; do test -s "$image"; done
 grep -q 'PASS: compact, minimal, expanded and Lock Screen' "$data/Documents/activity-test.txt"
 grep -q 'PASS: cold local download thumbnail' "$data/Documents/activity-test.txt"
 rm -f "$data/Documents/share-ready"

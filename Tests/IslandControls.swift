@@ -8,7 +8,7 @@ final class IslandControls: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-TideUITest", "-IslandSystemProbe", "-AppleLanguages", "(zh-Hans)"]
         app.launch()
-        guard app.staticTexts["island.ready"].waitForExistence(timeout: 20) else {
+        guard app.staticTexts["island.ready"].waitForExistence(timeout: 45) else {
             if app.staticTexts["island.unavailable"].exists {
                 throw XCTSkip("The simulator did not grant a Live Activity")
             }
@@ -27,7 +27,7 @@ final class IslandControls: XCTestCase {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         _ = springboard.wait(for: .runningForeground, timeout: 4)
         // Wait for the OS transition, not a view in the background process.
-        Thread.sleep(forTimeInterval: 2)
+        Thread.sleep(forTimeInterval: 3)
         let compact = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         compact.name = "SystemCompact"
         compact.lifetime = .keepAlways
@@ -40,5 +40,8 @@ final class IslandControls: XCTestCase {
         expanded.name = "SystemExpanded"
         expanded.lifetime = .keepAlways
         add(expanded)
+        app.activate()
+        XCTAssertTrue(app.staticTexts["island.updated"].waitForExistence(timeout: 8),
+                      "No ActivityKit update after entering the background")
     }
 }

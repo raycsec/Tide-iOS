@@ -86,19 +86,19 @@ extension Transfers {
                 ProcessingWindow.shared.end(id)
                 #endif
                 pendingValidation[generation]=nil
-                if self.rows.contains(where:{$0.id==id && $0.generation==generation}) {streamLoaders[id]=nil}
+                if self.transfer(id,generation:generation) != nil {streamLoaders[id]=nil}
                 release(item.session)
             }
             do {
                 let work=try await StreamWork.prepare(item,folder:item.streamFolder)
-                guard !Task.isCancelled,let latest=rows.first(where:{$0.id==id && $0.generation==generation && $0.canPause}) else{return}
+                guard !Task.isCancelled,let latest=transfer(id,generation:generation),latest.canPause else{return}
                 streamWork[id]=work
                 sendStream(latest,work:work)
             } catch {
-                guard !Task.isCancelled,let latest=rows.first(where:{$0.id==id && $0.generation==generation && $0.canPause}) else{return}
+                guard !Task.isCancelled,let latest=transfer(id,generation:generation),latest.canPause else{return}
                 if error is URLError && item.attempt<item.retries {
                     try? await Task.sleep(for:.seconds(min(item.attempt+1,5)))
-                    guard !Task.isCancelled,rows.contains(where:{$0.id==id && $0.generation==generation && $0.canPause}) else{return}
+                    guard !Task.isCancelled,transfer(id,generation:generation)?.canPause == true else{return}
                     var retry=latest;retry.attempt+=1
                     streamLoaders[id]=nil
                     DiagnosticLog.record(.retry,task:id,attempt:retry.attempt,code:(error as? URLError)?.code.rawValue,trace:retry.traceID,fields:RequestTrace.error(error))

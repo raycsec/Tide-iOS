@@ -135,7 +135,10 @@ extension ActivityTotals {
         ])
         lastState = state
         lastSnapshot = nil
-        if let current {loadCurrent(items, card:current)}
+        if let current {
+            JoinedBatches.save(items, for: current)
+            loadCurrent(items, card: current)
+        }
     }
 
     private func snapshot(_ items: [Transfer], attributes: TransferAttributes) -> State {
@@ -212,7 +215,7 @@ extension ActivityTotals {
         deadline = nil
     }
 
-    func refresh(_ rows: [Transfer] = []) {
+    func refresh(_ rows: [Transfer] = [], restoring: Bool = false) {
         cancelRefresh()
         guard let card = current, usable(card) else {
             if current != nil { detach(); dismissed = true }
@@ -225,6 +228,7 @@ extension ActivityTotals {
             reset()
             return
         }
+        if restoring { JoinedBatches.save(items, for: card) }
         lastSnapshot = .now
         let state = snapshot(items, attributes: card.attributes)
         if state.ended {
@@ -242,6 +246,7 @@ extension ActivityTotals {
     private func detach() {
         cancelRefresh()
         presentation.cancel()
+        if let current, closing[current.id] == nil { JoinedBatches.clear(current.id) }
         current = nil
         queued = nil
         writing = nil
@@ -263,6 +268,7 @@ extension ActivityTotals {
     func preferenceChanged(_ show: Bool, rows: [Transfer]) {
         guard show else {
             ActivityArtwork.purge()
+            JoinedBatches.clear()
             for ticket in closing.values { ticket.discard() }
             if let current { finish(current, state: nil, after: writing, animate: false) }
             reset()
@@ -274,16 +280,48 @@ extension ActivityTotals {
         restore(rows)
     }
 
+    /// Only the main app restores the card. Keep additional batch IDs out of
+    /// the widget's image budget, and persist them before the next async write.
+    /// A single bounded record also covers suspension just before focus moves.
+    @MainActor private enum JoinedBatches {
+        private static let key = "activity.joinedBatches"
+        private static let limit = 8
+        private static var record: [String]? { UserDefaults.standard.stringArray(forKey: key) }
+
+        static func load(_ cardID: String) -> Set<UUID> {
+            guard let record, record.first == cardID else { return [] }
+            return Set(record.dropFirst().prefix(limit).compactMap(UUID.init(uuidString:)))
+        }
+
+        static func save(_ items: [Transfer], for card: Card) {
+            var groups = Set<UUID>()
+            for item in items {
+                guard let id = item.liveBatch, id != card.attributes.batchID else { continue }
+                groups.insert(id)
+                if groups.count == limit { break }
+            }
+            guard !groups.isEmpty else { clear(card.id); return }
+            let value = [card.id] + groups.map(\.uuidString).sorted()
+            if record != value { UserDefaults.standard.set(value, forKey: key) }
+        }
+
+        static func clear(_ cardID: String? = nil) {
+            guard let record, cardID == nil || record.first == cardID else { return }
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
     /// Attributes retain the first batch ID even after an extension joins.
     /// The displayed transfer can identify a second batch after a relaunch.
     /// Never match a nil batch to every untagged entry in the user's history.
     private func restoredRows(for card: Card, state: State, rows: [Transfer], active: [Transfer]) -> [Transfer] {
         guard let original = card.attributes.batchID else { return active }
         let focus = state.current.flatMap { item in rows.first { $0.id == item.id } }
+        var joined = JoinedBatches.load(card.id)
+        joined.insert(original)
+        if let id = focus?.liveBatch { joined.insert(id) }
         return rows.filter { row in
-            if row.liveBatch == original || row.id == focus?.id { return true }
-            guard let joined = focus?.liveBatch else { return false }
-            return row.liveBatch == joined
+            row.id == focus?.id || row.liveBatch.map(joined.contains) == true
         }
     }
 
@@ -339,8 +377,10 @@ extension ActivityTotals {
         for row in candidates.reversed() where row.active || row.liveBatch.map(joining.contains) == true {
             if members.insert(row.id).inserted { presentation.include(row) }
         }
+        if current == nil, closing.isEmpty { JoinedBatches.clear() }
+        let rejoining = current != nil
         if let first = active.first { start(first.title, submitted: active) }
-        refresh(rows)
+        refresh(rows, restoring: rejoining)
     }
 
     private func finish(_ card: Card, state: State?, after prior: Task<Void, Never>?, animate: Bool,
@@ -349,6 +389,7 @@ extension ActivityTotals {
         let ticket = Completion()
         closing[card.id] = ticket
         ticket.run(card, state: state, after: prior, animate: animate, artwork:artwork) { [weak self] in
+            JoinedBatches.clear(card.id)
             self?.closing[card.id] = nil
         }
     }

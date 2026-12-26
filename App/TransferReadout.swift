@@ -5,10 +5,18 @@ import SwiftUI
 struct TransferReadout:View {
     let item:Transfer
 
+    /// Only a committed file can report 100%. Avoid converting an invalid
+    /// transport value to Int or passing it to a SwiftUI progress view.
+    private static func fraction(_ item:Transfer)->Double? {
+        guard item.progress.isFinite, item.progress > 0,
+              !item.lengthUnknown || item.phase == .processing else {return nil}
+        return min(item.phase == .finished ? 1 : 0.99,item.progress)
+    }
+
     static func amount(_ item:Transfer)->String? {
         let bytes=item.receivedBytes ?? 0
-        if item.progress>0 && !item.lengthUnknown && item.progress>=0.01 {
-            return "\(min(100,Int(item.progress*100)))%"
+        if let value=fraction(item),value>=0.01 {
+            return "\(Int(value*100))%"
         }
         if bytes>0 {
             let size=ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
@@ -27,10 +35,11 @@ struct TransferReadout:View {
 
     var body:some View {
         let amount=Self.amount(item)
-        let waiting=(amount==nil || item.lengthUnknown) && item.active
+        let fraction=Self.fraction(item)
+        let waiting=(amount==nil || fraction==nil) && item.active
         VStack(alignment:.leading,spacing:4) {
             if item.active || item.canResume {
-                if !waiting {ProgressView(value:item.progress)}
+                if !waiting,let fraction {ProgressView(value:fraction)}
                 HStack(spacing:6) {
                     if waiting {ProgressView().controlSize(.mini)}
                     if let amount {Text(amount).monospacedDigit().layoutPriority(1)}

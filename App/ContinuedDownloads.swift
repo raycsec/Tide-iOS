@@ -1,5 +1,6 @@
 import UIKit
 import BackgroundTasks
+import ActivityKit
 import Combine
 
 /// A download still belongs to URLSession. This foreground-initiated request
@@ -38,7 +39,9 @@ import Combine
         // Only one aggregate batch is active. Register the concrete identifier
         // once, and submit that exact identifier every time.
         if BGTaskScheduler.shared.register(forTaskWithIdentifier:name,using:.main,launchHandler:{task in
-            Task { @MainActor in
+            // Registration uses .main. Do not enqueue acceptance behind a
+            // cancellation or the next foreground submission.
+            MainActor.assumeIsolated {
                 guard let job=task as? BGContinuedProcessingTask else{
                     task.setTaskCompleted(success:false)
                     return
@@ -54,7 +57,16 @@ import Combine
     func track(_ items:[Transfer], activity:DownloadActivity, title:String, intent:Bool = false, post:Post? = nil) {
         guard !items.isEmpty else{return}
         InitialTransferWindow.shared.include(items)
-        if isManaging {ids.formUnion(items.map(\.id));return}
+        if isManaging {
+            // The final callback may still be inside the reporting throttle.
+            // Never give an already-settled job a new batch to manage.
+            if !presentationAllowed {stopPresenting()}
+            else if ids.contains(where:{Transfers.shared.transfer($0)?.active == true}) {
+                ids.formUnion(items.map(\.id))
+                return
+            } else if job != nil {report()}
+            else {stopPresenting()}
+        }
         activity.start(title,intent:intent,post:post,submitted:items)
         guard !activity.hasActiveCard, activity.canUseSystemFallback,
               let identifier, UIApplication.shared.applicationState == .active else{return}
@@ -110,7 +122,17 @@ import Combine
         complete(false)
     }
 
+    private var presentationAllowed:Bool {
+        Space.defaults.object(forKey:"activity") as? Bool != false &&
+            ActivityAuthorizationInfo().areActivitiesEnabled
+    }
+
+    func reconcileAuthorization() {
+        if isManaging && !presentationAllowed {stopPresenting()}
+    }
+
     private func accept(_ task:BGContinuedProcessingTask){
+        reconcileAuthorization()
         guard submission != nil,job==nil else{task.setTaskCompleted(success:false);return}
         submission=nil
         job=task

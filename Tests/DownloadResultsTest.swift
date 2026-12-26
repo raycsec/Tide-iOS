@@ -94,11 +94,45 @@ enum DownloadResultsTest {
             precondition(queue.isEmpty)
         }
 
+        // Share work can keep an Island visible while a completed main-app
+        // result is still being scheduled. A new synchronous error needs its
+        // own identifier, both immediately and after disk reconstruction.
+        let firstBatch = queue.prepare(a, activity: group)
+        let shareBatch = queue.prepare(b, activity: other)
+        let firstNotice = queue.finish(a, in: firstBatch, as: .saved)!
+        let secondBatch = queue.prepare(c, activity: group)
+        precondition(secondBatch != firstBatch && firstBatch != shareBatch)
+        var cold = DownloadResults()
+        cold.begin(c, in: secondBatch, activity: group)
+        cold.begin(b, in: shareBatch, activity: other)
+        cold.restore(a, in: firstBatch, as: .saved)
+        let error = queue.finish(c, in: secondBatch, as: .failed)!
+        precondition(error.identifier != firstNotice.identifier && error.title == tr("下载失败"))
+        precondition(queue.finish(b, in: shareBatch, as: .local) != nil && queue.isEmpty)
+        let d = UUID()
+        precondition(cold.prepare(d, activity: group) == secondBatch)
+        precondition(cold.finish(d, in: secondBatch, as: .failed) == nil)
+        let coldError = cold.finish(c, in: secondBatch, as: .failed)!
+        precondition(coldError.identifier == error.identifier && coldError.title == tr("下载失败"))
+        precondition(coldError.body == fmt("失败 %ld 项", 2))
+        precondition(cold.finish(b, in: shareBatch, as: .local) != nil && cold.isEmpty)
+
+        // Old versions persisted only the Activity ID. It can be rejoined
+        // until it settles, including a silent cancellation, then it rotates.
+        queue.begin(a, in: group, activity: group)
+        precondition(queue.prepare(b, activity: group) == group)
+        precondition(queue.finish(a, in: group, as: .local) == nil)
+        precondition(queue.finish(b, in: group, as: .cancelled) == nil && queue.isEmpty)
+        let nextBatch = queue.prepare(c, activity: group)
+        precondition(nextBatch != group && queue.finish(c, in: nextBatch, as: .saved) != nil)
+        precondition(queue.isEmpty)
+
         let large = (0..<10_000).map { _ in UUID() }
         for id in large { queue.begin(id, in: group) }
         for id in large.dropLast() { precondition(queue.finish(id, in: group, as: .local) == nil) }
         precondition(queue.finish(large.last!, in: group, as: .local)?.body == fmt("%ld 项已保存在下载中", large.count))
         precondition(queue.isEmpty)
         print("PASS: terminal-only results, mixed outcomes, duplicate callbacks, retry, restoration and 10000-item batch")
+        print("PASS: fresh result IDs for reused Islands, overlapping share sessions and legacy restoration")
     }
 }

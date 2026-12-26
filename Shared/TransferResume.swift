@@ -11,7 +11,7 @@ extension Transfer {
 
 extension Transfers {
     func pause(_ item:Transfer){
-        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation && $0.canPause}) else{return}
+        guard var t=transfer(item.id,generation:item.generation),t.canPause else{return}
         t.phase = .paused
         t.message=tr("已暂停")
         if t.isStream {
@@ -53,7 +53,7 @@ extension Transfers {
     }
 
     func resume(_ item:Transfer){
-        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation && $0.canResume}) else{return}
+        guard var t=transfer(item.id,generation:item.generation),t.canResume else{return}
         DiagnosticLog.record(.resumed,task:t.id,bytes:t.receivedBytes,trace:t.traceID)
         t.handoffs=nil
         #if MAIN_APP
@@ -62,7 +62,7 @@ extension Transfers {
         #else
         t.liveBatch=UUID()
         #endif
-        notices.begin(t,replacing:item)
+        notices.prepare(&t,replacing:item)
         if t.isStream {t.session=Space.own;startStream(t);return}
         if t.plan != nil {
             t.session=Space.own
@@ -75,7 +75,7 @@ extension Transfers {
         let id=t.id,generation=t.generation
         session(t.session).getAllTasks { [weak self] tasks in
             Task { @MainActor in
-                guard let self,var latest=self.rows.first(where:{$0.id==id && $0.generation==generation && $0.phase == .waiting}) else{return}
+                guard let self,var latest=self.transfer(id,generation:generation),latest.phase == .waiting else{return}
                 let live=tasks.filter{$0.state == .suspended || $0.state == .running}
                 let sibling=live.first(where:{latest.ownsCompanion($0)})
                 if latest.companion?.pending==true && sibling==nil {latest.companion=nil}
@@ -139,7 +139,7 @@ extension Transfers {
         Task {
             defer {pendingValidation[token]=nil;release(name)}
             let checked=await Task.detached(priority:.utility){plan.validatedForResume(at:folder)}.value
-            guard var t=rows.first(where:{$0.id==id && $0.generation==token && $0.phase == .waiting}) else{return}
+            guard var t=transfer(id,generation:token),t.phase == .waiting else{return}
             guard let checked else{fallback(t);return}
             t.plan=checked
             t.phase = .running

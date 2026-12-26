@@ -129,22 +129,27 @@ enum ActivityArtwork {
         guard enabled, !Task.isCancelled else { return nil }
         if let bytes = cached(id) { return bytes }
         let ticket = epoch
+        let task: Task<Data?, Never>
         if let active = encoding[id] {
-            let bytes = await active.value
-            return ticket == epoch && enabled && !Task.isCancelled ? bytes : nil
+            task = active
+        } else {
+            guard let input = image ?? visible.object(forKey: id as NSUUID) else { return nil }
+            queue.removeAll { $0 == id }
+            task = Task.detached(priority: .utility) { encode(input) }
+            encoding[id] = task
         }
-        guard let input = image ?? visible.object(forKey: id as NSUUID) else { return nil }
-        queue.removeAll { $0 == id }
-        let task = Task.detached(priority: .utility) { encode(input) }
-        encoding[id] = task
         let bytes = await task.value
-        // A purge may have queued a new encode for the same resource.
+        // Any waiter can resume first. Publish exactly once before the first
+        // reader returns and leave a subsequent retry or purge untouched.
         guard ticket == epoch else { return nil }
-        encoding[id] = nil
-        guard enabled, let bytes else { return nil }
-        covers.setObject(bytes as NSData, forKey: id as NSUUID, cost: bytes.count)
-        visible.removeObject(forKey: id as NSUUID)
-        return Task.isCancelled ? nil : bytes
+        if encoding[id] == task {
+            encoding[id] = nil
+            if enabled, let bytes {
+                covers.setObject(bytes as NSData, forKey: id as NSUUID, cost: bytes.count)
+                visible.removeObject(forKey: id as NSUUID)
+            }
+        }
+        return enabled && !Task.isCancelled ? bytes : nil
     }
 
     // On relaunch use only the first resource from the history snapshot.

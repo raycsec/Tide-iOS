@@ -25,6 +25,23 @@ import UIKit
         let info:TransferAttributes.Overview
     }
 
+    // Join the real preheat job. A busy simulator may take several seconds
+    // just to start the encoder. Verify the returned bytes and synchronous
+    // cache contract individually, without guessing when they will appear.
+    private static func cover(_ label: String, _ image: UIImage, for item: Resource, site: Site) async throws -> Data {
+        guard ActivityArtwork.enabled else { throw Problem("artwork disabled for " + label) }
+        ActivityArtwork.rememberCover(image, itemID: item.id)
+        guard let bytes = await ActivityArtwork.read(item, site: site) else {
+            throw Problem("\(label) encoding failed at \(image.size) cancelled=\(Task.isCancelled) enabled=\(ActivityArtwork.enabled)")
+        }
+        guard ActivityArtwork.cached(item.id) == bytes, bytes.count <= State.thumbnailLimit,
+              let decoded = UIImage(data: bytes)?.cgImage,
+              decoded.width == decoded.height, (32...96).contains(decoded.width) else {
+            throw Problem("\(label) invalid cached thumbnail, \(bytes.count) bytes")
+        }
+        return bytes
+    }
+
     // Two additional, independent parsed cards. No media goes on the network
     // and no local download exists when the final (failed) card is produced.
     private static func terminalArt(failed:Bool) async throws -> TerminalFixture {
@@ -74,11 +91,7 @@ import UIKit
         var post = Post(source:address,site:failed ? .red : .web,title:failed ? "夜航":"雪线之上 · 四月",images:[asset])
         // Use the same path as the parsed result card. Leave the visible bitmap
         // cache empty, as if this card had scrolled off screen.
-        ActivityArtwork.rememberCover(image,itemID:asset.id)
-        for _ in 0..<120 {
-            if ActivityArtwork.cached(asset.id) != nil {break}
-            try await Task.sleep(for:.milliseconds(30))
-        }
+        let source = try await cover(failed ? "failed" : "partial", image, for: asset, site: post.site)
         var row = Transfer(title:post.title,site:post.site,asset:asset,album:true,retries:0,source:address,traceID:post.id)
         row.phase = .failed
         let presentation = ActivityPresentation()
@@ -100,7 +113,6 @@ import UIKit
         state.overview = presentation.describe(rows)
         let phase = state.phase
         guard phase == (failed ? .failed : .partial), phase.retain,
-              let source = ActivityArtwork.cached(asset.id),
               let job = presentation.finalPicture(rows), let result = await job.value,
               result == source, UIImage(data:result) != nil else {throw Problem("missing terminal cover")}
         let attributes = TransferAttributes(title:post.title,batchID:UUID())
@@ -133,16 +145,9 @@ import UIKit
         guard let original = await ImagePipeline.shared.load(post.images[0].urls[0], site: post.site, pixels: 640) else {
             throw Problem("missing local gallery fixture")
         }
-        ActivityArtwork.rememberCover(original, itemID: post.images[0].id)
-        ActivityArtwork.rememberCover(lagoon, itemID: selected.id)
-        for _ in 0..<120 {
-            if ActivityArtwork.cached(selected.id) != nil && ActivityArtwork.cached(post.images[0].id) != nil { break }
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        guard let fifth = ActivityArtwork.cached(selected.id),
-              let first = ActivityArtwork.cached(post.images[0].id), first != fifth else {
-            throw Problem("missing distinct gallery frames")
-        }
+        let first = try await cover("gallery 1", original, for: post.images[0], site: post.site)
+        let fifth = try await cover("gallery 5", lagoon, for: selected, site: post.site)
+        guard first != fifth else { throw Problem("identical gallery frames (\(first.count) bytes)") }
 
         var row = Transfer(title: post.title, site: post.site, asset: selected, album: true, retries: 2,
                            source: post.source, traceID: post.id)

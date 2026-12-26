@@ -445,6 +445,12 @@ import WebKit
               TransferReadout.amount(row)?.contains("%")==false else{throw Problem("Missing first range progress")}
         row.observe(bytes:120000000,expected:2000000000,part:0,partner:false)
         guard TransferReadout.amount(row)?.contains("%")==true else{throw Problem("No determinate progress")}
+        var boundary=row
+        boundary.phase = .running
+        boundary.progress = .infinity
+        guard TransferReadout.amount(boundary)?.contains("%") != true else {throw Problem("Invalid byte progress")}
+        boundary.progress = .greatestFiniteMagnitude
+        guard TransferReadout.amount(boundary)=="99%" else {throw Problem("Premature 100 percent")}
         let issue=TransferIssue.network(URLError(.timedOut,userInfo:[NSURLErrorFailingURLErrorKey:url]))
         guard issue.contains("-1001"),!issue.contains("example.org"),TransferIssue.http(403).contains("403")
         else{throw Problem("Failure code or privacy check")}

@@ -23,18 +23,32 @@ struct DownloadResults {
     }
 
     private struct Batch {
+        var activity: UUID?
         var pending = Set<UUID>()
         var results = [UUID: Outcome]()
     }
 
     private var batches = [UUID: Batch]()
-    var isEmpty: Bool { batches.isEmpty }
+    private var openByActivity = [UUID: UUID]()
+    var isEmpty: Bool { batches.isEmpty && openByActivity.isEmpty }
 
-    mutating func begin(_ id: UUID, in batch: UUID, replacing previous: UUID? = nil) {
+    /// Only the still-open result is shared. A second session can keep the
+    /// same Live Activity visible after this session has already finished.
+    mutating func prepare(_ id: UUID, activity: UUID, replacing previous: UUID? = nil) -> UUID {
+        let batch = openByActivity[activity] ?? UUID()
+        begin(id, in: batch, replacing: previous, activity: activity)
+        return batch
+    }
+
+    mutating func begin(_ id: UUID, in batch: UUID, replacing previous: UUID? = nil, activity: UUID? = nil) {
         // A failed/paused share task may rejoin the main app's active batch.
         // Its earlier result no longer belongs to the still-running siblings.
         if let previous, previous != batch { batches[previous]?.results[id] = nil }
         batches[batch, default: Batch()].pending.insert(id)
+        if let activity {
+            batches[batch]?.activity = activity
+            openByActivity[activity] = batch
+        }
         // A manual retry can rejoin a batch that still has active siblings.
         batches[batch]?.results[id] = nil
     }
@@ -63,6 +77,9 @@ struct DownloadResults {
         batches[batch]?.results[id] = outcome
         guard batches[batch]?.pending.isEmpty == true,
               let closed = batches.removeValue(forKey: batch) else { return nil }
+        if let activity = closed.activity, openByActivity[activity] == batch {
+            openByActivity[activity] = nil
+        }
 
         var totals = ActivityTotals()
         for result in closed.results.values {

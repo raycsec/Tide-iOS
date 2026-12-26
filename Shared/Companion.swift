@@ -34,7 +34,7 @@ extension Transfers {
         guard let url=item.companionURL else{return nil}
         // The main file may be assembling while the companion finishes.
         if let old=item.companion,
-           let latest=rows.first(where:{$0.id==item.id && $0.companion?.generation==old.generation}) {
+           let latest=transfer(item.id),latest.companion?.generation==old.generation {
             item.companion=latest.companion
         }
         guard item.companion==nil,!FileManager.default.fileExists(atPath:item.secondary.path) else{return nil}
@@ -82,7 +82,7 @@ extension Transfers {
     /// failure consumes the first attempt, just as in a serial transfer.
     func takeCompanion(_ original:Transfer){
         var t=original
-        let current=rows.first{$0.id==t.id && $0.generation==t.generation}
+        let current=transfer(t.id,generation:t.generation)
         let partner=current?.companion ?? t.companion
         // The second track may have advanced while the first was assembling.
         if let current {

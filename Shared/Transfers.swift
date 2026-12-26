@@ -66,6 +66,8 @@ struct Transfer:Identifiable,Codable {
     var generation=UUID()
     var fileExt="jpg"
     var liveBatch:UUID?=nil
+    // An Island can outlive this result while a second session is still busy.
+    var resultBatchID:UUID?=nil
     var traceID:UUID?=nil
     var linkBatch:String?=nil
     var linkNumber:Int?=nil
@@ -107,6 +109,13 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     var rows: [Transfer] { store.rows }
     var activeCount: Int { store.activeCount }
     func transfer(_ id: UUID) -> Transfer? { store.transfer(id) }
+
+    /// Before resuming work after an await, reject both removed and retried
+    /// tasks. A retry may reuse the same row ID with a different generation.
+    func transfer(_ id: UUID, generation: UUID) -> Transfer? {
+        guard let row=store.transfer(id), row.generation == generation else {return nil}
+        return row
+    }
     func transfers(matching ids: Set<UUID>) -> [Transfer] { store.transfers(matching: ids) }
     func callbackTransfer(generation: UUID) -> Transfer? { store.callback(generation: generation) }
     var previewSnapshot:Task<PreviewDownloads,Never>?
@@ -212,6 +221,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             else if item.plan != nil {recoverAssembly(item)} else {finish(item)}
         }
         #if MAIN_APP
+        ContinuedDownloads.shared.reconcileAuthorization()
         liveDownloads.restore(rows)
         let active=rows.filter(\.active)
         if !active.isEmpty, UIApplication.shared.applicationState == .active {
@@ -293,7 +303,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         for i in new.indices {new[i].liveBatch=batch}
         #endif
         // A missing URL can fail synchronously on the first start().
-        for item in new {notices.begin(item)}
+        for i in new.indices {notices.prepare(&new[i])}
         objectWillChange.send()
         let change=store.prepend(Array(new.reversed()))
         events.send(change,activeCount:store.activeCount)
@@ -578,7 +588,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     /// a Live Photo. Keep the finished record intact even if PhotoKit fails.
     func saveExisting(_ item:Transfer) async throws {
         try Task.checkCancellation()
-        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
+        guard var t=transfer(item.id,generation:item.generation),
               t.phase == .finished,processing.insert(t.id).inserted else{throw CancellationError()}
         defer {processing.remove(t.id);release(t.session)}
         let files=t.asset.kind == .live ? [t.resultURL,t.file("paired.mov")]:[t.resultURL]
@@ -590,7 +600,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             throw Problem("请允许添加到相册，文件仍保留在下载中。")
         }
         try Task.checkCancellation()
-        guard rows.contains(where:{$0.id==t.id && $0.generation==t.generation && $0.phase == .finished}) else{
+        guard transfer(t.id,generation:t.generation)?.phase == .finished else{
             throw CancellationError()
         }
         #if MAIN_APP
@@ -603,7 +613,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             DiagnosticLog.record(.albumFailed,task:t.id,bytes:t.receivedBytes,trace:t.traceID,fields:RequestTrace.error(error))
             throw error
         }
-        guard rows.contains(where:{$0.id==t.id && $0.generation==t.generation && $0.phase == .finished}) else{return}
+        guard transfer(t.id,generation:t.generation)?.phase == .finished else{return}
         t.saved=true;t.album=true;t.generation=UUID()
         DiagnosticLog.record(.saved,task:t.id,trace:t.traceID,fields:t.traceFields)
         t.message=t.asset.kind == .live ? tr("实况已存入相册"):tr("已存入相册")
@@ -611,7 +621,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         put(t)
     }
     func retry(_ item:Transfer,liveIntent:Bool=false) {
-        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
+        guard var t=transfer(item.id,generation:item.generation),
               t.phase == .failed || t.phase == .cancelled else{return}
         DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:0,code:t.responseIssueCode,trace:t.traceID,fields:t.traceFields.merging(["retry_source":"user"]){$1})
         t.session=Space.own
@@ -622,7 +632,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         #else
         t.liveBatch=UUID()
         #endif
-        notices.begin(t,replacing:item)
+        notices.prepare(&t,replacing:item)
         if t.isStream && !FileManager.default.fileExists(atPath:t.primary.path) {
             if [401,403,404,410].contains(t.responseIssueCode ?? 0) ||
                 t.message==tr(StreamIssue.failed.rawValue) || t.message==tr(StreamIssue.malformed.rawValue){

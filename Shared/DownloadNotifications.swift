@@ -16,7 +16,7 @@ extension DownloadResults.Notice {
 
 private extension Transfer {
     // Rows created by an earlier extension may have no Live Activity batch.
-    var resultBatch: UUID { liveBatch ?? traceID ?? id }
+    var resultBatch: UUID { resultBatchID ?? liveBatch ?? traceID ?? id }
     var resultOutcome: DownloadResults.Outcome? {
         switch phase {
         case .waiting, .running, .processing: return nil
@@ -32,8 +32,15 @@ private extension Transfer {
     private var results = DownloadResults()
     private var pending = [UUID: (session: String, task: Task<Void, Never>)]()
 
+    /// Assign before the first start() persists the row. A closed batch's
+    /// notification can still be scheduling while the next download starts.
+    func prepare(_ item: inout Transfer, replacing previous: Transfer? = nil) {
+        item.resultBatchID = results.prepare(item.id, activity: item.liveBatch ?? item.id,
+                                             replacing: previous?.resultBatch)
+    }
+
     func begin(_ item: Transfer, replacing previous: Transfer? = nil) {
-        results.begin(item.id, in: item.resultBatch, replacing: previous?.resultBatch)
+        results.begin(item.id, in: item.resultBatch, replacing: previous?.resultBatch, activity: item.liveBatch)
     }
 
     func restore(from center: Transfers) {
