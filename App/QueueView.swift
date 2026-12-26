@@ -263,7 +263,7 @@ struct QueueView:View {
                             Text("已暂停")
                             Spacer()
                             if paused.count>1 {
-                                Button("全部继续"){for t in paused {center.resume(t)}}
+                                Button("全部继续"){resume(paused)}
                             }
                         }
                     }
@@ -424,7 +424,7 @@ struct QueueView:View {
                 if textSize.isAccessibilitySize {Spacer(minLength:0)}
                 if item.canPause || item.canResume {
                     Button {
-                        if item.canPause {center.pause(item)} else {center.resume(item)}
+                        if item.canPause {center.pause(item)} else {resume([item])}
                     } label:{
                         Label(item.canPause ? tr("暂停下载"):tr("继续下载"),systemImage:item.canPause ? "pause.circle":"play.circle")
                             .labelStyle(.iconOnly).font(.title2).frame(width:44,height:44).contentShape(.rect)
@@ -441,7 +441,7 @@ struct QueueView:View {
             if item.canPause {
                 Button("暂停下载",systemImage:"pause.fill"){center.pause(item)}.tint(.orange)
             } else if item.canResume {
-                Button("继续下载",systemImage:"play.fill"){center.resume(item)}.tint(.action)
+                Button("继续下载",systemImage:"play.fill"){resume([item])}.tint(.action)
             } else if item.phase == .failed {
                 Button("重试",systemImage:"arrow.clockwise"){retry([item])}.tint(.action)
             } else if !item.active {
@@ -471,7 +471,7 @@ struct QueueView:View {
             }
             if !item.active {
                 if item.canResume {
-                    Button("继续下载",systemImage:"play.fill"){center.resume(item)}
+                    Button("继续下载",systemImage:"play.fill"){resume([item])}
                 } else {
                     if item.phase == .finished {
                         Button(item.saved ? tr("再次存入相册"):tr("存入相册"),systemImage:"photo"){checkAlbum(QueueBatch(items:[item]))}
@@ -558,6 +558,9 @@ struct QueueView:View {
         RequestTrace.action("downloads.copy_failed",values:["count":String(links.count)])
         notice=fmt("已复制 %ld 项",links.count)
     }
+    private func resume(_ selection:[Transfer]){
+        center.resume(selection){notice=tr("任务已在下载列表中")}
+    }
     private func retry(_ items:[Transfer]){
         run("核对相册…",stage:"album.check"){
             let candidates=Transfer.retryCandidates(items,in:center.rows,includeCancelled:items.count==1)
@@ -571,7 +574,7 @@ struct QueueView:View {
         let pending=Transfer.retryCandidates(items,in:center.rows,includeCancelled:items.count==1)
         guard !pending.isEmpty else{notice=tr("没有可重试的任务");return}
         RequestTrace.action("downloads.retry",values:["count":String(pending.count),"skipped":String(items.count-pending.count)])
-        for item in pending {center.retry(item)}
+        center.retryConfirmed(pending){notice=tr("没有可重试的任务")}
         if filter == .failed || filter == .cancelled {filter = .all}
     }
     private func checkAlbum(_ batch:QueueBatch){

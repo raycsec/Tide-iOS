@@ -52,8 +52,22 @@ extension Transfers {
         }
     }
 
-    func resume(_ item:Transfer){
-        guard var t=transfer(item.id,generation:item.generation),t.canResume else{return}
+    // A paused duplicate does not choose which original the user resumes.
+    // Reserve each live rendition once, in the order of this selection.
+    func resume(_ selection:[Transfer], blocked:()->Void) {
+        guard !selection.isEmpty else{return}
+        var occupied=Set(rows.lazy.filter(\.active).map(\.submissionIdentity))
+        var skipped=false
+        for item in selection {
+            guard let current=transfer(item.id,generation:item.generation),current.canResume else{continue}
+            guard occupied.insert(current.submissionIdentity).inserted else{skipped=true;continue}
+            resumeSelected(current)
+        }
+        if skipped {blocked()}
+    }
+
+    private func resumeSelected(_ item:Transfer){
+        var t=item
         DiagnosticLog.record(.resumed,task:t.id,bytes:t.receivedBytes,trace:t.traceID)
         t.handoffs=nil
         #if MAIN_APP

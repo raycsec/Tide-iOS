@@ -19,6 +19,7 @@ pickPad() {
   python3 -c 'import json,sys; all=json.load(open("build/devices.json"))["devices"]; matches=[d for rt,rows in all.items() if sys.argv[1] in rt for d in rows if d["name"].startswith("iPad")]; print(min(matches,key=lambda d:("13-inch" not in d["name"],"Pro" not in d["name"]))["udid"])' "$runtime"
 }
 available() {
+  if [ "$mode" = "island" ]; then pick "iPhone 18 Pro"; return; fi
   if [ "$mode" = "pad" ]; then pickPad; else pick "iPhone 18 Pro" && pick "iPhone Duo"; fi
 }
 if ! available >/dev/null 2>&1; then
@@ -35,7 +36,7 @@ if [ "$mode" = "pad" ]; then
   deviceID=$(pickPad)
 else
   PHONE=$(pick "iPhone 18 Pro")
-  DUO=$(pick "iPhone Duo")
+  if [ "$mode" != "island" ]; then DUO=$(pick "iPhone Duo"); fi
   deviceID=$PHONE
 fi
 bundle=app.raysec.tide
@@ -137,10 +138,12 @@ system_island() {
     tail -260 build/island.log
     xcrun simctl io "$PHONE" screenshot out/IslandRunnerFailure.png || true
   fi
-  xcrun xcresulttool get test-results summary --path build/Island.xcresult > build/island-summary.json
+  # A partial result may still contain screenshots. Export them before
+  # rejecting the incomplete summary, and never mark a failed run as passed.
+  xcrun xcresulttool get test-results summary --path build/Island.xcresult > build/island-summary.json || rc=$?
   xcrun xcresulttool export attachments --path build/Island.xcresult --output-path build/island-captures
-  python3 - <<'PY' | tee -a out/Build.txt
-import json, shutil, subprocess
+  python3 - "$rc" <<'PY' | tee -a out/Build.txt
+import json, shutil, subprocess, sys
 from pathlib import Path
 folder = Path("build/island-captures")
 for test in json.loads((folder/"manifest.json").read_text()):
@@ -156,6 +159,8 @@ for test in json.loads((folder/"manifest.json").read_text()):
             else:
                 subprocess.run(["sips", "-s", "format", "png", str(source), "--out", str(dest)], check=True)
             print("Captured simulator screen:", name)
+if int(sys.argv[1]):
+    raise SystemExit(int(sys.argv[1]))
 summary = json.loads(Path("build/island-summary.json").read_text())
 assert summary["passedTests"] == 1 and summary["failedTests"] == 0, summary
 for image in ("SystemCompact.png", "SystemExpanded.png"):
@@ -201,6 +206,16 @@ url_report() {
 if [ "$mode" = "island" ]; then
   boot "$PHONE"
   xcrun simctl bootstatus "$PHONE" -b
+  # A failed views step may already have created a result bundle. Never
+  # reuse it or pair one of its screenshots with this independent attempt.
+  previous=$(mktemp -d build/island-previous.XXXXXX)
+  for file in build/Island.xcresult build/island-captures build/island-summary.json build/island.log; do
+    if [ -e "$file" ]; then mv "$file" "$previous/"; fi
+  done
+  for file in SystemCompact SystemExpanded IslandFailure IslandRunnerFailure; do
+    if [ -f "out/$file.png" ]; then mv "out/$file.png" "out/Previous-$file.png"; fi
+  done
+  echo "ISLAND-ATTEMPT fallback" | tee -a out/Build.txt
   system_island
   xcrun simctl shutdown "$PHONE" || true
   exit 0

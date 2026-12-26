@@ -1059,18 +1059,41 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         if t.usedBackup {t.message+=tr(" · 使用备用源")}
         put(t)
     }
-    func retry(_ item:Transfer,liveIntent:Bool=false) {
-        guard var t=transfer(item.id,generation:item.generation),
-              t.phase == .failed || t.phase == .cancelled else{return}
-        if joining.contains(item.id),let worker=stoppingWriters[item.id] ?? assemblyTasks[item.generation] {
-            guard retryWaiters.insert(item.id).inserted else{return}
-            Task { @MainActor in
-                await worker.value
-                retryWaiters.remove(item.id)
-                retry(item,liveIntent:liveIntent)
-            }
-            return
+    // Count only requests accepted by this caller. A duplicate tap while
+    // media assembly unwinds must not announce or submit another retry.
+    @discardableResult
+    func retryConfirmed(_ selection:[Transfer],liveIntent:Bool=false,blocked:(@MainActor ()->Void)?=nil)->Int {
+        var accepted=0
+        var waiting=[(item:Transfer,worker:Task<Void,Never>)]()
+        for item in selection {
+            guard let t=transfer(item.id,generation:item.generation),t.phase==item.phase,
+                  t.phase == .failed || t.phase == .cancelled,!retryWaiters.contains(t.id) else{continue}
+            if joining.contains(t.id),let worker=stoppingWriters[t.id] ?? assemblyTasks[t.generation] {
+                retryWaiters.insert(t.id)
+                waiting.append((t,worker))
+            } else {retrySelected(t,liveIntent:liveIntent)}
+            accepted+=1
         }
+        guard !waiting.isEmpty else{return accepted}
+        // Revalidate deferred items together. Another window or a shortcut
+        // may submit the same asset while we wait for the former file writer.
+        Task { @MainActor [waiting] in
+            for entry in waiting {await entry.worker.value}
+            for entry in waiting {retryWaiters.remove(entry.item.id)}
+            if liveIntent,waiting.count==1 {
+                guard let current=Transfer.latestRetryCandidate(in:rows,matching:waiting[0].item) else{blocked?();return}
+                retrySelected(current,liveIntent:true)
+                return
+            }
+            let ready=Transfer.retryCandidates(waiting.map(\.item),in:rows,includeCancelled:true)
+            for item in ready {retrySelected(item,liveIntent:liveIntent)}
+            if ready.count<waiting.count {blocked?()}
+        }
+        return accepted
+    }
+
+    private func retrySelected(_ item:Transfer,liveIntent:Bool) {
+        var t=item
         DiagnosticLog.record(.retry,task:t.id,bytes:t.receivedBytes,attempt:0,code:t.responseIssueCode,trace:t.traceID,fields:t.traceFields.merging(["retry_source":"user"]){$1})
         t.session=Space.own
         t.handoffs=nil

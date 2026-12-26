@@ -10,8 +10,8 @@ struct BatchDownload {
     var needsDecision:Bool {needsPermission || !duplicates.isEmpty}
 
     static func available(_ tasks:[Transfer],in queue:[Transfer])->[Transfer] {
-        var occupied=Set(queue.lazy.filter{$0.active || $0.canResume}.map(\.contentIdentity))
-        return tasks.filter{occupied.insert($0.contentIdentity).inserted}
+        var occupied=Set(queue.lazy.filter{$0.active || $0.canResume}.map(\.submissionIdentity))
+        return tasks.filter{occupied.insert($0.submissionIdentity).inserted}
     }
     func confirmed(keep:Bool,queue:[Transfer])->[Transfer] {
         let included=keep ? tasks:tasks.filter{!duplicates.contains($0.id)}
@@ -53,6 +53,24 @@ struct BatchDownload {
 }
 
 extension Transfer {
+    // Queue order is newest first. A later cancellation hides an older failure
+    // for this shortcut. Never change which task was approved by the user.
+    static func latestRetryCandidate(in queue:[Transfer],matching original:Transfer?=nil)->Transfer? {
+        guard queue.contains(where:{$0.phase == .failed}) else{return nil}
+        let requested=original?.submissionIdentity
+        var seen=Set(queue.lazy.filter{$0.active || $0.canResume || $0.phase == .finished}.map(\.submissionIdentity))
+        for row in queue where row.phase == .failed || row.phase == .cancelled {
+            let key=row.submissionIdentity
+            if let requested,requested != key {continue}
+            guard seen.insert(key).inserted,row.phase == .failed else{continue}
+            if let original {
+                guard row.id==original.id,row.generation==original.generation,row.phase==original.phase else{return nil}
+            }
+            return row
+        }
+        return nil
+    }
+
     /// A retry uses the exact original task generation, never an obsolete row
     /// or a second active copy. Bulk retry always excludes cancelled items.
     static func retryCandidates(_ selection:[Transfer],in queue:[Transfer],includeCancelled:Bool=false)->[Transfer] {
@@ -61,12 +79,12 @@ extension Transfer {
         var blockers=Set<String>()
         var eligible=[UUID:Transfer]()
         for row in queue {
-            if row.active || row.canResume || row.phase == .finished {blockers.insert(row.contentIdentity)}
+            if row.active || row.canResume || row.phase == .finished {blockers.insert(row.submissionIdentity)}
             else if ids.contains(row.id) && (row.phase == .failed || (includeCancelled && row.phase == .cancelled)) {eligible[row.id]=row}
         }
         return selection.compactMap{item in
             guard let row=eligible[item.id],row.generation==item.generation,
-                  row.phase==item.phase,blockers.insert(row.contentIdentity).inserted else{return nil}
+                  row.phase==item.phase,blockers.insert(row.submissionIdentity).inserted else{return nil}
             return row
         }
     }

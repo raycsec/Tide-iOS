@@ -3,13 +3,23 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      package_only:
+        description: "Build, verify and publish the Beta without simulator tests"
+        type: boolean
+        default: false
+
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-sdk27.3-${{ github.ref_name }}-${{ github.event_name }}
-  cancel-in-progress: true
+
 jobs:
   ios:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    concurrency:
+      group: tide-ios-build-${{ github.ref_name }}
+      cancel-in-progress: false
     runs-on: xcode-27
     timeout-minutes: 62
     env:
@@ -30,35 +40,47 @@ jobs:
           /tmp/parse-test
           python3 -B Tests/test_diagnose.py
       - name: Build for iPhone
+        id: compile
         run: bash Scripts/build.sh
+      - name: Verify entitlements in the separate re-signing package
+        id: package
+        run: bash Scripts/resign-package.sh
+      - name: Publish verified IPA files as a Beta prerelease
+        id: beta
+        timeout-minutes: 8
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B Scripts/publish_beta.py
       - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         with:
           name: Tide-unsigned
           path: out/Tide.ipa
+          if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         with:
           name: Tide-symbols
           path: out/Tide-dSYM.zip
           if-no-files-found: error
           retention-days: 14
-      - name: Verify entitlements in the separate re-signing package
-        run: bash Scripts/resign-package.sh
       - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: Tide-Resign
           path: out/Tide-Resign/
           if-no-files-found: error
           retention-days: 14
       - name: Check share delivery and result screen
-        if: contains(github.event.head_commit.message, 'share-check')
+        if: ${{ !inputs.package_only && contains(github.event.head_commit.message, 'share-check') }}
         run: bash Scripts/screens.sh share
       - name: Check background transfers and Live Photos
-        if: ${{ !contains(github.event.head_commit.message, 'share-check') }}
+        if: ${{ !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 31
         run: bash Scripts/screens.sh transport
       - uses: actions/upload-artifact@v6
-        if: always() && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/Build.txt') != ''
+        if: always() && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/Build.txt') != ''
         with:
           name: Tide-background
           path: |
@@ -78,13 +100,13 @@ jobs:
             out/EmptyLaunch.png
           retention-days: 14
       - name: Check iPhone and Duo screens
-        if: ${{ !contains(github.event.head_commit.message, 'share-check') }}
+        if: ${{ !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 28
         run: bash Scripts/screens.sh views
       # Keep system evidence independent of transfer and media failures.
       # A failed probe stays failed even when this fallback succeeds.
       - name: Capture system Live Activity after an interrupted simulator run
-        if: ${{ failure() && !cancelled() && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/EmptyLaunch.png') != '' && hashFiles('out/SystemCompact.png') == '' }}
+        if: ${{ failure() && !cancelled() && !inputs.package_only && steps.package.outcome == 'success' && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/SystemExpanded.png') == '' }}
         timeout-minutes: 12
         run: bash Scripts/screens.sh island
       - uses: actions/upload-artifact@v6
@@ -97,7 +119,10 @@ jobs:
           retention-days: 14
 
   ipad:
-    if: ${{ !contains(github.event.head_commit.message, 'share-check') }}
+    if: ${{ !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
+    concurrency:
+      group: tide-ipad-tests-${{ github.ref_name }}
+      cancel-in-progress: true
     runs-on: xcode-27
     timeout-minutes: 46
     env:

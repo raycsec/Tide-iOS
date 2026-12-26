@@ -180,7 +180,9 @@ struct SharePanel: View {
             if item.active || item.canResume {
                 TransferReadout(item: item)
                 if item.canResume {
-                    Button("继续下载", systemImage: "play.fill") { center.resume(item) }
+                    Button("继续下载", systemImage: "play.fill") {
+                        center.resume([item]) { error = tr("任务已在下载列表中") }
+                    }
                         .buttonStyle(.glass).controlSize(.large)
                 }
             } else {
@@ -267,7 +269,12 @@ struct SharePanel: View {
                 }
             } else {
                 Button {
-                    center.retry(item)
+                    guard center.transfer(item.id, generation: item.generation)?.phase == item.phase else { return }
+                    guard let candidate = Transfer.retryCandidates([item], in: center.rows, includeCancelled: true).first else {
+                        error = tr("任务已在下载列表中")
+                        return
+                    }
+                    center.retryConfirmed([candidate]) { error = tr("没有可重试的任务") }
                 } label: {
                     Label("重试", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
                 }.buttonStyle(.glass)

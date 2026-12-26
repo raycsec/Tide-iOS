@@ -238,20 +238,15 @@ struct RetryLastDownload:LiveActivityIntent {
     @MainActor func perform()async throws -> some IntentResult & ReturnsValue<Int> {
         let center=Transfers.shared
         try await center.prepareForIntent()
-        let occupied=Set(center.rows.lazy.filter{$0.active || $0.canResume}.map(\.contentIdentity))
-        let candidates=Transfer.deduplicated(center.rows.filter{!$0.active && !$0.canResume})
-        guard let failure=candidates.first(where:{$0.phase == .failed && !occupied.contains($0.contentIdentity)}) else{return .result(value:0)}
+        guard let failure=Transfer.latestRetryCandidate(in:center.rows) else{return .result(value:0)}
         if let source=failure.source {
             let post=Post(source:source,site:failure.site,title:failure.title)
             let batch=await DownloadBatch.checked([failure.asset],post:post)
             let keep=try await IntentResolver.keepDuplicates(batch.duplicateCount,intent:self)
             guard !batch.selected(keepDuplicates:keep).isEmpty else{return .result(value:0)}
         }
-        guard center.rows.contains(where:{$0.generation==failure.generation && $0.phase == .failed}),
-              !center.rows.contains(where:{($0.active || $0.canResume || $0.phase == .finished) && $0.contentIdentity==failure.contentIdentity})
-        else{return .result(value:0)}
-        center.retry(failure,liveIntent:true)
-        return .result(value:1)
+        guard Transfer.latestRetryCandidate(in:center.rows,matching:failure) != nil else{return .result(value:0)}
+        return .result(value:center.retryConfirmed([failure],liveIntent:true))
     }
 }
 

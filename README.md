@@ -22,7 +22,9 @@ iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iO
 
 支持范围取决于网页实际提供的资源。无法访问的内容、DRM、特殊签名、持续直播和多段 durl 无法保证完整导出。仅保存有权使用的内容。
 
-同一作品下不同图片或视频可以共用一个下载路径。拾流会核对能区分资源的请求参数、片段标识与规格。哔哩哔哩只读取外层链接指定的分 P，无法确认所选分集时不回退到第一集。新版对同清晰度的微博混合视频分别查重。旧相册记录缺少片段标识时，第一次重新保存可能出现重复。
+同一作品下不同图片或视频可以共用一个下载路径。拾流会核对能区分资源的请求参数、片段标识与规格。哔哩哔哩只读取外层链接指定的分 P，无法确认所选分集时不回退到第一集。新版对同清晰度的微博混合视频分别查重。
+
+网页媒体有明确资源编号时，排队和重试会识别临时签名更新。没有稳定编号的地址在提交时保留完整参数。不同分集、清晰度、音轨和图片格式分别判断。暂停后全部继续时，同一资源只恢复一份，其他断点保留。用户确认重试时会再次检查任务和队列，之前取消的下载不会被快捷指令重新拉起。旧版相册引用、历史索引和已下载文件保持不变。旧相册记录缺少片段标识时，第一次重新保存可能出现重复。
 
 ### 防止异常占用
 
@@ -319,7 +321,11 @@ python Scripts/diagnose.py first.zip second.zip --batch BATCH_ID --link-index 2 
 
 ## 构建与安装
 
-GitHub Actions 使用 `xcode-27` 运行器完成解析测试、iPhone Release 编译、未签名打包和模拟器检查。构建产物包括 `Tide.ipa` 和 `Build.txt`。本地构建可在有 Xcode 27 和 XcodeGen 的 Mac 执行 `bash Scripts/build.sh`。工程由 `project.yml` 生成，图标使用 Core Graphics 绘制。
+推送到 `main` 会自动触发 [Tide iOS](.github/workflows/ios.yml)。它使用 `xcode-27` 运行器执行解析与模型测试、iPhone Release 编译、包体验证和模拟器检查。每次发布前应递增 `project.yml` 的 `CURRENT_PROJECT_VERSION`。同一标签保留第一份已发布的构建，不能用另一提交覆盖。若最新提交的编译任务因 GitHub 明确报告未能分配托管运行器而停止，工作流结束后会自动请求一次重新分配。代码、测试失败和人工取消不会触发这条重试规则。
+
+两份 IPA 通过校验后，构建机自动将文件、App Group 配置和 `SHA256SUMS.txt` 上传到草稿。逐一核对服务器返回的大小和摘要后，按 `v版本-beta.构建号` 公开为 **Pre-release**，不会设为 Latest。使用工作流内置令牌，不上传个人证书。模拟器测试在发包后继续，预发布并不代表所有设备验证已经通过。需要单独构建时，手动运行 Tide iOS 并勾选 `package_only` 即可跳过模拟器。调试符号留在 Actions 构建产物中。
+
+本地构建可在有 Xcode 27 和 XcodeGen 的 Mac 执行 `bash Scripts/build.sh`。工程由 `project.yml` 生成，图标使用 Core Graphics 绘制。
 
 IPA 需要另行签名后安装。主应用和两个扩展均需有效签名，且扩展的 Bundle ID 以主应用的 ID 加点号为前缀。保留 WidgetKit 扩展以显示实时活动。分享扩展和主应用都要配置同一个 App Group，默认值为 `group.app.raysec.tide`。权限声明位于 [Entitlements](Entitlements/README.md)。构建产物 `Tide-Resign` 附带重签用 IPA、两份声明和同内容的 plist。临时签名只携带声明，设备仍需有效授权。没有共享容器时，分享面板会退回到前台下载，需要保持打开。若签名工具移除了扩展，对应入口和实时活动将不可用。
 

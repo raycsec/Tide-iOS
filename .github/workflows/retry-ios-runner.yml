@@ -1,0 +1,121 @@
+name: Retry unassigned Tide iOS runner
+
+on:
+  workflow_run:
+    workflows: ["Tide iOS"]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+  checks: read
+
+concurrency:
+  group: tide-ios-acquisition-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry-ios:
+    if: >-
+      github.run_attempt == 1 &&
+      github.event.repository.fork == false &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.run_attempt == 1 &&
+      contains(fromJSON('["failure","cancelled","timed_out"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Retry only an unassigned ios job on the current main commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          def require(value, reason):
+              if not value:
+                  print("No retry:", reason)
+                  raise SystemExit(0)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
+          payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          original = payload["workflow_run"]
+          run_id = original["id"]
+          head = original["head_sha"]
+          source = ".github/workflows/ios.yml"
+          failed = {"failure", "cancelled", "timed_out"}
+          require(os.environ["GITHUB_RUN_ATTEMPT"] == "1" and payload["action"] == "completed",
+                  "only the first delivery is eligible")
+          repository = payload["repository"]
+          require(repository["id"] == repo_id and repository["full_name"] == repo
+                  and repository["fork"] is False and repository["default_branch"] == "main",
+                  "wrong repository or default branch")
+          require(type(run_id) is int and run_id > 0 and re.fullmatch(r"[0-9a-f]{40}", head),
+                  "invalid run reference")
+
+          def trusted(run):
+              owner = run.get("head_repository") or {}
+              return (run["id"] == run_id and run.get("name") == "Tide iOS"
+                      and run.get("path") == source and run.get("event") == "push"
+                      and run.get("head_branch") == "main" and run.get("head_sha") == head
+                      and owner.get("id") == repo_id and owner.get("full_name") == repo
+                      and run.get("status") == "completed" and run.get("run_attempt") == 1
+                      and run.get("conclusion") in failed)
+
+          require(trusted(original), "untrusted, successful or already retried run")
+
+          def api(path, method="GET"):
+              response = subprocess.run(
+                  ["gh", "api", "--method", method, "-H", "Accept: application/vnd.github+json",
+                   f"repos/{repo}/{path}"],
+                  check=True, capture_output=True, timeout=25)
+              if method == "GET":
+                  return json.loads(response.stdout)
+
+          jobs = api(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")
+          entries = jobs["jobs"]
+          names = [job["name"] for job in entries]
+          require(len(entries) == jobs["total_count"] and names.count("ios") == 1
+                  and names.count("ipad") <= 1 and set(names) <= {"ios", "ipad"},
+                  "unrecognized workflow layout")
+          job = next(row for row in entries if row["name"] == "ios")
+          job_id = job["id"]
+          require(type(job_id) is int and job_id > 0 and job["run_id"] == run_id
+                  and job.get("head_sha") == head and job.get("run_attempt", 1) == 1
+                  and job.get("status") == "completed" and job.get("conclusion") in failed,
+                  "ios job is successful, running, absent or stale")
+          require(job.get("steps") == [] and job.get("runner_id") in (None, 0)
+                  and not job.get("runner_name"), "runner assigned or job steps already started")
+
+          # Use only the numeric ID. Never follow a URL from an upstream job.
+          match = re.search(r"/check-runs/([1-9][0-9]*)$", job.get("check_run_url") or "")
+          require(match, "missing check-run reference")
+          notes = api(f"check-runs/{match[1]}/annotations?per_page=100")
+          messages = [" ".join(line.casefold().split()).rstrip(".")
+                      for note in notes for line in (note.get("message") or "").splitlines()]
+          acquisition = re.compile(
+              r"the job was not acquired by runner of type hosted even after multiple attempts"
+              r"|(?:the job )?timed out waiting for (?:a )?(?:github[- ])?hosted runner"
+              r"|(?:the job )?(?:failed|was unable) to acquire (?:a )?(?:github[- ])?hosted runner")
+          require(any(acquisition.fullmatch(line) for line in messages),
+                  "no explicit hosted-runner acquisition failure")
+          require(not any(re.search(r"cancel(?:led|ed) by|billing|spending limit|higher priority", line)
+                          for line in messages), "operator, concurrency or billing restriction")
+
+          # Recheck immediately before the single permitted mutation. No POST retry loop.
+          current = api(f"actions/runs/{run_id}")
+          require(trusted(current) and current["workflow_id"] == original["workflow_id"],
+                  "run already changed or retried")
+          latest = api("actions/workflows/ios.yml/runs?branch=main&event=push&per_page=1")["workflow_runs"]
+          require(latest and latest[0]["id"] == run_id and latest[0]["head_sha"] == head,
+                  "a newer main run exists")
+          require(api("git/ref/heads/main")["object"]["sha"] == head, "main has advanced")
+          api(f"actions/jobs/{job_id}/rerun", "POST")
+          print(f"Requested one ios rerun for run {run_id}, job {job_id}.")
+          PY
