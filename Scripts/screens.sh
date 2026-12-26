@@ -119,6 +119,7 @@ shot() {
 }
 # Run after network probes because XCUITest can reinstall the app.
 system_island() {
+  xcrun simctl terminate "$PHONE" "$bundle" || true
   xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug \
     -destination "platform=iOS Simulator,id=$PHONE" -derivedDataPath build/Simulator \
     ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" \
@@ -127,6 +128,11 @@ system_island() {
       tail -120 build/island.log
       return 1
     }
+  xcrun xcresulttool get test-results summary --path build/Island.xcresult > build/island-summary.json
+  if python3 -c 'import json,sys; sys.exit(not json.load(open("build/island-summary.json")).get("skippedTests",0))'; then
+    echo "SKIP: simulator declined the Live Activity request" | tee -a out/Build.txt
+    return 0
+  fi
   xcrun xcresulttool export attachments --path build/Island.xcresult --output-path build/island-captures
   python3 - <<'PY' | tee -a out/Build.txt
 import json, shutil
@@ -138,6 +144,8 @@ for test in json.loads((folder/"manifest.json").read_text()):
             if entry.get("suggestedHumanReadableName", "").startswith(name):
                 shutil.copyfile(folder / entry["exportedFileName"], Path("out") / (name + ".png"))
                 print("Captured simulator screen:", name)
+for image in ("SystemCompact.png", "SystemExpanded.png"):
+    assert (Path("out") / image).stat().st_size > 0
 PY
 }
 # Reuse the iPad job's simulator build. Keep UI automation separate from
@@ -226,7 +234,7 @@ data=$(xcrun simctl get_app_container "$PHONE" "$bundle" data)
 # Run in a fresh foreground app before any other task requests an activity.
 rm -f "$data/Documents/activity-test.txt" "$data/Documents"/Activity{Light,Dark,Island}.png
 xcrun simctl launch --terminate-running-process "$PHONE" "$bundle" -TideUITest -ActivityProbe -AppleLanguages "(zh-Hans)"
-for t in $(seq 1 48); do if [ -f "$data/Documents/activity-test.txt" ]; then break; fi; sleep 1; done
+for t in $(seq 1 65); do if [ -f "$data/Documents/activity-test.txt" ]; then break; fi; sleep 1; done
 cat "$data/Documents/activity-test.txt" | tee -a out/Build.txt
 if grep -q '^FAIL' "$data/Documents/activity-test.txt"; then exit 1; fi
 grep -q '^PASS: native Live Activity views' out/Build.txt
@@ -236,6 +244,7 @@ grep -q 'PASS: bounded ActivityKit thumbnail' out/Build.txt
 grep -q 'PASS: four distinct Live Activity thumbnails' out/Build.txt
 cp "$data/Documents"/Activity{Light,Dark,Island}.png out/
 grep -q 'PASS: compact, minimal, expanded and Lock Screen' "$data/Documents/activity-test.txt"
+grep -q 'PASS: cold local download thumbnail' "$data/Documents/activity-test.txt"
 rm -f "$data/Documents/share-ready"
 shot "$PHONE" zh-Hans dark -ShareProbe ShareResult
 grep -q PASS "$data/Documents/share-ready"

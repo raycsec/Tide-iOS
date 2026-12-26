@@ -62,7 +62,7 @@ extension Transfers {
         #else
         t.liveBatch=UUID()
         #endif
-        notices.begin(t)
+        notices.begin(t,replacing:item)
         if t.isStream {t.session=Space.own;startStream(t);return}
         if t.plan != nil {
             t.session=Space.own

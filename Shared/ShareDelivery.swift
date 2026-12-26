@@ -1,9 +1,9 @@
 import SwiftUI
+#if MAIN_APP
 import UserNotifications
 
 /// Decode local handoff alerts left by earlier builds. New notifications
 /// contain only a result summary and never a selection or a media address.
-#if MAIN_APP
 struct ShareDelivery: Codable, Identifiable {
     struct Selection: Codable {
         let id: UUID
@@ -17,6 +17,7 @@ struct ShareDelivery: Codable, Identifiable {
         let linkBatch: String?
         let linkNumber: Int?
 
+        #if DEBUG && targetEnvironment(simulator)
         init(_ item: Transfer) {
             id = item.id
             title = item.title
@@ -31,6 +32,7 @@ struct ShareDelivery: Codable, Identifiable {
             linkBatch = item.linkBatch
             linkNumber = item.linkNumber
         }
+        #endif
 
         var valid: Bool {
             let related = [source, asset.preview, asset.photoSource, asset.stream?.master, asset.stream?.audio]
@@ -55,6 +57,13 @@ struct ShareDelivery: Codable, Identifiable {
     let selection: [Selection]
     var identifier: String { Self.prefix + id.uuidString }
 
+    private init(openDownloads batch: UUID) {
+        id = batch
+        title = ""
+        selection = []
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
     init(title: String, plans: [Transfer]) {
         id = UUID()
         self.title = title
@@ -67,8 +76,14 @@ struct ShareDelivery: Codable, Identifiable {
         encoder.outputFormat = .binary
         return try encoder.encode(self)
     }
+    #endif
 
     static func read(_ request: UNNotificationRequest) -> Self? {
+        // A result tap opens Downloads only, even if an old selection was
+        // unexpectedly attached. Never restart transfers from a result.
+        if let batch = DownloadResults.Notice.batchID(in: request) {
+            return Self(openDownloads: batch)
+        }
         guard request.trigger == nil, request.identifier.hasPrefix(prefix),
               let data = request.content.userInfo["tide.selection"] as? Data,
               let packet = try? PropertyListDecoder().decode(Self.self, from: data),
@@ -76,7 +91,6 @@ struct ShareDelivery: Codable, Identifiable {
               Set(packet.selection.map(\.id)).count == packet.selection.count else { return nil }
         return packet
     }
-
 }
 #endif
 

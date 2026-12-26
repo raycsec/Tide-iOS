@@ -91,9 +91,10 @@ extension Transfer {
         }
         return [post,item.kind.rawValue,media].joined(separator:"|")
     }
-    static func deduplicated(_ transfers:[Transfer])->[Transfer] {
+    static func deduplicated(_ transfers:[Transfer],shouldCancel:()->Bool={false})->[Transfer] {
         var result=[Transfer](),slots=[String:Int]()
         for t in transfers {
+            if shouldCancel(){return []}
             let key=t.contentIdentity
             if let old=slots[key] {
                 if result[old].phase != .finished && t.phase == .finished {result[old]=t}

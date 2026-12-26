@@ -66,6 +66,7 @@ struct QueueView:View {
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var listWidth:CGFloat=0
     @State private var completed=[Transfer]()
+    @State private var projection=TransferProjection()
     @State private var current:Transfer?
     private struct TaskLog:Identifiable {let id:String}
     @State private var logItem:TaskLog?
@@ -106,7 +107,7 @@ struct QueueView:View {
                 .safeAreaBar(edge:.bottom,spacing:0) {if selecting {batchBar}}
                 .disabled(busy)
                 .overlay {if busy {status}}
-                .onChange(of:events.recordRevision,initial:true){_,_ in refresh()}
+                .task(id:events.recordRevision){await refresh()}
                 #if DEBUG && targetEnvironment(simulator)
                 .task {
                     let args=ProcessInfo.processInfo.arguments
@@ -334,7 +335,7 @@ struct QueueView:View {
         switch value {
         case .remove(let items):
             Button("删除",role:.destructive){
-                for item in items {center.remove(item)}
+                center.remove(items)
                 finishSelection()
             }
         case .retry(let items,let existing):
@@ -451,8 +452,11 @@ struct QueueView:View {
 
     }
 
-    private func refresh(){
-        completed=Transfer.deduplicated(center.rows.filter{!$0.active && !$0.canResume})
+    private func refresh() async {
+        guard let result=await projection.build(from:center,including:{!$0.active && !$0.canResume},using:{
+            Transfer.deduplicated($0,shouldCancel:{Task.isCancelled})
+        }) else{return}
+        completed=result
         pruneSelection()
         #if DEBUG && targetEnvironment(simulator)
         let args=ProcessInfo.processInfo.arguments

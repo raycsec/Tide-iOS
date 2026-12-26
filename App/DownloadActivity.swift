@@ -274,6 +274,19 @@ extension ActivityTotals {
         restore(rows)
     }
 
+    /// Attributes retain the first batch ID even after an extension joins.
+    /// The displayed transfer can identify a second batch after a relaunch.
+    /// Never match a nil batch to every untagged entry in the user's history.
+    private func restoredRows(for card: Card, state: State, rows: [Transfer], active: [Transfer]) -> [Transfer] {
+        guard let original = card.attributes.batchID else { return active }
+        let focus = state.current.flatMap { item in rows.first { $0.id == item.id } }
+        return rows.filter { row in
+            if row.liveBatch == original || row.id == focus?.id { return true }
+            guard let joined = focus?.liveBatch else { return false }
+            return row.liveBatch == joined
+        }
+    }
+
     /// Rejoin only the active batch. Never reuse a completed card as a new
     /// progress indicator when returning to the app from the Lock Screen.
     func restore(_ rows: [Transfer]) {
@@ -292,12 +305,7 @@ extension ActivityTotals {
                 finish(card, state: state, after: nil, animate: false)
                 continue
             }
-            var restored = card.attributes.batchID.map { id in rows.filter { $0.liveBatch == id } } ?? active
-            if restored.isEmpty, let id = state.current?.id,
-               active.contains(where: { $0.id == id && $0.liveBatch == nil }) {
-                // A share extension from an older version didn't store batch IDs.
-                restored = active
-            }
+            let restored = restoredRows(for: card, state: state, rows: rows, active: active)
             if !restored.isEmpty, !restored.contains(where: \.active) {
                 let recovered = ActivityPresentation()
                 for row in restored.reversed() { recovered.include(row) }
@@ -323,13 +331,14 @@ extension ActivityTotals {
         pending = Set(active.map(\.id))
         if current == nil, members.isEmpty, let id = active.first?.liveBatch {
             batchID = id
-            for row in rows.reversed() where row.liveBatch == id {
-                members.insert(row.id)
-                presentation.include(row)
-            }
         }
-        members.formUnion(pending)
-        for row in active.reversed() { presentation.include(row) }
+        // Count finished siblings of a newly joined group as well. A fully
+        // settled, unrelated group has no active member and stays in history.
+        let joining = Set(active.lazy.filter { !self.members.contains($0.id) }.compactMap(\.liveBatch))
+        let candidates = joining.isEmpty ? active : rows
+        for row in candidates.reversed() where row.active || row.liveBatch.map(joining.contains) == true {
+            if members.insert(row.id).inserted { presentation.include(row) }
+        }
         if let first = active.first { start(first.title, submitted: active) }
         refresh(rows)
     }

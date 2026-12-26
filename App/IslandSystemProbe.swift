@@ -22,12 +22,12 @@ struct IslandSystemProbe: View {
         }
         .task {
             guard status == "waiting" else { return }
+            guard let (attributes, state) = try? await ActivityProbe.systemFixture(),
+                  state.current != nil, state.picture != nil, !state.ended else {
+                status = "invalid"
+                return
+            }
             do {
-                let (attributes, state) = try await ActivityProbe.systemFixture()
-                guard state.current != nil, state.picture != nil, !state.ended else {
-                    status = "invalid"
-                    return
-                }
                 for _ in 0..<30 {
                     if UIApplication.shared.applicationState == .active { break }
                     try await Task.sleep(for: .milliseconds(100))

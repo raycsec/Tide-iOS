@@ -1,6 +1,19 @@
 import Foundation
 import UserNotifications
 
+extension DownloadResults.Notice {
+    var request: UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        return UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+    }
+
+    static func batchID(in request: UNNotificationRequest) -> UUID? {
+        request.trigger == nil ? batchID(for: request.identifier) : nil
+    }
+}
+
 private extension Transfer {
     // Rows created by an earlier extension may have no Live Activity batch.
     var resultBatch: UUID { liveBatch ?? traceID ?? id }
@@ -19,11 +32,12 @@ private extension Transfer {
     private var results = DownloadResults()
     private var pending = [UUID: (session: String, task: Task<Void, Never>)]()
 
-    func begin(_ item: Transfer) {
-        results.begin(item.id, in: item.resultBatch)
+    func begin(_ item: Transfer, replacing previous: Transfer? = nil) {
+        results.begin(item.id, in: item.resultBatch, replacing: previous?.resultBatch)
     }
 
     func restore(from center: Transfers) {
+        let previous = results
         results = DownloadResults()
         guard center.activeCount > 0 else { return }
         for row in center.rows where row.active { begin(row) }
@@ -32,6 +46,7 @@ private extension Transfer {
                 results.restore(row.id, in: row.resultBatch, as: outcome)
             }
         }
+        results.retainRemoved(from: previous) { center.transfer($0) != nil }
     }
 
     func changed(_ item: Transfer, in center: Transfers) {
@@ -52,11 +67,8 @@ private extension Transfer {
             let system = UNUserNotificationCenter.current()
             let settings = await system.notificationSettings()
             guard settings.authorizationStatus == .authorized, settings.alertSetting == .enabled else { return }
-            let content = UNMutableNotificationContent()
-            content.title = notice.title
-            content.body = notice.body
             do {
-                try await system.add(UNNotificationRequest(identifier: notice.identifier, content: content, trigger: nil))
+                try await system.add(notice.request)
             } catch {
                 DiagnosticLog.record(.operationError, code: (error as NSError).code,
                                      fields: ["operation": "notification.result"])

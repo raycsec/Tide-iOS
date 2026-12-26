@@ -25,6 +25,17 @@ import UserNotifications
                       let restored=decoded.selection.first?.transfer(retries:2),
                       restored.id==task.id, restored.session==Space.mainID, restored.asset==task.asset,
                       restored.album, restored.phase == .waiting else { return }
+                let batch=UUID()
+                var results=DownloadResults()
+                results.begin(task.id,in:batch)
+                guard let result=results.finish(task.id,in:batch,as:.saved)?.request,
+                      result.trigger==nil,result.content.userInfo.isEmpty,
+                      let route=ShareDelivery.read(result),route.id==batch,route.selection.isEmpty else {return}
+                let mixed=UNNotificationRequest(identifier:result.identifier,content:content,trigger:nil)
+                let scheduled=UNNotificationRequest(identifier:result.identifier,content:content,
+                    trigger:UNTimeIntervalNotificationTrigger(timeInterval:1,repeats:false))
+                guard ShareDelivery.read(mixed)?.selection.isEmpty == true,
+                      ShareDelivery.read(scheduled)==nil else {return}
                 task.asset=video
                 guard (try? ShareDelivery(title:"",plans:[task]).payload())==nil else { return }
                 var saved=task

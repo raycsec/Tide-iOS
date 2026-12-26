@@ -6,6 +6,9 @@ import Combine
 /// lets iOS also run the local work between transfers and finish a batch.
 @MainActor final class ContinuedDownloads:ObservableObject {
     static let shared=ContinuedDownloads()
+    // Keep potentially blocking scheduler calls off the main actor. Serialize
+    // submission and cancellation so a preference change cannot overtake it.
+    private let schedulerQueue=DispatchQueue(label:"app.raysec.tide.continued", qos:.userInitiated)
     private var identifier:String?
     @Published private var job:BGContinuedProcessingTask?
     private var ids=Set<UUID>()
@@ -63,32 +66,48 @@ import Combine
             return bytes>=8*1024*1024
         }
         guard needsTime else{return}
-        let request=BGContinuedProcessingTaskRequest(identifier:identifier,title:tr("拾流"),subtitle:tr("正在下载"))
-        // Keep the existing URLSession and ActivityKit path if the OS is busy.
-        request.strategy = .fail
+        let name=TransferAttributes.short(items.first?.title ?? title)
+        let requestTitle=name.isEmpty ? tr("拾流"):name
+        let subtitle=tr("正在下载")
         ids=Set(items.map(\.id))
         let token=UUID()
         submission=token
-        BGTaskScheduler.shared.submitTaskRequest(request){error in
-            guard let error else{return}
-            let failure=RequestTrace.error(error)
-            Task { @MainActor in
-                guard self.submission==token else{return}
-                let center=Transfers.shared
-                let tracked=center.transfers(matching:self.ids)
-                for row in tracked {
-                    DiagnosticLog.record(.backgroundDenied,task:row.id,code:failure["error.code"].flatMap(Int.init),
-                        trace:row.traceID,fields:failure.merging(["stage":"background.continued",
-                        "operation":"background.continued.rejected","fallback":"URLSession"]) {$1})
-                }
-                self.submission=nil
-                self.ids.removeAll()
-                if let active=tracked.first(where:\.active) {
-                    center.liveDownloads.start(active.title,submitted:tracked)
-                    center.liveDownloads.refresh(center.rows)
-                }
+        schedulerQueue.async {
+            let request=BGContinuedProcessingTaskRequest(identifier:identifier,title:requestTitle,subtitle:subtitle)
+            request.strategy = .fail
+            BGTaskScheduler.shared.submitTaskRequest(request) { error in
+                guard let error else{return}
+                let failure=RequestTrace.error(error)
+                Task { @MainActor in self.rejected(token,failure:failure) }
             }
         }
+    }
+
+    private func rejected(_ token:UUID,failure:[String:String]) {
+        guard submission==token else{return}
+        let center=Transfers.shared
+        let tracked=center.transfers(matching:ids)
+        for row in tracked {
+            DiagnosticLog.record(.backgroundDenied,task:row.id,code:failure["error.code"].flatMap(Int.init),
+                trace:row.traceID,fields:failure.merging(["stage":"background.continued",
+                "operation":"background.continued.rejected","fallback":"URLSession"]) {$1})
+        }
+        submission=nil
+        ids.removeAll()
+        if let active=tracked.first(where:\.active) {
+            center.liveDownloads.start(active.title,submitted:tracked)
+            center.liveDownloads.refresh(center.rows)
+        }
+    }
+
+    /// Disabling the feature also retires the OS presentation without
+    /// cancelling a network task or any independent local export.
+    func stopPresenting() {
+        guard isManaging else { return }
+        if submission != nil, let identifier {
+            schedulerQueue.async { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier:identifier) }
+        }
+        complete(false)
     }
 
     private func accept(_ task:BGContinuedProcessingTask){
@@ -120,14 +139,13 @@ import Combine
     private func report(){
         guard let job else{return}
         let items=Transfers.shared.transfers(matching:ids)
-        guard items.contains(where:\.active) else{
-            guard !items.isEmpty else {complete(false);return}
-            let final=ActivityTotals.summarize(items).snapshot(at:Date(),minutes:0)
-            job.updateTitle(final.phase.label,subtitle:final.detail)
-            complete(final.phase == .complete)
+        guard !items.isEmpty else {complete(false);return}
+        let state=ActivityTotals.summarize(items).snapshot(at:Date(),minutes:0)
+        if state.ended {
+            job.updateTitle(state.phase.label,subtitle:state.detail)
+            complete(state.phase == .complete)
             return
         }
-        let state=ActivityTotals.summarize(items).snapshot(at:Date(),minutes:0)
         job.progress.completedUnitCount=Int64(state.progress*1000)
         let focused=ActivityPresentation.focus(items,current:focusID,first:nil)
         focusID=focused?.id

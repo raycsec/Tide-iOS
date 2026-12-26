@@ -1,5 +1,6 @@
 #if !MAIN_APP || (DEBUG && targetEnvironment(simulator))
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Shared by the extension and the simulator preview. The batch only contains

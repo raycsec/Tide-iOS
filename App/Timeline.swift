@@ -9,6 +9,7 @@ struct Timeline:View {
     @State private var favorites=Set<String>()
     @State private var filter=HistoryFilter()
     @State private var refreshTask:Task<Void,Never>?
+    @State private var projection=TransferProjection()
     @State private var loaded=false
     @State private var storageFailure=false
     @State private var search=""
@@ -29,7 +30,6 @@ struct Timeline:View {
     }
     private func refresh(){
         refreshTask?.cancel()
-        let rows=center.rows
         var items=records
         #if DEBUG && targetEnvironment(simulator)
         let args=ProcessInfo.processInfo.arguments
@@ -47,14 +47,9 @@ struct Timeline:View {
         #endif
         let snapshot=items
         refreshTask=Task {
-            guard !Task.isCancelled else{return}
-            let worker=Task.detached(priority:.userInitiated){HistoryListing.build(records:snapshot,transfers:rows)}
-            let result=await withTaskCancellationHandler {
-                await worker.value
-            } onCancel: {
-                worker.cancel()
-            }
-            guard !Task.isCancelled else{return}
+            guard let result=await projection.build(from:center,including:{$0.phase == .finished},using:{
+                HistoryListing.build(records:snapshot,transfers:$0)
+            }) else{return}
             groups=result
             loaded=true
             validateSelection()
@@ -116,6 +111,7 @@ struct Timeline:View {
         .tabRoot(selection==nil)
         .alert("写入失败，请检查剩余空间。",isPresented:$storageFailure){}
         .onAppear{reload()}
+        .onDisappear{refreshTask?.cancel()}
         .onChange(of:center.events.summary.finishedRevision){_,_ in refresh()}
         .onChange(of:records.map(\.date)){_,_ in refresh()}
         .onChange(of:search){_,_ in validateSelection()}
@@ -305,6 +301,7 @@ struct HistoryDetail:View {
     @State private var request=0
     @State private var handled=0
     @State private var refreshedFiles:[Transfer]?
+    @State private var projection=TransferProjection()
     @Environment(\.dismiss) private var dismiss
     private var record:HistoryItem {entry.record}
     private var current:HistoryEntry {
@@ -314,13 +311,15 @@ struct HistoryDetail:View {
         guard record.url.scheme=="https",record.url.absoluteString.address != nil else{return false}
         return record.url.path.count>1 || record.url.query != nil
     }
-    private func syncFiles() {
+    private func syncFiles() async {
         // The timeline already supplies a verified set of local files.
         guard dismissOnSubmit else{return}
         let key=HistoryFavorites.key(record)
-        let samePost=center.rows.filter{$0.phase == .finished && HistoryFavorites.key(HistoryItem($0))==key}
-        let next=Transfer.deduplicated(samePost)
-        if current.files.map(\.id) != next.map(\.id){refreshedFiles=next}
+        guard let next=await projection.build(from:center,including:{$0.phase == .finished},using:{ files in
+            let samePost=files.filter{!Task.isCancelled && HistoryFavorites.key(HistoryItem($0))==key}
+            return Transfer.deduplicated(samePost,shouldCancel:{Task.isCancelled})
+        }) else{return}
+        if current.files.map(\.generation) != next.map(\.generation){refreshedFiles=next}
     }
     var body:some View {
         content
@@ -333,7 +332,7 @@ struct HistoryDetail:View {
                     }
                 }
             }
-            .onChange(of:dismissOnSubmit ? center.events.summary.finishedRevision : nil,initial:true){_,_ in syncFiles()}
+            .task(id:dismissOnSubmit ? center.events.summary.finishedRevision : nil){await syncFiles()}
             .refreshable{await load(force:true)}
             .task(id:request){
                 let requested=request != handled

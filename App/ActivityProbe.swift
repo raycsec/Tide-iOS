@@ -438,6 +438,41 @@ import UIKit
             lines.append("FAIL: could not write Live Activity components " + error.localizedDescription)
             return
         }
+        await verifyDelivery(fixture, lines: &lines)
+        do {
+            try await verifyColdFile()
+            lines.append("PASS: cold local download thumbnail, wrong resource and site excluded")
+        } catch {
+            lines.append("FAIL: cold local artwork " + error.localizedDescription)
+        }
+    }
+
+    // Run last because this deliberately evicts the gallery caches. The only
+    // readable image belongs to the transfer, never to the public locator.
+    private static func verifyColdFile() async throws {
+        ActivityArtwork.purge()
+        await ImagePipeline.shared.purge()
+        let source = SimulatorProbe.example().images[0].urls[0]
+        let asset = Resource(kind: .image, urls: [URL(string: "https://preview.invalid/file-only.jpg")!])
+        var row = Transfer(title: "File", site: .red, asset: asset, album: false, retries: 0)
+        row.phase = .processing
+        let manager = FileManager.default
+        try manager.createDirectory(at: row.folder, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: row.folder) }
+        try manager.copyItem(at: source, to: row.primary)
+        var wrong = asset
+        wrong.id = UUID()
+        guard await ActivityArtwork.read(wrong, site: row.site, local: row) == nil,
+              await ActivityArtwork.read(asset, site: .web, local: row) == nil,
+              let bytes = await ActivityArtwork.read(asset, site: row.site, local: row),
+              bytes == ActivityArtwork.cached(asset.id), bytes.count <= State.thumbnailLimit,
+              let image = UIImage(data: bytes)?.cgImage, image.width == image.height,
+              (32...96).contains(image.width) else {
+            throw Problem("local file identity or thumbnail dimensions")
+        }
+    }
+
+    private static func verifyDelivery(_ fixture: ArtFixture, lines: inout [String]) async {
         // Some simulators don't expose ActivityKit authorization. Test delivery
         // separately, without treating a component preview as system acceptance.
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
@@ -445,7 +480,7 @@ import UIKit
             return
         }
         var currentRows = [Transfer]()
-        let subject = DownloadActivity(rows: { currentRows })
+        let subject = DownloadActivity(rows: { ids in currentRows.filter { ids.contains($0.id) } })
         let post = fixture.post
         var row = Transfer(title:post.title, site:post.site, asset:fixture.selected, album:true, retries:0,source:post.source,traceID:post.id)
         subject.include(&row)

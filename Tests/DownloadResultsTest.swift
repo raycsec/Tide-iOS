@@ -18,18 +18,29 @@ enum DownloadResultsTest {
         precondition(mixed.body.contains(fmt("失败 %ld 项", 1)))
         precondition(mixed.body.contains(fmt("%ld 项未存入相册", 1)))
         precondition(queue.finish(c, in: group, as: .failed) == nil)
-        precondition(Notice.recognizes(mixed.identifier))
-        precondition(!Notice.recognizes("app.raysec.tide.share." + group.uuidString))
-        precondition(!Notice.recognizes("app.raysec.tide.result.not-a-uuid"))
-        precondition(!Notice.recognizes("x" + mixed.identifier))
+        precondition(Notice.batchID(for: mixed.identifier) == group)
+        precondition(Notice.batchID(for: "app.raysec.tide.share." + group.uuidString) == nil)
+        precondition(Notice.batchID(for: "app.raysec.tide.result.not-a-uuid") == nil)
+        precondition(Notice.batchID(for: "x" + mixed.identifier) == nil)
+        precondition(Notice.batchID(for: mixed.identifier + "x") == nil)
 
-        // A cancelled/paused final action is never a new alert. Retrying can
-        // produce a fresh result; a second Photos export does not resend it.
+        // Stopping is silent unless an earlier error is waiting to be reported.
         for action in [DownloadResults.Outcome.cancelled, .paused] {
+            queue.begin(a, in: group)
+            precondition(queue.finish(a, in: group, as: action) == nil && queue.isEmpty)
             queue.begin(a, in: group)
             queue.begin(b, in: group)
             precondition(queue.finish(a, in: group, as: .saved) == nil)
             precondition(queue.finish(b, in: group, as: action) == nil && queue.isEmpty)
+            for error in [DownloadResults.Outcome.failed, .albumFailed] {
+                queue.begin(a, in: group)
+                queue.begin(b, in: group)
+                precondition(queue.finish(a, in: group, as: error) == nil)
+                let notice = queue.finish(b, in: group, as: action)!
+                let detail = error == .failed ? fmt("失败 %ld 项", 1) : fmt("%ld 项未存入相册", 1)
+                precondition(notice.body.contains(detail) && queue.isEmpty)
+                precondition(queue.finish(b, in: group, as: action) == nil)
+            }
         }
         queue.begin(a, in: group)
         precondition(queue.finish(a, in: group, as: .albumFailed)?.body == tr("已下载，未存入相册"))
@@ -59,6 +70,29 @@ enum DownloadResultsTest {
         let success = queue.finish(a, in: group, as: .saved)!
         precondition(success.title == tr("下载完成") && success.body == fmt("已存入相册 %ld 项", 2))
         precondition(queue.isEmpty)
+
+        // A user can clear a completed row, reload, then finish a sibling.
+        queue.begin(a, in: group)
+        queue.begin(b, in: group)
+        precondition(queue.finish(a, in: group, as: .saved) == nil)
+        var reloaded = DownloadResults()
+        reloaded.begin(b, in: group)
+        reloaded.retainRemoved(from: queue) { $0 == b }
+        precondition(reloaded.finish(b, in: group, as: .saved)?.body == fmt("已存入相册 %ld 项", 2))
+        precondition(reloaded.isEmpty)
+
+        // A failed row retried into another live batch must not poison the
+        // original result. The same applies to a pause followed by resume.
+        for action in [DownloadResults.Outcome.failed, .paused] {
+            queue = DownloadResults()
+            queue.begin(a, in: group)
+            queue.begin(b, in: group)
+            precondition(queue.finish(a, in: group, as: action) == nil)
+            queue.begin(a, in: other, replacing: group)
+            precondition(queue.finish(b, in: group, as: .saved)?.body == tr("已存入相册"))
+            precondition(queue.finish(a, in: other, as: .local)?.body == tr("已保存在下载中"))
+            precondition(queue.isEmpty)
+        }
 
         let large = (0..<10_000).map { _ in UUID() }
         for id in large { queue.begin(id, in: group) }

@@ -71,15 +71,20 @@ struct Transfer {
         precondition(retry.records && retry.active && store.activeCount == 1)
 
         let third = Transfer()
-        store.prepend([third])
+        let insertion = store.prepend([third])
+        precondition(insertion.active && !insertion.records && !insertion.finished)
         let ids: Set<UUID> = [first.id, third.id, second.id, UUID()]
         precondition(store.transfers(matching: ids).map(\.id) == [third.id, first.id, second.id])
-        store.remove(first.id)
-        store.remove(first.id)
+        let removal = store.remove([first.id])
+        precondition(!removal.active && removal.records && removal.finished)
+        _ = store.remove([first.id])
         precondition(store.transfer(first.id) == nil && store.callback(generation: second.generation)?.id == second.id)
-        store.remove(third.id)
+        _ = store.remove([third.id])
         precondition(store.callback(generation: third.generation) == nil && store.activeCount == 1)
         precondition(store.rows.map(\.id) == [second.id])
+        _ = store.prepend([first, third])
+        let batch = store.remove([first.id, third.id, UUID()])
+        precondition(batch.active && batch.finished && store.rows.map(\.id) == [second.id])
         print("PASS transfer lifecycle, companion promotion, invalidation scopes, duplicate IDs and queue order")
         stress()
     }
@@ -101,11 +106,11 @@ struct Transfer {
             _ = store.put(row)
             if i.isMultiple(of: 31) {
                 let removed = expected.remove(at: index)
-                store.remove(removed.id)
+                _ = store.remove([removed.id])
                 precondition(store.callback(generation: removed.generation) == nil)
                 let new = Transfer()
                 expected.insert(new, at: 0)
-                store.prepend([new])
+                _ = store.prepend([new])
             }
             if i.isMultiple(of: 101) { store = TransferStore(store.rows) }
             if i.isMultiple(of: 13) {

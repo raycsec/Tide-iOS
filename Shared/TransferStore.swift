@@ -11,6 +11,12 @@ struct TransferStore {
         let finished: Bool
 
         static let reset = Change(id: nil, active: true, sections: true, records: true, finished: true)
+
+        static func membership(_ items: [Transfer]) -> Change {
+            Change(id: nil, active: items.contains(where: \.active), sections: true,
+                   records: items.contains { !$0.active && $0.phase != .paused },
+                   finished: items.contains { $0.phase == .finished })
+        }
     }
 
     private(set) var rows = [Transfer]()
@@ -19,15 +25,27 @@ struct TransferStore {
     private var callbacks = [UUID: Int]()
 
     init(_ input: [Transfer] = []) {
-        positions.reserveCapacity(input.count)
-        rows.reserveCapacity(input.count)
-        // Keep the first (newest) record if a restored directory was duplicated.
-        for row in input where positions[row.id] == nil {
-            let index = rows.count
+        rows = input
+        rebuild()
+    }
+
+    /// Reindex once per structural edit. Keep the newest row if a restored
+    /// directory was duplicated, without copying a valid input array.
+    private mutating func rebuild() {
+        positions.removeAll(keepingCapacity: true)
+        positions.reserveCapacity(rows.count)
+        callbacks.removeAll(keepingCapacity: true)
+        activeCount = 0
+        var index = 0
+        for source in rows.indices {
+            let row = rows[source]
+            guard positions[row.id] == nil else { continue }
+            if index != source { rows[index] = row }
             positions[row.id] = index
-            rows.append(row)
             register(row, at: index)
+            index += 1
         }
+        if index < rows.count { rows.removeLast(rows.count - index) }
     }
 
     func transfer(_ id: UUID) -> Transfer? {
@@ -58,28 +76,23 @@ struct TransferStore {
         }
     }
 
-    mutating func prepend(_ items: [Transfer]) {
-        guard !items.isEmpty else { return }
-        self = TransferStore(items + rows)
+    mutating func prepend(_ items: [Transfer]) -> Change {
+        let replacing = items.contains { positions[$0.id] != nil }
+        rows.insert(contentsOf: items, at: 0)
+        rebuild()
+        return replacing ? .reset : .membership(items)
     }
 
-    mutating func remove(_ id: UUID) {
-        guard let index = positions[id] else { return }
-        let removed = rows.remove(at: index)
-        positions[id] = nil
-        unregister(removed, at: index)
-        for offset in index..<rows.count {
-            let item = rows[offset]
-            positions[item.id] = offset
-            if item.phase == .running { callbacks[item.generation] = offset }
-            if item.active, let track = item.companion, track.pending { callbacks[track.generation] = offset }
-        }
+    mutating func remove(_ ids: Set<UUID>) -> Change {
+        let change = Change.membership(ids.compactMap { transfer($0) })
+        rows.removeAll { ids.contains($0.id) }
+        rebuild()
+        return change
     }
 
     mutating func put(_ item: Transfer) -> Change {
         guard let index = positions[item.id] else {
-            prepend([item])
-            return .reset
+            return prepend([item])
         }
         let old = rows[index]
         if old.phase != item.phase || old.generation != item.generation ||

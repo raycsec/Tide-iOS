@@ -4,23 +4,16 @@ import UIKit
 final class ShareReceiver: NSObject, UNUserNotificationCenterDelegate {
     static let shared = ShareReceiver()
 
-    private func isResult(_ request: UNNotificationRequest) -> Bool {
-        request.trigger == nil && DownloadResults.Notice.recognizes(request.identifier)
-    }
-
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler(isResult(notification.request) ? [.banner, .list] : [])
+        completionHandler(DownloadResults.Notice.batchID(in: notification.request) != nil ? [.banner, .list] : [])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let request = response.notification.request
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { completionHandler(); return }
-        // An empty selection opens Downloads only. A result tap must never
-        // re-enqueue media, even when a legacy handoff is still in the tray.
-        let destination = isResult(request) ? ShareDelivery(title: "", plans: []) : ShareDelivery.read(request)
-        guard let packet = destination else { completionHandler(); return }
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let packet = ShareDelivery.read(request) else { completionHandler(); return }
         Task { @MainActor in
             Incoming.shared.shareRequests.append(packet)
             completionHandler()

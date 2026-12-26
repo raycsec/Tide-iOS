@@ -278,7 +278,11 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let startup=DownloadHandoff()
         defer {startup.end()}
         #endif
-        var new=plans
+        // Replayed handoffs keep their original UUIDs. Never start a second
+        // URLSession task for an item already admitted to the queue.
+        var seen=Set<UUID>()
+        var new=plans.filter{transfer($0.id)==nil && seen.insert($0.id).inserted}
+        guard !new.isEmpty else{return []}
         // Send the first resume() before requesting UI or doing disk I/O for
         // the rest of a batch. start persists the real task IDs before resume.
         _=session(Space.own)
@@ -291,8 +295,8 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         // A missing URL can fail synchronously on the first start().
         for item in new {notices.begin(item)}
         objectWillChange.send()
-        store.prepend(Array(new.reversed()))
-        events.send(.reset,activeCount:store.activeCount)
+        let change=store.prepend(Array(new.reversed()))
+        events.send(change,activeCount:store.activeCount)
         for item in new {
             DiagnosticLog.record(.queued,task:item.id,trace:item.traceID,fields:item.traceFields)
             start(item)
@@ -618,7 +622,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         #else
         t.liveBatch=UUID()
         #endif
-        notices.begin(t)
+        notices.begin(t,replacing:item)
         if t.isStream && !FileManager.default.fileExists(atPath:t.primary.path) {
             if [401,403,404,410].contains(t.responseIssueCode ?? 0) ||
                 t.message==tr(StreamIssue.failed.rawValue) || t.message==tr(StreamIssue.malformed.rawValue){
@@ -640,7 +644,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
     }
     func cancel(_ item:Transfer){
-        guard var t=rows.first(where:{$0.id==item.id && $0.generation==item.generation}),
+        guard var t=transfer(item.id),t.generation==item.generation,
               t.canPause || t.canResume || t.phase == .waiting else{return}
         stopTasks(t)
         if t.isStream {dropStream(t,files:true)}
@@ -648,21 +652,27 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         clearParts(t)
         t.plan=nil;t.companion=nil;t.phase = .cancelled;t.message=tr("已停止");put(t)
     }
-    func remove(_ item:Transfer){
-        guard !processing.contains(item.id), let stored=transfer(item.id),
-              stored.generation==item.generation, !stored.active else{return}
-        #if MAIN_APP
-        liveDownloads.removed(stored)
-        #endif
-        RequestTrace.action("download.remove",trace:item.traceID,task:item.id,values:item.traceFields)
-        if item.canResume {stopTasks(item);cancelCompanion(item)}
-        if item.isStream {dropStream(item,files:false)}
-        PhotoIndex.preserveBeforeRemoval(item)
-        try? FileManager.default.removeItem(at:item.folder)
+    func remove(_ item:Transfer){remove([item])}
+    func remove(_ items:[Transfer]){
+        var removed=Set<UUID>()
+        for item in items {
+            guard !processing.contains(item.id),let stored=transfer(item.id),
+                  stored.generation==item.generation,!stored.active,
+                  removed.insert(stored.id).inserted else{continue}
+            #if MAIN_APP
+            liveDownloads.removed(stored)
+            #endif
+            RequestTrace.action("download.remove",trace:stored.traceID,task:stored.id,values:stored.traceFields)
+            if stored.canResume {stopTasks(stored);cancelCompanion(stored)}
+            if stored.isStream {dropStream(stored,files:false)}
+            PhotoIndex.preserveBeforeRemoval(stored)
+            try? FileManager.default.removeItem(at:stored.folder)
+        }
+        guard !removed.isEmpty else{return}
         previewSnapshot=nil
         objectWillChange.send()
-        store.remove(item.id)
-        events.send(.reset,activeCount:store.activeCount)
+        let change=store.remove(removed)
+        events.send(change,activeCount:store.activeCount)
     }
     var flushed=Set<String>()
     func urlSessionDidFinishEvents(forBackgroundURLSession session:URLSession) {
@@ -681,6 +691,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     #if MAIN_APP
     func activityPreferenceChanged(_ enabled:Bool) {
+        if !enabled {ContinuedDownloads.shared.stopPresenting()}
         liveDownloads.preferenceChanged(enabled,rows:rows)
     }
     #endif

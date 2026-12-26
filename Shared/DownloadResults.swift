@@ -14,9 +14,11 @@ struct DownloadResults {
         let body: String
         var identifier: String { Self.prefix + batch.uuidString }
 
-        static func recognizes(_ identifier: String) -> Bool {
-            guard identifier.hasPrefix(prefix) else { return false }
-            return UUID(uuidString: String(identifier.dropFirst(prefix.count))) != nil
+        static func batchID(for identifier: String) -> UUID? {
+            guard identifier.hasPrefix(prefix) else { return nil }
+            let suffix = identifier.dropFirst(prefix.count)
+            guard suffix.utf8.count == 36 else { return nil }
+            return UUID(uuidString: String(suffix))
         }
     }
 
@@ -28,7 +30,10 @@ struct DownloadResults {
     private var batches = [UUID: Batch]()
     var isEmpty: Bool { batches.isEmpty }
 
-    mutating func begin(_ id: UUID, in batch: UUID) {
+    mutating func begin(_ id: UUID, in batch: UUID, replacing previous: UUID? = nil) {
+        // A failed/paused share task may rejoin the main app's active batch.
+        // Its earlier result no longer belongs to the still-running siblings.
+        if let previous, previous != batch { batches[previous]?.results[id] = nil }
         batches[batch, default: Batch()].pending.insert(id)
         // A manual retry can rejoin a batch that still has active siblings.
         batches[batch]?.results[id] = nil
@@ -39,6 +44,16 @@ struct DownloadResults {
         batches[batch]?.results[id] = outcome
     }
 
+    /// Deleting a completed file must not decrement a still-active batch.
+    /// Rows still on disk take precedence, including migrations and retries.
+    mutating func retainRemoved(from previous: Self, exists: (UUID) -> Bool) {
+        for (batch, old) in previous.batches where batches[batch] != nil {
+            for (id, outcome) in old.results where !exists(id) {
+                batches[batch]?.results[id] = outcome
+            }
+        }
+    }
+
     mutating func finish(_ id: UUID, in batch: UUID, as outcome: Outcome) -> Notice? {
         guard batches[batch]?.pending.remove(id) != nil else {
             // An explicit Photos retry can change a completed sibling's status.
@@ -47,8 +62,7 @@ struct DownloadResults {
         }
         batches[batch]?.results[id] = outcome
         guard batches[batch]?.pending.isEmpty == true,
-              let closed = batches.removeValue(forKey: batch),
-              outcome != .paused, outcome != .cancelled else { return nil }
+              let closed = batches.removeValue(forKey: batch) else { return nil }
 
         var totals = ActivityTotals()
         for result in closed.results.values {
@@ -60,6 +74,11 @@ struct DownloadResults {
             case .paused:      totals.include(.paused)
             case .cancelled:   totals.include(.cancelled)
             }
+        }
+        // A user's stop is silent, but it must not hide an earlier download
+        // or Photos error that was waiting for the rest of this batch.
+        if outcome == .paused || outcome == .cancelled {
+            guard totals.failed > 0 || totals.missing > 0 else { return nil }
         }
         let state = totals.snapshot(at: Date(), minutes: 0)
         var body = state.detail
