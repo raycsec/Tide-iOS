@@ -1,5 +1,6 @@
 #if !MAIN_APP || (DEBUG && targetEnvironment(simulator))
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Shared by the extension and the simulator preview. The batch only contains
 /// this invocation's transfer IDs. Earlier downloads never affect the result.
@@ -11,6 +12,7 @@ struct SharePanel: View {
     @State private var live: Resource?
     @State private var confirmExit = false
     @State private var explanation = false
+    @State private var copied = false
     @State private var error = ""
 
     private var pending: Bool { items.contains { $0.active || $0.canResume } }
@@ -19,6 +21,19 @@ struct SharePanel: View {
     private var busy: Bool { saving != nil || live != nil }
     private var exitTitle: String {
         tr(pending ? "关闭会中断未完成的下载" : "还有文件未存入相册")
+    }
+
+    // Only copy original post links on an explicit tap. Resolved assets can
+    // contain signed query parameters; never put the selection on the board.
+    private var sourceLinks: [String] {
+        var seen = Set<URL>()
+        return items.compactMap { item in
+            guard item.phase != .finished, let url = item.source,
+                  let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  url.host != nil, url.user == nil, url.password == nil,
+                  seen.insert(url).inserted else { return nil }
+            return url.absoluteString
+        }
     }
 
     var body: some View {
@@ -45,12 +60,26 @@ struct SharePanel: View {
         .navigationTitle("拾流").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button("前台下载说明", systemImage: "info.circle") { explanation = true }
+                Button("前台下载说明", systemImage: "info.circle") { copied = false; explanation = true }
                     .popover(isPresented: $explanation) {
                         VStack(alignment: .leading, spacing: 12) {
                             Label("前台下载", systemImage: "rectangle.on.rectangle").font(.headline)
-                            Text("分享扩展无法访问共享容器。要在后台下载，请把链接粘贴到拾流。")
-                                .font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                            if Space.shared == nil {
+                                Text("分享扩展无法访问共享容器。要在后台下载，请把链接粘贴到拾流。")
+                                    .font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                                let links = sourceLinks
+                                if !links.isEmpty {
+                                    Button(copied ? tr("已复制") : tr("复制原链接"),
+                                           systemImage: copied ? "checkmark" : "doc.on.doc") {
+                                        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: links.joined(separator: "\n")]],
+                                            options: [.localOnly: true, .expirationDate: Date(timeIntervalSinceNow: 300)])
+                                        copied = true
+                                    }.buttonStyle(.glass)
+                                }
+                            } else {
+                                Text("请保持窗口打开，直到下载完成。")
+                                    .font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                            }
                             Text(verbatim: Space.group).font(.footnote.monospaced()).foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }

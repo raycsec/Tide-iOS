@@ -7,6 +7,10 @@ build/check-youtube
 xcrun --sdk iphoneos --show-sdk-version | grep '^27\.'
 swiftc -parse-as-library -swift-version 5 Shared/Language.swift Shared/ActivityModel.swift Tests/ActivityTest.swift -o build/check-activity
 build/check-activity > build/activity-result.txt
+swiftc -parse-as-library -swift-version 5 Shared/Language.swift Shared/ActivityModel.swift Shared/DownloadResults.swift Tests/DownloadResultsTest.swift -o build/check-results
+build/check-results >> build/activity-result.txt
+swiftc -swift-version 5 -O Shared/TransferStore.swift Tests/TransferStoreTest.swift -o build/check-store
+build/check-store >> build/activity-result.txt
 cat build/activity-result.txt
 swift Scripts/icon.swift
 command -v xcodegen || brew install xcodegen

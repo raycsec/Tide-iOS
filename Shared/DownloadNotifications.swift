@@ -1,0 +1,79 @@
+import Foundation
+import UserNotifications
+
+private extension Transfer {
+    // Rows created by an earlier extension may have no Live Activity batch.
+    var resultBatch: UUID { liveBatch ?? traceID ?? id }
+    var resultOutcome: DownloadResults.Outcome? {
+        switch phase {
+        case .waiting, .running, .processing: return nil
+        case .paused: return .paused
+        case .cancelled: return .cancelled
+        case .failed: return .failed
+        case .finished: return saved ? .saved : album ? .albumFailed : .local
+        }
+    }
+}
+
+@MainActor final class DownloadNotifications {
+    private var results = DownloadResults()
+    private var pending = [UUID: (session: String, task: Task<Void, Never>)]()
+
+    func begin(_ item: Transfer) {
+        results.begin(item.id, in: item.resultBatch)
+    }
+
+    func restore(from center: Transfers) {
+        results = DownloadResults()
+        guard center.activeCount > 0 else { return }
+        for row in center.rows where row.active { begin(row) }
+        for row in center.rows {
+            if let outcome = row.resultOutcome {
+                results.restore(row.id, in: row.resultBatch, as: outcome)
+            }
+        }
+    }
+
+    func changed(_ item: Transfer, in center: Transfers) {
+        guard let outcome = item.resultOutcome,
+              let notice = results.finish(item.id, in: item.resultBatch, as: outcome),
+              pending[notice.batch] == nil else { return }
+        #if !MAIN_APP
+        // Without a container the extension is the only owner. Its visible
+        // result panel can save or export these files; the app cannot.
+        guard Space.shared != nil else { return }
+        #endif
+        let session = item.session
+        let task = Task { @MainActor [weak self, weak center] in
+            defer {
+                self?.pending[notice.batch] = nil
+                center?.release(session)
+            }
+            let system = UNUserNotificationCenter.current()
+            let settings = await system.notificationSettings()
+            guard settings.authorizationStatus == .authorized, settings.alertSetting == .enabled else { return }
+            let content = UNMutableNotificationContent()
+            content.title = notice.title
+            content.body = notice.body
+            do {
+                try await system.add(UNNotificationRequest(identifier: notice.identifier, content: content, trigger: nil))
+            } catch {
+                DiagnosticLog.record(.operationError, code: (error as NSError).code,
+                                     fields: ["operation": "notification.result"])
+            }
+        }
+        pending[notice.batch] = (session, task)
+    }
+
+    // Finish the short scheduling call before returning the last background
+    // session callback to iOS, or closing an extension that completed early.
+    func isDelivering(in session: String) -> Bool {
+        pending.values.contains { $0.session == session }
+    }
+
+    #if !MAIN_APP
+    func waitForResult(of item: Transfer) async {
+        await pending[item.resultBatch]?.task.value
+    }
+    #endif
+}

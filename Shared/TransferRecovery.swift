@@ -104,11 +104,12 @@ extension Transfers {
         if task.taskDescription?.isEmpty != false {
             task.taskDescription=TransferRecovery.tag(for:task,among:rows.filter{$0.session==name && $0.active})
         }
-        guard let ref=task.taskDescription,let item=rows.first(where:{
-            $0.session==name && (($0.phase == .running && $0.generation.uuidString==String(ref.prefix(36))) ||
-                ($0.active && $0.ownsCompanion(task)))
-        }) else{return nil}
+        guard let ref=task.taskDescription,
+              let generation=UUID(uuidString:String(ref.prefix(36))),
+              let item=callbackTransfer(generation:generation),item.session==name else{return nil}
         if item.ownsCompanion(task) {return item}
+        // A tag belonging to the other track must never pass as a main task.
+        guard item.phase == .running,item.generation==generation else{return nil}
         let index=segment(task) ?? -1
         if item.isStream && item.taskIDs?[index] != task.taskIdentifier {return nil}
         if let expected=item.taskIDs?[index],expected != task.taskIdentifier {return nil}
@@ -176,7 +177,7 @@ extension Transfers {
             guard sessions[name] === channel else{return}
             let held=first.union(second)
             for old in snapshot {
-                guard let item=rows.first(where:{$0.id==old.id && $0.generation==old.generation && $0.session==name}),
+                guard let item=transfer(old.id),item.generation==old.generation,item.session==name,
                       item.phase == .running || item.phase == .waiting,
                       item.taskIDs==old.taskIDs,
                       pendingValidation[item.generation]==nil else{continue}

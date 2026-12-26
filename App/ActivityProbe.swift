@@ -6,6 +6,8 @@ import UIKit
 /// Render the actual widget views. These are component previews, not screenshots
 /// of SpringBoard. No media, user data, or notification permissions are needed.
 @MainActor enum ActivityProbe {
+    private typealias State = TransferAttributes.ContentState
+
     private struct TerminalFixture {
         let title:String
         let state:TransferAttributes.ContentState
@@ -14,8 +16,10 @@ import UIKit
     private struct ArtFixture {
         let post:Post
         let selected:Resource
-        let running:Data
-        let cover:Data
+        let attributes: TransferAttributes
+        let active: State
+        let unknown: State
+        let complete: State
         let partial:TerminalFixture
         let failure:TerminalFixture
         let info:TransferAttributes.Overview
@@ -96,7 +100,7 @@ import UIKit
         state.overview = presentation.describe(rows)
         let phase = state.phase
         guard phase == (failed ? .failed : .partial), phase.retain,
-              let source = ActivityArtwork.cached(asset.id), presentation.picture == source,
+              let source = ActivityArtwork.cached(asset.id),
               let job = presentation.finalPicture(rows), let result = await job.value,
               result == source, UIImage(data:result) != nil else {throw Problem("missing terminal cover")}
         let attributes = TransferAttributes(title:post.title,batchID:UUID())
@@ -123,42 +127,250 @@ import UIKit
             UIColor.black.withAlphaComponent(0.25).setFill()
             g.fill(CGRect(x:0,y:191,width:280,height:130))
         }
-        ActivityArtwork.remember(lagoon,item:selected)
-        var row = Transfer(title:post.title,site:post.site,asset:selected,album:true,retries:2,source:post.source,traceID:post.id)
-        row.phase = .running
-        row.receivedBytes = 45000
-        let images = ActivityPresentation()
-        images.include(row)
-        images.configure(post:post)
-        var current:Data?
-        images.advance([row]) {current=$0}
-        for _ in 0..<150 {
-            if current != nil {break}
-            try await Task.sleep(for:.milliseconds(40))
+        // The first and fifth photos have independent image data. Both are
+        // cached, so choosing the post cover instead of the actual file would
+        // produce a valid but incorrect thumbnail and fail this test.
+        guard let original = await ImagePipeline.shared.load(post.images[0].urls[0], site: post.site, pixels: 640) else {
+            throw Problem("missing local gallery fixture")
         }
+        ActivityArtwork.rememberCover(original, itemID: post.images[0].id)
+        ActivityArtwork.rememberCover(lagoon, itemID: selected.id)
+        for _ in 0..<120 {
+            if ActivityArtwork.cached(selected.id) != nil && ActivityArtwork.cached(post.images[0].id) != nil { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        guard let fifth = ActivityArtwork.cached(selected.id),
+              let first = ActivityArtwork.cached(post.images[0].id), first != fifth else {
+            throw Problem("missing distinct gallery frames")
+        }
+
+        var row = Transfer(title: post.title, site: post.site, asset: selected, album: true, retries: 2,
+                           source: post.source, traceID: post.id)
+        row.phase = .running
+        row.receivedBytes = 4_500_000
+        row.progress = 0.375
         var other = row
         other.id = UUID()
         other.asset = post.images[0]
-        var newer = row
-        newer.id = UUID()
-        newer.asset = post.images[1]
-        guard ActivityPresentation.focus([other,row],current:row.id,first:other.id)?.id == row.id else {
-            throw Problem("parallel focus moved")
+        other.created = row.created.addingTimeInterval(-2)
+        var queued = row
+        queued.id = UUID()
+        queued.asset = post.images[1]
+        queued.created = row.created.addingTimeInterval(-1)
+        queued.phase = .waiting
+        queued.receivedBytes = nil
+        queued.progress = 0
+
+        let images = ActivityPresentation()
+        for item in [other, queued, row] { images.include(item) }
+        images.configure(post: post)
+        guard images.select([queued, row])?.id == row.id, images.picture == fifth,
+              images.select([row, other, queued])?.id == row.id, images.picture == fifth else {
+            throw Problem("parallel progress and preview disagree")
         }
+        var done = other
+        done.phase = .finished
+        done.saved = true
+        done.progress = 1
+        var second = queued
+        second.phase = .finished
+        second.saved = true
+        second.progress = 1
+        let rows = [row, second, done]
+        let attributes = TransferAttributes(title: post.title, batchID: UUID())
+        let now = Date()
+        var active = ActivityTotals.summarize(rows).snapshot(at: now, minutes: 15)
+        active.overview = images.describe(rows)
+        active.current = images.select(rows)
+        active = active.withThumbnail(images.picture, attributes: attributes)
+        guard let info = active.overview, info.platform == post.site.label, info.contents == post.summary,
+              active.total == 3, active.completed == 2, active.percent == 79, active.picture == fifth,
+              let file = active.current, file.id == row.id, file.percent == 37,
+              file.index == 3, file.name == row.title, file.received == row.receivedBytes else {
+            throw Problem("focused file, image or batch counters")
+        }
+
+        var stream = row
+        stream.primaryUnknown = true
+        stream.progress = 0
+        stream.receivedBytes = 13_400_000
+        let singleton = ActivityPresentation()
+        singleton.include(stream)
+        singleton.configure(post: post)
+        var unknown = ActivityTotals.summarize([stream]).snapshot(at: now, minutes: 15)
+        unknown.overview = singleton.describe([stream])
+        unknown.current = singleton.select([stream])
+        unknown = unknown.withThumbnail(singleton.picture, attributes: attributes)
+        singleton.cancel()
+        guard let unbounded = unknown.current, unbounded.index == 1, unbounded.percent == nil, unbounded.byteLabel != nil,
+              unknown.picture == fifth else { throw Problem("unknown-length file must show received bytes") }
+
+        // Force a focus change through an uncached intermediate resource.
+        // A cancelled image read must never paint the next transfer.
+        var cold = queued
+        cold.phase = .running
+        cold.receivedBytes = 3_000
         row.phase = .finished
-        guard ActivityPresentation.focus([other,row],current:row.id,first:row.id)?.id == other.id else {
-            throw Problem("completed row still focused")
+        guard images.select([row, cold])?.id == cold.id, images.picture != fifth else {
+            throw Problem("finished photo still displayed for next transfer")
         }
-        images.advance([other]) {_ in current = nil}
-        images.advance([newer]) {_ in current = nil}
+        images.advance([row, cold]) { _ in }
+        guard images.select([row, other])?.id == other.id, images.picture == first else {
+            throw Problem("exact artwork missing after focus change")
+        }
+        images.advance([row, other]) { _ in }
+        await Task.yield()
+        guard images.picture == first, images.select([done]) == nil,
+              let job = images.finalPicture([done]), let final = await job.value, final == first else {
+            throw Problem("interrupted swap or completed file image")
+        }
         images.cancel()
-        guard let final = images.finalPicture([row]),let cover = await final.value,
-              let running = current, running != cover, UIImage(data:running) != nil, UIImage(data:cover) != nil,
-              let info = images.describe([row]), info.platform == post.site.label,
-              info.contents == post.summary else {throw Problem("preview and final art")}
-        let partial = try await terminalArt(failed:false)
-        let failure = try await terminalArt(failed:true)
-        return ArtFixture(post:post,selected:selected,running:running,cover:cover,partial:partial,failure:failure,info:info)
+
+        // A restored snapshot with an obsolete focus must not reuse its image.
+        let restored = ActivityPresentation()
+        restored.include(other)
+        restored.configure(post: nil, restored: active)
+        guard restored.select([other])?.id == other.id, restored.picture == first else {
+            throw Problem("restored gallery photo mismatched the active transfer")
+        }
+        restored.cancel()
+
+        // Only a terminal result is allowed to switch back to the post cover.
+        let subset = ActivityPresentation()
+        subset.include(row)
+        subset.configure(post: post)
+        guard let last = subset.finalPicture([row]), await last.value == first else {
+            throw Problem("single download result did not restore the same post cover")
+        }
+        subset.cancel()
+
+        row.progress = 1
+        row.saved = true
+        var complete = ActivityTotals.summarize([row, second, done]).snapshot(at: now, minutes: 15)
+        complete.overview = info
+        complete = complete.withThumbnail(final, attributes: attributes)
+        let partial = try await terminalArt(failed: false)
+        let failure = try await terminalArt(failed: true)
+        return ArtFixture(post: post, selected: selected, attributes: attributes, active: active, unknown: unknown,
+                          complete: complete, partial: partial, failure: failure, info: info)
+    }
+
+    static func systemFixture() async throws -> (TransferAttributes, TransferAttributes.ContentState) {
+        let fixture = try await artwork()
+        return (fixture.attributes, fixture.active)
+    }
+
+    // Each tile uses the widget's actual regions. Empty space in the header
+    // approximates the camera cutout without inventing a SpringBoard shell.
+    private static func compact(_ state: State) -> some View {
+        HStack(spacing: 0) {
+            IslandMark(state: state)
+            Spacer(minLength: 108)
+            IslandValue(state: state)
+        }
+        .padding(.horizontal, 9)
+        .frame(width: 212, height: 38)
+        .background(.black, in: Capsule())
+    }
+
+    private static func minimal(_ state: State) -> some View {
+        IslandMark(state: state, minimal: true)
+            .frame(width: 38, height: 38)
+            .background(.black, in: Circle())
+    }
+
+    private static func expanded(_ title: String, state: State) -> some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 0) {
+                IslandHeaderLeading(state: state)
+                Spacer(minLength: 108)
+                IslandHeaderTrailing(state: state)
+            }
+            IslandHeaderCenter(state: state)
+            DownloadActivityView(title: title, state: state, expanded: true)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .background(.black, in: .rect(cornerRadius: 36))
+    }
+
+    private static func lockScreen(_ title: String, state: State) -> some View {
+        DownloadActivityView(title: title, state: state)
+            .padding(.horizontal, 18).padding(.vertical, 15)
+            .background(Color.surface, in: .rect(cornerRadius: 24))
+    }
+
+    private static func gallery(_ fixture: ArtFixture, dark: Bool) -> some View {
+        VStack(spacing: 16) {
+            HStack(spacing: 10) {
+                compact(fixture.active)
+                minimal(fixture.active)
+                minimal(fixture.complete)
+                minimal(fixture.failure.state)
+            }
+            .foregroundStyle(.white).environment(\.colorScheme, .dark)
+            lockScreen(fixture.post.title, state: fixture.active)
+            lockScreen(fixture.post.title, state: fixture.complete)
+            lockScreen(fixture.partial.title, state: fixture.partial.state)
+            lockScreen(fixture.failure.title, state: fixture.failure.state)
+        }
+        .frame(width: 358).padding(16)
+        .background(Color.canvas).environment(\.colorScheme, dark ? .dark : .light)
+    }
+
+    private static func island(_ fixture: ArtFixture) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(verbatim: "紧凑与最小化").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            HStack(spacing: 16) {
+                compact(fixture.active)
+                minimal(fixture.active)
+                IslandValue(state: fixture.active, limited: true)
+                    .frame(width: 28, height: 28)
+                    .padding(5).background(.black, in: Circle())
+            }
+            .frame(maxWidth: .infinity)
+            Text(verbatim: "长按展开").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            expanded(fixture.post.title, state: fixture.active)
+            expanded(fixture.post.title, state: fixture.unknown)
+            expanded(fixture.post.title, state: fixture.complete)
+            Text(verbatim: "锁定屏幕").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            lockScreen(fixture.post.title, state: fixture.active)
+        }
+        .frame(width: 358).padding(16)
+        .background(Color.canvas).foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+    }
+
+    // UIKit progress views require an attached host. ImageRenderer alone can
+    // produce a yellow placeholder and still return a nonempty PNG.
+    private static func render<Content: View>(_ content: Content, in parent: UIViewController,
+                                             dark: Bool, to url: URL) async throws {
+        let controller = UIHostingController(rootView: content)
+        controller.safeAreaRegions = []
+        controller.overrideUserInterfaceStyle = dark ? .dark : .light
+        let size = controller.sizeThatFits(in: CGSize(width: 390, height: 1_200))
+        guard abs(size.width - 390) <= 1, (300...1_200).contains(size.height) else {
+            throw Problem("invalid component dimensions \(size)")
+        }
+        parent.addChild(controller)
+        controller.view.frame = CGRect(origin: .zero, size: size)
+        parent.view.addSubview(controller.view)
+        controller.didMove(toParent: parent)
+        defer {
+            controller.willMove(toParent: nil)
+            controller.view.removeFromSuperview()
+            controller.removeFromParent()
+        }
+        controller.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(350))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 3
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            controller.view.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
+        }
+        guard let bytes = image.pngData(), bytes.count > 5_000 else {
+            throw Problem("empty render \(url.lastPathComponent)")
+        }
+        try bytes.write(to: url, options: .atomic)
     }
 
     static func run() async {
@@ -197,24 +409,7 @@ import UIKit
         do {fixture = try await artwork()}
         catch {lines.append("FAIL: Live Activity thumbnail source or phase "+error.localizedDescription);return}
         lines.append("PASS: active image, stable parallel focus, interrupted swap and original post cover after saving only item 5")
-        let now = Date()
-        let phases: [[TransferAttributes.Phase]] = [
-            [.complete, .complete, .running, .running, .running], Array(repeating:.complete,count:5)
-        ]
-        let firstTwo = phases.enumerated().map { index, values in
-            var summary = ActivityTotals()
-            for phase in values {
-                summary.include(phase, progress: 0.52, received: 4_800_000,
-                                album: true, savedToPhotos: true, kind: .photo)
-            }
-            var state = summary.snapshot(at: now, minutes: 15)
-            state.overview = fixture.info
-            let bytes = index == 0 ? fixture.running : fixture.cover
-            let attrs = TransferAttributes(title:fixture.post.title,batchID:UUID())
-            return state.withThumbnail(bytes,attributes:attrs)
-        }
-        let states = firstTwo + [fixture.partial.state, fixture.failure.state]
-        let titles = [fixture.post.title, fixture.post.title, fixture.partial.title, fixture.failure.title]
+        let states = [fixture.active, fixture.complete, fixture.partial.state, fixture.failure.state]
         let thumbnails = states.compactMap(\.picture)
         guard thumbnails.count == 4, Set(thumbnails).count == 4,
               thumbnails.allSatisfy({ UIImage(data:$0)?.cgImage != nil }) else {
@@ -224,67 +419,23 @@ import UIKit
         lines.append("PASS: four distinct Live Activity thumbnails for running, complete, partial and failed")
         do {
             let attributes = TransferAttributes(title:TransferAttributes.short(String(repeating:"🟡",count:300)),batchID:UUID())
-            let payload = states[1].withThumbnail(fixture.cover,attributes:attributes)
+            let payload = fixture.active.withThumbnail(fixture.active.picture, attributes:attributes)
             let cost = try JSONEncoder().encode(attributes).count + JSONEncoder().encode(payload).count
-            guard cost <= 3650, payload.picture == fixture.cover, states[0].picture != nil,
+            guard cost <= State.budget, payload.picture == fixture.active.picture, payload.current == fixture.active.current,
                   payload.withThumbnail(Data(count:4096),attributes:attributes).picture == nil else {
                 lines.append("FAIL: thumbnail budget")
                 return
             }
             lines.append("PASS: bounded ActivityKit thumbnail, attributes plus content " + String(cost) + " bytes")
             for dark in [true, false] {
-                let screen = VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 12) {
-                        ForEach([0, 1, 2], id: \.self) { index in
-                            HStack(spacing: 12) {
-                                IslandMark(state: states[index]).frame(width: 19, height: 19)
-                                IslandValue(state: states[index]).font(.caption).frame(maxWidth: 42)
-                            }
-                            .foregroundStyle(.white).padding(.horizontal, 10).frame(height: 36)
-                            .frame(maxWidth: .infinity)
-                            .background(.black, in: Capsule()).environment(\.colorScheme, .dark)
-                        }
-                    }
-                    ForEach(Array(states.indices), id: \.self) { index in
-                        DownloadActivityView(title:titles[index], state: states[index])
-                            .padding(.horizontal, 18).padding(.vertical, 15)
-                            .background(Color.surface, in: .rect(cornerRadius: 24))
-                    }
-                }
-                .frame(width: 358).padding(16)
-                .background(Color.canvas)
-                .environment(\.colorScheme, dark ? .dark : .light)
-                // ImageRenderer substitutes a yellow placeholder for UIKit's
-                // progress view. Render the real control in an attached host.
-                let controller = UIHostingController(rootView: screen)
-                controller.safeAreaRegions = []
-                controller.overrideUserInterfaceStyle = dark ? .dark : .light
-                let size = controller.sizeThatFits(in: CGSize(width: 390, height: 740))
-                parent.addChild(controller)
-                controller.view.frame = CGRect(origin: .zero, size: size)
-                parent.view.addSubview(controller.view)
-                controller.didMove(toParent: parent)
-                defer {
-                    controller.willMove(toParent: nil)
-                    controller.view.removeFromSuperview()
-                    controller.removeFromParent()
-                }
-                controller.view.layoutIfNeeded()
-                try await Task.sleep(for: .milliseconds(450))
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = 3
-                let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-                    controller.view.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
-                }
-                guard let bytes = image.pngData(), bytes.count > 5000 else {
-                    lines.append("FAIL: empty Live Activity component render")
-                    return
-                }
-                try bytes.write(to: root.appendingPathComponent(dark ? "ActivityDark.png" : "ActivityLight.png"), options: .atomic)
+                let file = root.appendingPathComponent(dark ? "ActivityDark.png" : "ActivityLight.png")
+                try await render(gallery(fixture, dark: dark), in: parent, dark: dark, to: file)
             }
+            try await render(island(fixture), in: parent, dark: true, to: root.appendingPathComponent("ActivityIsland.png"))
+            lines.append("PASS: compact, minimal, expanded and Lock Screen regions at 79% total, 37% current, 2 of 3 complete")
             lines.append("PASS: native Live Activity views in light and dark appearance")
         } catch {
-            lines.append("FAIL: could not write Live Activity components")
+            lines.append("FAIL: could not write Live Activity components " + error.localizedDescription)
             return
         }
         // Some simulators don't expose ActivityKit authorization. Test delivery
@@ -293,30 +444,54 @@ import UIKit
             lines.append("SKIP: ActivityKit disabled by simulator")
             return
         }
-        let subject = DownloadActivity()
+        var currentRows = [Transfer]()
+        let subject = DownloadActivity(rows: { currentRows })
         let post = fixture.post
         var row = Transfer(title:post.title, site:post.site, asset:fixture.selected, album:true, retries:0,source:post.source,traceID:post.id)
         subject.include(&row)
-        subject.start(row.title,post:post,submitted:[row])
+        currentRows = [row]
+        subject.start(row.title, post: post, submitted: currentRows)
         guard let card = subject.probeCard else {
             let failure = subject.probeFailure.isEmpty ? "not eligible" : subject.probeFailure
             lines.append("SKIP: simulator did not supply a Live Activity (\(failure))")
             return
         }
+        subject.start(row.title, post: post, submitted: currentRows)
+        guard subject.hasActiveCard, !subject.canUseSystemFallback, !ContinuedDownloads.shared.isManaging,
+              subject.probeCard?.id == card.id else {
+            lines.append("FAIL: ActivityKit and continued processing must not own the same batch")
+            await card.end(nil, dismissalPolicy: .immediate)
+            return
+        }
         lines.append("ActivityKit accepted a foreground request")
+        lines.append("PASS: only one ActivityKit card and no continued-processing fallback")
         row.phase = .running
-        row.progress = 0.60
-        subject.changed(row, rows: [row])
+        // A slow progress callback followed by a burst must publish the
+        // latest measurement, even if no further callback arrives.
+        for percent in 55...60 {
+            row.progress = Double(percent) / 100
+            row.receivedBytes = Int64(percent) * 100_000
+            currentRows = [row]
+            subject.changed(row, rows: currentRows)
+        }
         for _ in 0..<40 {
-            if card.content.state.picture != nil { break }
+            let state = card.content.state
+            if state.picture == fixture.active.picture, state.current?.id == row.id, state.current?.percent == 60 { break }
             try? await Task.sleep(for:.milliseconds(80))
         }
-        let activeImage = card.content.state.picture
+        let observedState = card.content.state
+        let activeImage = observedState.picture
+        if activeImage == fixture.active.picture, observedState.current?.id == row.id, observedState.current?.percent == 60 {
+            lines.append("PASS: ActivityKit delivered the selected file with its own progress and thumbnail")
+        } else {
+            lines.append("NOTE: simulator did not deliver the active file and progress together")
+        }
         row.phase = .finished
         row.progress = 1
         row.saved = true
         let start = Date()
-        subject.changed(row, rows: [row])
+        currentRows = [row]
+        subject.changed(row, rows: currentRows)
         var observed = false
         var changedImage = false
         for _ in 0..<100 {
@@ -324,7 +499,7 @@ import UIKit
             if value.phase == .complete && value.ended && value.percent == 100 &&
                 (value.removeAt?.timeIntervalSince(start) ?? 0) > 890 && card.activityState == .active {
                 observed = true
-                if let activeImage, let image = value.picture, image != activeImage, value.overview == fixture.info {
+                if activeImage == fixture.active.picture, value.picture == fixture.complete.picture, value.current == nil, value.overview == fixture.info {
                     changedImage = true
                 }
             }
@@ -346,18 +521,20 @@ import UIKit
         var failed = Transfer(title:post.title,site:post.site,asset:fixture.selected,
                               album:true,retries:0,source:post.source,traceID:post.id)
         subject.include(&failed)
-        subject.start(post.title,post:post,submitted:[failed])
+        currentRows = [failed]
+        subject.start(post.title, post: post, submitted: currentRows)
         guard let failedCard = subject.probeCard else {
             lines.append("SKIP: simulator did not accept a second Live Activity")
             return
         }
         failed.phase = .failed
-        subject.changed(failed, rows:[failed])
+        currentRows = [failed]
+        subject.changed(failed, rows: currentRows)
         var delivered = false
         for _ in 0..<65 {
             let value = failedCard.content.state
             if value.phase == .failed, value.ended, value.percent == 0, let picture = value.picture,
-               picture != activeImage, UIImage(data:picture)?.cgImage != nil, value.overview == fixture.info {
+               picture == fixture.complete.picture, value.current == nil, UIImage(data:picture)?.cgImage != nil, value.overview == fixture.info {
                 delivered = true
             }
             if failedCard.activityState == .ended || failedCard.activityState == .dismissed {break}

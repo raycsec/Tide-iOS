@@ -8,6 +8,15 @@ struct TransferAttributes: Codable {
     enum Media: String, Codable, CaseIterable {
         case photo, video, live, mixed
 
+        var label: String {
+            switch self {
+            case .photo: return tr("图片")
+            case .video: return tr("视频")
+            case .live: return tr("实况照片")
+            case .mixed: return tr("下载")
+            }
+        }
+
         func symbol(count: Int) -> String {
             switch self {
             case .photo: return count > 1 ? "photo.stack" : "photo"
@@ -51,6 +60,36 @@ struct TransferAttributes: Codable {
         var groupTitle: String? = nil
     }
 
+    /// Metadata and thumbnail ownership travel together. A transfer ID is local
+    /// to this device and never includes a media URL or a signed request.
+    struct Current: Codable, Hashable {
+        let id: UUID
+        let name: String
+        let index: Int
+        let media: Media
+        let progress: Double?
+        let received: Int64?
+        let stage: String
+
+        init(id: UUID, name: String, index: Int, media: Media,
+             progress: Double?, received: Int64?, stage: String) {
+            self.id = id
+            let title = TransferAttributes.short(name, maxBytes: 144)
+            self.name = title.isEmpty ? media.label : title
+            self.index = max(1, index)
+            self.media = media
+            self.progress = progress.flatMap { $0.isFinite ? min(0.99, max(0, $0)) : nil }
+            self.received = received.flatMap { $0 > 0 ? $0 : nil }
+            self.stage = TransferAttributes.short(stage, maxBytes: 60)
+        }
+
+        var percent: Int? {
+            guard let progress, progress.isFinite else { return nil }
+            return Int(min(0.99, max(0, progress)) * 100)
+        }
+        var byteLabel: String? { TransferAttributes.byteLabel(received) }
+    }
+
     struct ContentState: Codable, Hashable {
         var progress: Double
         var detail: String
@@ -66,6 +105,7 @@ struct TransferAttributes: Codable {
         var overview: Overview?
         var picture: Data?
         var albumMisses: Int?
+        var current: Current?
 
         // A sideloaded widget may not have an App Group container. Include a
         // small flattened thumbnail without including file paths or URLs.
@@ -78,19 +118,28 @@ struct TransferAttributes: Codable {
             guard let bytes, !bytes.isEmpty, bytes.count <= Self.thumbnailLimit else {return value}
             value.picture = bytes
             let encoder = JSONEncoder()
-            guard let a = try? encoder.encode(attributes), let s = try? encoder.encode(value),
-                  a.count + s.count <= Self.budget else {
-                value.picture = nil
-                return value
+            if let header = try? encoder.encode(attributes) {
+                func fits(_ state: Self) -> Bool {
+                    guard let content = try? encoder.encode(state) else { return false }
+                    return header.count + content.count <= Self.budget
+                }
+                if fits(value) { return value }
+                // Keep the real file name, its progress and thumbnail ahead
+                // of optional context about the entire parsed post.
+                if value.current != nil, value.overview != nil {
+                    var lean = value
+                    lean.overview = nil
+                    if fits(lean) { return lean }
+                }
             }
+            value.picture = nil
             return value
         }
 
-        var mediaSymbol: String { (media ?? .mixed).symbol(count: total) }
-        var byteLabel: String? {
-            guard let received, received > 0 else { return nil }
-            return ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+        var mediaSymbol: String {
+            current?.media.symbol(count: 1) ?? (media ?? .mixed).symbol(count: total)
         }
+        var byteLabel: String? { TransferAttributes.byteLabel(received) }
 
         var phase: Phase { result ?? (ended ? (progress >= 1 ? .complete : .partial) : .running) }
         var percent: Int {
@@ -100,6 +149,9 @@ struct TransferAttributes: Codable {
         var compact: String {
             switch phase {
             case .running:
+                if total == 1, let current, current.progress == nil, let label = current.byteLabel {
+                    return label
+                }
                 if percent == 0, let byteLabel { return byteLabel }
                 return "\(percent)%"
             case .complete: return tr("完成")
@@ -113,11 +165,22 @@ struct TransferAttributes: Codable {
     var title: String
     var batchID: UUID?
 
-    static func short(_ text: String) -> String {
-        // A single grapheme can itself exceed the ActivityKit payload limit.
-        let value = String(decoding: text.utf8.prefix(240), as: UTF8.self)
-        let line = value.components(separatedBy: .controlCharacters).filter { !$0.isEmpty }.joined(separator:" ")
-        return String(line.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func byteLabel(_ bytes: Int64?) -> String? {
+        guard let bytes, bytes > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    static func short(_ text: String, maxBytes: Int = 240) -> String {
+        // Bound the input before scanning graphemes. Drop a trailing partial
+        // scalar so Chinese or emoji titles never end with a replacement char.
+        guard !text.isEmpty, maxBytes > 0 else { return "" }
+        var bytes = text.utf8.prefix(maxBytes)
+        while String(bytes: bytes, encoding: .utf8) == nil { bytes = bytes.dropLast() }
+        let value = String(decoding: bytes, as: UTF8.self)
+        let line = value.components(separatedBy: .controlCharacters).joined(separator: " ")
+        let words = line.split(whereSeparator: { $0.isWhitespace })
+            .prefix { !$0.contains("://") && !$0.hasPrefix("//") }
+        return String(words.joined(separator: " ").prefix(64))
     }
 }
 

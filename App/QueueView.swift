@@ -44,8 +44,24 @@ enum QueueFilter:String,CaseIterable,Identifiable {
     }
 }
 
+/// Only visible active rows need byte-level updates. Resync on appearance
+/// because List may keep a recycled row offscreen without a subscription.
+private struct RunningRow<Content:View>:View {
+    let center:Transfers
+    let initial:Transfer
+    let content:(Transfer)->Content
+    @State private var latest:Transfer?
+
+    var body:some View {
+        content(latest ?? initial)
+            .onAppear {latest=center.transfer(initial.id)}
+            .onReceive(center.updates(for:initial.id)){latest=$0}
+    }
+}
+
 struct QueueView:View {
-    @ObservedObject var center:Transfers
+    let center:Transfers
+    @ObservedObject private var events:TransferEvents
     let windowWidth:CGFloat
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var listWidth:CGFloat=0
@@ -65,16 +81,10 @@ struct QueueView:View {
     @State private var busy=false
     @State private var progress=""
 
-    private struct Stamp:Equatable {
-        let id:UUID
-        let generation:UUID
-        let phase:Transfer.Phase
-    }
-
-    private var recordStamp:[Stamp] {
-        center.rows.compactMap { t in
-            t.active || t.canResume ? nil:Stamp(id:t.id,generation:t.generation,phase:t.phase)
-        }
+    init(center:Transfers,windowWidth:CGFloat) {
+        self.center=center
+        self.windowWidth=windowWidth
+        self.events=center.events
     }
     private func matches(_ t:Transfer)->Bool {
         filter.matches(t) && (search.isEmpty || t.title.localizedCaseInsensitiveContains(search) || t.site.label.localizedCaseInsensitiveContains(search))
@@ -96,7 +106,7 @@ struct QueueView:View {
                 .safeAreaBar(edge:.bottom,spacing:0) {if selecting {batchBar}}
                 .disabled(busy)
                 .overlay {if busy {status}}
-                .onChange(of:recordStamp,initial:true){_,_ in refresh()}
+                .onChange(of:events.recordRevision,initial:true){_,_ in refresh()}
                 #if DEBUG && targetEnvironment(simulator)
                 .task {
                     let args=ProcessInfo.processInfo.arguments
@@ -197,7 +207,10 @@ struct QueueView:View {
                 }
                 if !running.isEmpty {
                     Section {
-                        ForEach(running.enumerated(),id:\.element.id){i,t in row(t).observeDepth(depth,id:t.id,offset:i)}
+                        ForEach(running.enumerated(),id:\.element.id){i,t in
+                            RunningRow(center:center,initial:t){row($0)}
+                                .observeDepth(depth,id:t.id,offset:i)
+                        }
                     } header:{
                         HStack {
                             Text("进行中")

@@ -62,7 +62,7 @@ enum ActivityTest {
         precondition(unknown.percent == 0 && unknown.progress.isFinite && !unknown.detail.isEmpty)
         let legacy = Data(#"{"progress":1,"detail":"done","total":1,"ended":true}"#.utf8)
         let old = try JSONDecoder().decode(TransferAttributes.ContentState.self, from: legacy)
-        precondition(old.phase == .complete && old.completed == nil)
+        precondition(old.phase == .complete && old.completed == nil && old.current == nil)
         let encoded = try JSONEncoder().encode(partial)
         let decoded = try JSONDecoder().decode(TransferAttributes.ContentState.self, from: encoded)
         precondition(decoded == partial)
@@ -75,6 +75,80 @@ enum ActivityTest {
         many.include(.running, progress: 0.99)
         let last = many.snapshot(at: now, minutes: 60)
         precondition(last.total == 10001 && last.completed == 10000 && last.phase == .running && last.percent < 100)
+        try checkCurrentFile(now: now)
         print("PASS: Live Activity phases, retention, Photos fallback, large batch, payload and legacy decoding")
+        print("PASS: current file vs. batch progress, unknown sizes, bounded thumbnail and display strings")
+    }
+
+    private static func checkCurrentFile(now: Date) throws {
+        typealias Attributes = TransferAttributes
+        typealias State = Attributes.ContentState
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let id = UUID()
+        let filename = "海边散步 · 第三张照片"
+        let attributes = Attributes(title: "海岸", batchID: UUID())
+        func current(_ fraction: Double?, name: String = filename, bytes: Int64 = 375_000) -> Attributes.Current {
+            .init(id: id, name: name, index: 3, media: .photo,
+                  progress: fraction, received: bytes, stage: tr("正在下载"))
+        }
+
+        var counts = ActivityTotals()
+        counts.include(.complete, received: 2_000_000, kind: .photo)
+        counts.include(.complete, received: 1_000_000, kind: .video)
+        counts.include(.running, progress: 0.375, received: 375_000, kind: .photo)
+        var batch = counts.snapshot(at: now, minutes: 15)
+        batch.current = current(0.375)
+        precondition(batch.percent == 79 && batch.completed == 2 && batch.total == 3)
+        precondition(batch.current?.percent == 37 && batch.current?.received == 375_000)
+        precondition(batch.current?.media == .photo && batch.media == .mixed && batch.received == 3_375_000)
+
+        precondition(batch.mediaSymbol == "photo" && batch.compact == "79%")
+        let picture = Data(repeating: 0, count: State.thumbnailLimit)
+        let card = batch.withThumbnail(picture, attributes: attributes)
+        let wire = try encoder.encode(card)
+        let restored = try decoder.decode(State.self, from: wire)
+        let overhead = try encoder.encode(attributes).count
+        precondition(restored == card && restored.picture == picture && wire.count + overhead <= State.budget)
+        precondition(restored.current?.name == filename && restored.current?.id == id && restored.current?.index == 3)
+        // Replacing a stale image with missing, malformed-size or JSON-expensive
+        // bytes must never leave the last file on the new transfer.
+        for invalid in [nil, Data(), Data(count: State.thumbnailLimit + 1)] {
+            let replaced = card.withThumbnail(invalid, attributes: attributes)
+            precondition(replaced.picture == nil && replaced.current == batch.current)
+        }
+        let expensive = Data(repeating: 0xff, count: State.thumbnailLimit)
+        let bounded = card.withThumbnail(expensive, attributes: attributes)
+        let cost = try encoder.encode(bounded).count + overhead
+        precondition(cost <= State.budget && (bounded.picture == nil || bounded.picture == expensive))
+
+        // Ancillary post metadata must yield to a real file thumbnail.
+        var verbose = batch
+        verbose.overview = .init(platform: "Tide", contents: String(repeating: "图", count: 600))
+        let lean = verbose.withThumbnail(picture, attributes: attributes)
+        precondition(lean.overview == nil && lean.current == batch.current && lean.picture == picture)
+
+        let unknown = current(nil)
+        precondition(unknown.percent == nil && unknown.byteLabel != nil)
+        precondition(current(nil, bytes: -1).byteLabel == nil)
+        var single = ActivityTotals()
+        single.include(.running, received: 375_000)
+        var stream = single.snapshot(at: now, minutes: nil)
+        stream.current = unknown
+        precondition(stream.compact == unknown.byteLabel)
+        let hidden = "https://private.invalid/file?token=private"
+        precondition(current(0.5, name: "海边散步 " + hidden).name == "海边散步")
+        precondition(current(0.5, name: hidden).name == Attributes.Media.photo.label)
+        let emoji = Attributes.short("海🌊", maxBytes: 6)
+        precondition(emoji == "海" && !emoji.contains("�"))
+        for fraction in [Double.nan, .infinity, -.infinity, -1, 0, 1, .greatestFiniteMagnitude] {
+            let value = current(fraction)
+            let encoded = try encoder.encode(value)
+            let roundTrip = try decoder.decode(Attributes.Current.self, from: encoded)
+            precondition(value == roundTrip && (value.percent.map { (0..<100).contains($0) } ?? true))
+        }
+        let messy = current(0.5, name: "月光\r\n影集\u{0} 🤿" + String(repeating: "\u{0300}", count: 8000))
+        precondition(!messy.name.isEmpty && messy.name.utf8.count < 300)
+        precondition(messy.name.rangeOfCharacter(from: .controlCharacters) == nil)
     }
 }

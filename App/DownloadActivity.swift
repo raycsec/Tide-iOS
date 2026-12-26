@@ -11,20 +11,22 @@ extension ActivityTotals {
         }
     }
 
-    static func summarize(_ items: [Transfer]) -> Self {
-        var counts = Self()
-        for item in items {
-            let phase: Phase
-            switch item.phase {
-            case .waiting, .running, .processing: phase = .running
-            case .finished: phase = .complete
-            case .failed: phase = .failed
-            case .paused: phase = .paused
-            case .cancelled: phase = .cancelled
-            }
-            counts.include(phase, progress: item.progress, received: item.receivedBytes ?? 0,
-                           album: item.album, savedToPhotos: item.saved, message: item.message, kind: media(item))
+    mutating func include(_ item: Transfer) {
+        let phase: Phase
+        switch item.phase {
+        case .waiting, .running, .processing: phase = .running
+        case .finished: phase = .complete
+        case .failed: phase = .failed
+        case .paused: phase = .paused
+        case .cancelled: phase = .cancelled
         }
+        include(phase, progress: item.progress, received: item.receivedBytes ?? 0,
+                album: item.album, savedToPhotos: item.saved, message: item.message, kind: Self.media(item))
+    }
+
+    static func summarize(_ items: [Transfer], including removed: Self = Self()) -> Self {
+        var counts = removed
+        for item in items { counts.include(item) }
         return counts
     }
 }
@@ -38,18 +40,34 @@ extension ActivityTotals {
     private var batchID = UUID()
     private var members = Set<UUID>()
     private var pending = Set<UUID>()
+    private var removedTotals = ActivityTotals()
     private var current: Card?
     #if DEBUG && targetEnvironment(simulator)
     var probeCard: Card? { current }
     private(set) var probeFailure = ""
     #endif
+    private let latestRows: (@MainActor (Set<UUID>) -> [Transfer])?
+    private var scheduled: Task<Void, Never>?
+    private var deadline: ContinuousClock.Instant?
+    private var lastSnapshot: ContinuousClock.Instant?
     private var writing: Task<Void, Never>?
+    private var queued: State?
     private var lastState: State?
-    private var lastSent = Date.distantPast
     private var closing = [String: Completion]()
     private var dismissed = false
-    private var media: TransferAttributes.Media?
+    private var requestFailed = false
     private var presentation = ActivityPresentation()
+
+    init(rows: (@MainActor (Set<UUID>) -> [Transfer])? = nil) {
+        latestRows = rows
+    }
+
+    var hasActiveCard: Bool { current.map(usable) ?? false }
+    // A user dismissal, disabled preference or a background-only start must
+    // never be mistaken for a request failure and bring up a second Island.
+    var canUseSystemFallback: Bool {
+        requestFailed && !dismissed && current == nil && !pending.isEmpty && enabled
+    }
 
     private var enabled: Bool {
         Space.defaults.object(forKey: "activity") as? Bool != false &&
@@ -62,33 +80,47 @@ extension ActivityTotals {
 
     /// Joining is synchronous and does not contact ActivityKit before resume().
     func include(_ item: inout Transfer) {
-        let kind = ActivityTotals.media(item)
-        media = media == nil || media == kind ? kind : .mixed
-        presentation.include(item)
         item.liveBatch = batchID
+        presentation.include(item)
         members.insert(item.id)
         pending.insert(item.id)
     }
 
+    /// Keep aggregate progress stable if the user deletes finished downloads
+    /// while a batch is still active. No history row or file is needed.
+    func removed(_ item: Transfer) {
+        guard !item.active, members.remove(item.id) != nil else { return }
+        pending.remove(item.id)
+        removedTotals.include(item)
+    }
+
     func start(_ title: String, intent: Bool = false, post: Post? = nil, submitted: [Transfer] = []) {
-        guard !pending.isEmpty, !dismissed, current == nil,
+        guard !pending.isEmpty, !dismissed, current == nil, !ContinuedDownloads.shared.isManaging,
               intent || UIApplication.shared.applicationState == .active, enabled else { return }
+        // The rows may already contain a synchronous failure or a resumed
+        // transfer's saved bytes. Never start a restored batch at a fake 0%.
+        var items = latestRows?(members) ?? submitted
+        if items.isEmpty { items = [presentation.lead].compactMap { $0 } }
+        for i in items.indices where pending.contains(items[i].id) && !items[i].active {
+            // Retry/resume joins just before the transfer is restarted.
+            items[i].phase = .waiting
+            items[i].message = ""
+        }
+        guard items.contains(where: \.active) else { return }
         // A new batch may start before the checkmark's dwell time expires.
         // Finish the previous Island now, leaving its Lock Screen result intact.
         for ticket in closing.values { ticket.shorten() }
         let text = TransferAttributes.short(title)
         let attributes = TransferAttributes(title: text.isEmpty ? tr("拾流") : text, batchID: batchID)
-        let items = submitted.isEmpty ? [presentation.lead].compactMap { $0 } : submitted
         presentation.configure(post: post)
-        var state = State(progress: 0, detail: tr("正在下载"), total: members.count, ended: false,
-                          result: .running, completed: 0, media: media)
-        state.overview = presentation.describe(items)
-        state = state.withThumbnail(presentation.picture,attributes:attributes)
+        let state = snapshot(items, attributes: attributes)
         do {
             current = try Card.request(attributes: attributes,
                                        content: ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 1800)),
                                        pushType: nil)
+            requestFailed = false
         } catch {
+            requestFailed = true
             DiagnosticLog.record(.operationError,task:presentation.lead?.id,trace:presentation.lead?.traceID,
                 fields:RequestTrace.error(error).merging(["operation":"activity.request",
                     "activity_batch":RequestTrace.short(batchID)]){$1})
@@ -102,105 +134,141 @@ extension ActivityTotals {
             "thumbnail_bytes":String(state.picture?.count ?? 0)
         ])
         lastState = state
-        lastSent = .distantPast
+        lastSnapshot = nil
         if let current {loadCurrent(items, card:current)}
+    }
+
+    private func snapshot(_ items: [Transfer], attributes: TransferAttributes) -> State {
+        var state = ActivityTotals.summarize(items, including: removedTotals).snapshot(at: Date(), minutes: minutes)
+        state.overview = presentation.describe(items)
+        state.current = presentation.select(items)
+        return state.withThumbnail(presentation.picture, attributes: attributes)
     }
 
     private func loadCurrent(_ items: [Transfer], card: Card) {
         let batch = batchID
         presentation.advance(items) { [weak self] bytes in
             guard let self, self.current?.id == card.id, self.batchID == batch,
-                  let state = self.lastState, !state.ended, self.usable(card) else {return}
+                  let state = self.lastState, !state.ended, self.usable(card),
+                  let id = state.current?.id, self.pending.contains(id),
+                  self.presentation.focused == id, ActivityArtwork.enabled else {return}
             self.publish(state.withThumbnail(bytes,attributes:card.attributes),to:card)
         }
     }
 
-    private func publish(_ state:State,to card:Card) {
-        guard state != lastState else {return}
+    /// At most one update in flight and one replaceable successor. A slow
+    /// ActivityKit call cannot build a chain of obsolete snapshots or images.
+    private func publish(_ state: State, to card: Card) {
+        guard state != lastState || card.activityState == .stale else { return }
         lastState = state
-        let prior = writing
-        writing = Task {
-            await prior?.value
-            guard !Task.isCancelled else {return}
-            await card.update(ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow:900)))
+        queued = state
+        guard writing == nil else { return }
+        writing = Task { [weak self] in
+            guard let self else { return }
+            while self.current?.id == card.id, let next = self.queued {
+                self.queued = nil
+                guard self.usable(card) else { break }
+                await card.update(ActivityContent(state: next, staleDate: Date(timeIntervalSinceNow: 900)))
+            }
+            if self.current?.id == card.id { self.writing = nil }
         }
     }
 
     func coverPreferenceChanged(rows:[Transfer]) {
         presentation.preferenceChanged()
+        if !ActivityArtwork.enabled {
+            for ticket in closing.values { ticket.removeArtwork() }
+        }
         if current != nil { refresh(rows) }
     }
 
     func changed(_ item: Transfer, rows: [Transfer]) {
         guard members.contains(item.id) else { return }
         if item.active { pending.insert(item.id) } else { pending.remove(item.id) }
-        if !item.active, presentation.focused == item.id {
-            // Invalidate the prior picture even during progress throttling.
-            presentation.cancel()
-            if !pending.isEmpty, let current {
-                loadCurrent(rows.filter { pending.contains($0.id) && $0.active },card:current)
-            }
+        guard !pending.isEmpty else { refresh(rows); return }
+        guard current != nil else { return }
+        let switching = !item.active && presentation.focused == item.id
+        if switching { presentation.cancel() }
+        // Bound work even if a gallery finishes in a burst. Read rows only
+        // when the timer fires: retaining the published array on every tick
+        // would force a full copy on each URLSession progress callback.
+        guard latestRows != nil, let lastSnapshot else { refresh(rows); return }
+        let due = lastSnapshot.advanced(by: switching ? .milliseconds(200) : .seconds(1))
+        if due <= .now { refresh(rows); return }
+        if let deadline, deadline <= due { return }
+        scheduled?.cancel()
+        deadline = due
+        scheduled = Task { [weak self] in
+            do { try await Task.sleep(until: due, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.scheduled = nil
+            self.refresh()
         }
-        // A flood of completions should not publish hundreds of Live Activity
-        // updates. The final row always bypasses throttling.
-        guard pending.isEmpty || (current != nil && Date().timeIntervalSince(lastSent) >= 1.2) else { return }
-        refresh(rows)
     }
 
-    func refresh(_ rows: [Transfer]) {
+    private func cancelRefresh() {
+        scheduled?.cancel()
+        scheduled = nil
+        deadline = nil
+    }
+
+    func refresh(_ rows: [Transfer] = []) {
+        cancelRefresh()
         guard let card = current, usable(card) else {
-            if current != nil { dismissed = true; current = nil }
+            if current != nil { detach(); dismissed = true }
             if pending.isEmpty { reset() }
             return
         }
-        let items = rows.filter { members.contains($0.id) }
+        let items = latestRows?(members) ?? rows.filter { members.contains($0.id) }
         guard !items.isEmpty else {
+            finish(card, state: nil, after: writing, animate: false)
             reset()
-            Task { await card.end(nil, dismissalPolicy: .immediate) }
             return
         }
-        let now = Date()
-        var state = ActivityTotals.summarize(items).snapshot(at: now, minutes: minutes)
-        state.overview = presentation.describe(items)
-        lastSent = now
+        lastSnapshot = .now
+        let state = snapshot(items, attributes: card.attributes)
         if state.ended {
             // Retained results include outright failures, even before 1%.
-            // Keep the displayed frame if decoding the original cover times out.
-            state = state.withThumbnail(presentation.picture, attributes:card.attributes)
+            // Keep the displayed frame if decoding the local file times out.
             let artwork = state.phase.retain ? presentation.finalPicture(items) : nil
             finish(card, state: state, after: writing, animate: true, artwork:artwork)
             reset()
         } else {
+            publish(state, to: card)
             loadCurrent(items, card:card)
-            publish(state.withThumbnail(presentation.picture, attributes:card.attributes),to:card)
         }
     }
 
-    private func reset() {
+    private func detach() {
+        cancelRefresh()
         presentation.cancel()
-        presentation = ActivityPresentation()
         current = nil
+        queued = nil
         writing = nil
         lastState = nil
-        lastSent = .distantPast
+        lastSnapshot = nil
+        requestFailed = false
+    }
+
+    private func reset() {
+        detach()
+        presentation = ActivityPresentation()
         batchID = UUID()
-        media = nil
         members.removeAll()
         pending.removeAll()
+        removedTotals = ActivityTotals()
         dismissed = false
     }
 
     func preferenceChanged(_ show: Bool, rows: [Transfer]) {
         guard show else {
-            writing?.cancel()
             ActivityArtwork.purge()
-            let card = current
-            reset()
             for ticket in closing.values { ticket.discard() }
-            for old in Card.activities where closing[old.id] == nil && old.id != card?.id {
-                Task { await old.end(nil, dismissalPolicy: .immediate) }
+            if let current { finish(current, state: nil, after: writing, animate: false) }
+            reset()
+            for old in Card.activities where closing[old.id] == nil {
+                finish(old, state: nil, after: nil, animate: false)
             }
-            if let card { Task { await card.end(nil, dismissalPolicy: .immediate) } }
             return
         }
         restore(rows)
@@ -211,41 +279,62 @@ extension ActivityTotals {
     func restore(_ rows: [Transfer]) {
         guard enabled else { preferenceChanged(false, rows: rows); return }
         let active = rows.filter(\.active)
-        if let card = current, !usable(card) { current = nil; dismissed = true }
+        let systemManaged = ContinuedDownloads.shared.isManaging
+        if let card = current, !usable(card) { detach(); dismissed = true }
+        if dismissed && !active.contains(where: { members.contains($0.id) }) { reset() }
+        if systemManaged, let current {
+            finish(current, state: nil, after: writing, animate: false)
+            detach()
+        }
         for card in Card.activities where card.id != current?.id && closing[card.id] == nil && usable(card) {
             let state = card.content.state
             if state.ended {
                 finish(card, state: state, after: nil, animate: false)
                 continue
             }
-            let restored = card.attributes.batchID.map { id in rows.filter { $0.liveBatch == id } } ?? active
+            var restored = card.attributes.batchID.map { id in rows.filter { $0.liveBatch == id } } ?? active
+            if restored.isEmpty, let id = state.current?.id,
+               active.contains(where: { $0.id == id && $0.liveBatch == nil }) {
+                // A share extension from an older version didn't store batch IDs.
+                restored = active
+            }
             if !restored.isEmpty, !restored.contains(where: \.active) {
                 let recovered = ActivityPresentation()
-                if let lead = restored.last {recovered.include(lead)}
+                for row in restored.reversed() { recovered.include(row) }
                 recovered.configure(post:nil,restored:state)
                 var final = ActivityTotals.summarize(restored).snapshot(at: Date(), minutes: minutes)
                 final.overview = state.overview ?? recovered.describe(restored)
+                final.current = recovered.select(restored)
                 final = final.withThumbnail(recovered.picture,attributes:card.attributes)
                 let art = final.phase.retain ? recovered.finalPicture(restored) : nil
-                finish(card, state: final, after: nil, animate: true, artwork:art)
-            } else if current == nil, !restored.isEmpty, !dismissed {
+                finish(card, state: final, after: nil, animate: !systemManaged, artwork:art)
+            } else if current == nil, !restored.isEmpty, !dismissed, !systemManaged {
                 current = card
+                requestFailed = false
                 batchID = card.attributes.batchID ?? batchID
                 members.formUnion(restored.map(\.id))
-                if let lead = restored.last {presentation.include(lead)}
+                for row in restored.reversed() { presentation.include(row) }
                 presentation.configure(post:nil,restored:state)
                 lastState = state
             } else {
-                Task { await card.end(nil, dismissalPolicy: .immediate) }
+                finish(card, state: nil, after: nil, animate: false)
             }
         }
         pending = Set(active.map(\.id))
+        if current == nil, members.isEmpty, let id = active.first?.liveBatch {
+            batchID = id
+            for row in rows.reversed() where row.liveBatch == id {
+                members.insert(row.id)
+                presentation.include(row)
+            }
+        }
         members.formUnion(pending)
-        if let first = active.first { presentation.include(first);start(first.title,submitted:active) }
+        for row in active.reversed() { presentation.include(row) }
+        if let first = active.first { start(first.title, submitted: active) }
         refresh(rows)
     }
 
-    private func finish(_ card: Card, state: State, after prior: Task<Void, Never>?, animate: Bool,
+    private func finish(_ card: Card, state: State?, after prior: Task<Void, Never>?, animate: Bool,
                         artwork:Task<Data?,Never>? = nil) {
         guard closing[card.id] == nil else { return }
         let ticket = Completion()
@@ -262,11 +351,13 @@ extension ActivityTotals {
         private var wait: Task<Void, Never>?
         private var shortened = false
         private var discarded = false
+        private var hideArtwork = false
         private var finalImage: Data?
         private var imageReady = false
 
         func shorten() { shortened = true; wait?.cancel() }
         func discard() { discarded = true; shorten() }
+        func removeArtwork() { hideArtwork = true; shorten() }
         private func release() {
             guard assertion != .invalid else { return }
             let id = assertion
@@ -274,7 +365,7 @@ extension ActivityTotals {
             UIApplication.shared.endBackgroundTask(id)
         }
 
-        func run(_ card: Card, state: State, after prior: Task<Void, Never>?, animate: Bool,
+        func run(_ card: Card, state: State?, after prior: Task<Void, Never>?, animate: Bool,
                  artwork:Task<Data?,Never>?, done: @escaping @MainActor () -> Void) {
             // Only protect delivery of this last ActivityKit update and end.
             // The download itself is already complete and unblocked.
@@ -287,27 +378,34 @@ extension ActivityTotals {
             Task { @MainActor in
                 defer { release(); done() }
                 await prior?.value
+                guard let state, !discarded else {
+                    artwork?.cancel()
+                    await card.end(nil, dismissalPolicy: .immediate)
+                    return
+                }
                 // A slow local movie decoder must not hold the island open.
-                // Never make file delivery depend on the result of this task.
-                if let artwork, !discarded {
+                // One cancellable deadline, with no polling while decoding.
+                if let artwork, !shortened, ActivityArtwork.enabled {
+                    let timeout = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(700)) }
+                    wait = timeout
                     let watch = Task { @MainActor [weak self] in
                         let data = await artwork.value
                         guard let self, !Task.isCancelled else {return}
                         finalImage = data
                         imageReady = true
+                        timeout.cancel()
                     }
-                    for _ in 0..<20 {
-                        if imageReady || discarded {break}
-                        try? await Task.sleep(for:.milliseconds(35))
-                    }
+                    await timeout.value
+                    wait = nil
                     watch.cancel()
-                    if !imageReady {artwork.cancel()}
                 }
-                let bytes = ActivityArtwork.enabled ? (finalImage ?? state.picture) : nil
-                let final = state.withThumbnail(bytes, attributes:card.attributes)
+                if !imageReady { artwork?.cancel() }
+                let bytes = ActivityArtwork.enabled && !hideArtwork ? (finalImage ?? state.picture) : nil
+                var final = state.withThumbnail(bytes, attributes:card.attributes)
                 let outcome:String
                 if discarded {outcome = "discarded"}
-                else if !ActivityArtwork.enabled {outcome = "disabled"}
+                else if !ActivityArtwork.enabled || hideArtwork {outcome = "disabled"}
+                else if shortened && !imageReady {outcome = "shortened"}
                 else if bytes != nil && final.picture == nil {outcome = "payload-limit"}
                 else if artwork != nil && !imageReady {outcome = "timeout"}
                 else {outcome = final.picture == nil ? "unavailable" : "ready"}
@@ -316,9 +414,8 @@ extension ActivityTotals {
                     "activity_batch":card.attributes.batchID.map {RequestTrace.short($0)} ?? "legacy",
                     "thumbnail_bytes":String(final.picture?.count ?? 0)
                 ])
-                let content = ActivityContent(state: final, staleDate: nil)
-                if animate && !discarded && card.activityState != .dismissed {
-                    await card.update(content)
+                if animate && !shortened && card.activityState != .dismissed {
+                    await card.update(ActivityContent(state: final, staleDate: nil))
                     if !shortened && (assertion != .invalid || UIApplication.shared.applicationState == .active) {
                         let delay = Task<Void, Never> { try? await Task.sleep(for: ActivityTiming.island) }
                         wait = delay
@@ -330,6 +427,8 @@ extension ActivityTotals {
                 if !discarded, let until = state.removeAt, until > Date() {
                     policy = .after(until)
                 } else { policy = .immediate }
+                if hideArtwork || !ActivityArtwork.enabled { final.picture = nil }
+                let content = ActivityContent(state: final, staleDate: nil)
                 await card.end(discarded ? nil : content, dismissalPolicy: policy)
             }
         }

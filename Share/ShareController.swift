@@ -39,9 +39,7 @@ struct ShareRoot:View {
                     .background(TideBackground()).interactiveDismissDisabled()
                     .task(id:request.items.first?.id){await send(request)}
             } else if !localIDs.isEmpty {
-                let wanted=Set(localIDs)
-                let records=Dictionary(uniqueKeysWithValues:center.rows.filter{wanted.contains($0.id)}.map{($0.id,$0)})
-                SharePanel(items:localIDs.compactMap{records[$0]},center:center,close:done)
+                SharePanel(items:localIDs.compactMap{center.transfer($0)},center:center,close:done)
             } else if let batch {
                 BatchReview(session:batch,center:center,close:done,onSubmit:submitted)
             } else if let p=post {
@@ -82,22 +80,16 @@ struct ShareRoot:View {
         guard !sending else{return}
         sending=true
         defer{sending=false}
-        if Space.shared==nil {
-            // No shared container means this process cannot create a background
-            // URLSession. The app can accept the same selection from a local alert.
-            do {
-                try await ShareDelivery(title:request.title,plans:request.items).notify()
-                RequestTrace.action("share.handoff.notification",values:["count":String(request.items.count)])
-                done()
-                return
-            } catch {
-                guard !Task.isCancelled else{return}
-                RequestTrace.action("share.handoff.local",values:["count":String(request.items.count)])
-            }
-        }
+        guard localIDs.isEmpty else{submission=nil;return}
         let ids=center.enqueuePrepared(request.items,title:request.title,coverPost:request.cover)
         localIDs=ids
-        guard Space.shared != nil else{submission=nil;return}
+        // No App Group means the extension must keep ownership. Do not send a
+        // start alert, or copy private media URLs into a notification payload.
+        guard Space.shared != nil else{
+            RequestTrace.action("share.handoff.local",values:["count":String(ids.count)])
+            submission=nil
+            return
+        }
         // Manifest reads and local assembly are not background URLSession
         // tasks. Wait only for registration / work already claimed here.
         let wanted=Set(ids)
@@ -105,8 +97,12 @@ struct ShareRoot:View {
         while !Task.isCancelled {
             let channel=center.session(Space.shareID)
             let registered=await channel.allTasks
-            let current=center.rows.filter{wanted.contains($0.id)}
+            guard !Task.isCancelled else{return}
+            let current=center.transfers(matching:wanted)
+            guard let first=current.first,current.count==wanted.count else{submission=nil;return}
             if !current.contains(where:\.active) {
+                await center.notices.waitForResult(of:first)
+                guard !Task.isCancelled else{return}
                 if current.allSatisfy({$0.phase == .finished && (!$0.album || $0.saved)}) {done()}
                 else {submission=nil}
                 return
@@ -115,13 +111,13 @@ struct ShareRoot:View {
                 center.streamLoaders[t.id] != nil || center.processing.contains(t.id) ||
                 center.joining.contains(t.id) || center.pendingValidation[t.generation] != nil
             }
-            if !local && registered.contains(where:{task in
-                current.contains(where:{task.taskDescription?.hasPrefix($0.generation.uuidString)==true})
-            }) {
+            // One fast registration cannot prove the rest of a batch is safe
+            // to leave. Check every active generation in a single inventory.
+            let held=Set(registered.lazy.filter{$0.state == .running}.compactMap{
+                TransferRecovery.tag(for:$0,among:current).map{String($0.prefix(36))}
+            })
+            if !local && current.allSatisfy({!$0.active || held.contains($0.generation.uuidString)}) {
                 RequestTrace.action("share.handoff.background",values:["count":String(ids.count)])
-                if Space.defaults.object(forKey:"activity") as? Bool != false {
-                    try? await ShareDelivery(title:"",plans:[]).notify()
-                }
                 done()
                 return
             }

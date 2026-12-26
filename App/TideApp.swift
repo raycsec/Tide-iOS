@@ -41,7 +41,9 @@ struct TideApp:App {
     var body:some Scene {
         WindowGroup {
             #if DEBUG && targetEnvironment(simulator)
-            if ProcessInfo.processInfo.arguments.contains(where:{["-ShareProbe","-ShareBatchProbe"].contains($0)}) {
+            if ProcessInfo.processInfo.arguments.contains("-IslandSystemProbe") {
+                IslandSystemProbe()
+            } else if ProcessInfo.processInfo.arguments.contains(where:{["-ShareProbe","-ShareBatchProbe"].contains($0)}) {
                 ShareProbe()
             } else {appContent}
             #else
@@ -76,8 +78,6 @@ extension View {
 }
 struct Root:View {
     private let center=Transfers.shared
-    @State private var badgeCount=0
-    @State private var completedIDs=[UUID]()
     @ObservedObject private var incoming=Incoming.shared
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var textSize
@@ -111,9 +111,9 @@ struct Root:View {
         TabView(selection:$tab) {
             Tab("提取",systemImage:"link",value:0){home.tabRoot(selected==nil && review==nil)}
             Tab("下载",systemImage:"arrow.down.circle",value:1){QueueView(center:center,windowWidth:windowWidth)}
-                .badge(badgeCount)
+                .badge(center.events.summary.activeCount)
             Tab("历史",systemImage:"clock",value:2){
-                Timeline(records:$history,finished:completedIDs,center:center){
+                Timeline(records:$history,center:center){
                     history=HistoryItem.load();tab=1
                 }
             }
@@ -122,8 +122,6 @@ struct Root:View {
         .tabViewStyle(.sidebarAdaptable)
         .onGeometryChange(for:CGFloat.self){$0.size.width} action:{width in windowWidth=width}
         .disabled(!permissionsReady)
-        .onReceive(center.$rows.map{$0.filter(\.active).count}.removeDuplicates()){badgeCount=$0}
-        .onReceive(center.$rows.map{$0.filter{$0.phase == .finished}.map(\.id)}.removeDuplicates()){completedIDs=$0}
         .sheet(item:$selected,onDismiss:{history=HistoryItem.load()}){post in
             NavigationStack {
                 Detail(post:post,center:center,input:selectedInput){ _ in selected=nil;tab=1 }

@@ -1,162 +1,250 @@
 import Foundation
-import UIKit
 
-/// One presentation per ActivityKit batch. Keep a separate copy of the
-/// parsed cover so finishing a subset never leaves the last download on screen.
+/// The active picture belongs to exactly one transfer. The parsed cover
+/// lives separately and is considered only when publishing the result.
 @MainActor final class ActivityPresentation {
     typealias Overview = TransferAttributes.Overview
+    typealias Current = TransferAttributes.Current
     private(set) var lead: Transfer?
+    private(set) var focused: UUID?
+    private(set) var picture: Data?
+    private var ordinals = [UUID: Int]()
     private var parsed: Resource?
     private var overview: Overview?
     private var pinned: Task<Data?, Never>?
     private var loading: Task<Void, Never>?
     private var revision = UUID()
-    private(set) var focused: UUID?
-    private var lastPicture = Date.distantPast
-    private var attemptedLocal = false
-    private(set) var picture: Data?
+    private var attempted: Lookup?
 
     func include(_ row: Transfer) {
         if lead == nil { lead = row }
+        if ordinals[row.id] == nil { ordinals[row.id] = ordinals.count + 1 }
     }
 
     func configure(post: Post?, restored: TransferAttributes.ContentState? = nil) {
-        if let post, let row = lead, row.traceID == post.id || row.source == post.source {
+        if let post, let row = lead, row.site == post.site,
+           row.traceID == post.id || row.source == post.source {
             let live = post.images.lazy.filter { $0.kind == .live || !$0.motion.isEmpty }.count
-            let summary = MediaText.summary(photos: post.images.count-live, live: live,
+            let summary = MediaText.summary(photos: post.images.count - live, live: live,
                                             videos: post.clipGroups.count, text: !post.text.isEmpty)
             overview = Overview(platform: post.site.label, contents: summary)
             parsed = post.images.first ?? post.videos.first
         } else if let restored {
             overview = restored.overview
-            if ActivityArtwork.enabled {picture = restored.picture}
         }
-        // On the normal card → download path warm bytes can go straight into
-        // the first Activity.request, without flashing an icon before update.
-        if picture == nil, let lead {picture = ActivityArtwork.cached(lead.asset.id)}
-        if picture != nil {lastPicture = Date()}
+        // An old widget can carry pixels with no transfer ID. Never restore
+        // those into a new active row, even if the title or post matches.
+        if let id = restored?.current?.id, ordinals[id] != nil {
+            cancel()
+            focused = id
+            if ActivityArtwork.enabled, let image = restored?.picture,
+               !image.isEmpty, image.count <= TransferAttributes.ContentState.thumbnailLimit {
+                picture = image
+            }
+        } else if let lead {
+            use(lead)
+        }
         pin()
     }
 
     private func pin() {
-        guard pinned == nil, ActivityArtwork.enabled, let row = lead else {return}
+        guard pinned == nil, ActivityArtwork.enabled, let row = lead else { return }
         let cover = parsed
         pinned = Task.detached(priority: .utility) {
-            await ActivityArtwork.original(row,parsed:cover)
+            await ActivityArtwork.original(row, parsed: cover)
         }
     }
 
-    func describe(_ items:[Transfer]) -> Overview? {
-        guard let first = items.first else {return overview}
-        let works = Set(items.map { $0.traceID?.uuidString ?? $0.source?.absoluteString ?? $0.title })
-        if works.count == 1, let overview, overview.groupTitle == nil,
-           let lead, lead.traceID == first.traceID || lead.source == first.source {return overview}
-        let oneSite = items.allSatisfy { $0.site == first.site }
-        let clips = items.lazy.filter { $0.asset.kind == .video }.count
-        let live = items.lazy.filter { $0.asset.kind == .live }.count
-        let summary = MediaText.summary(photos:items.count-clips-live,live:live,videos:clips)
+    private enum Work: Hashable {
+        case trace(UUID), source(URL), title(String)
+        init(_ item: Transfer) {
+            if let id = item.traceID { self = .trace(id) }
+            else if let url = item.source { self = .source(url) }
+            else { self = .title(item.title) }
+        }
+    }
+
+    func describe(_ items: [Transfer]) -> Overview? {
+        guard let first = items.first else { return overview }
+        let work = Work(first)
+        var others = Set<Work>()
+        var clips = 0, live = 0, oneSite = true
+        for row in items {
+            let key = Work(row)
+            if key != work { others.insert(key) }
+            if row.site != first.site { oneSite = false }
+            if row.asset.kind == .video { clips += 1 }
+            if row.asset.kind == .live { live += 1 }
+        }
+        if others.isEmpty, oneSite, let overview, overview.groupTitle == nil,
+           let lead, Work(lead) == work { return overview }
+        let summary = MediaText.summary(photos: items.count - clips - live, live: live, videos: clips)
         return Overview(platform: oneSite ? first.site.label : tr("多平台"), contents: summary,
-                        groupTitle: works.count > 1 ? fmt("%ld 个作品", works.count) : nil)
+                        groupTitle: others.isEmpty ? nil : fmt("%ld 个作品", others.count + 1))
     }
 
-    /// Stay on the current transfer while it is moving. Prefer a row with
-    /// bytes to a waiting one. Break ties by original submission order.
-    static func focus(_ items:[Transfer], current: UUID?, first: UUID?) -> Transfer? {
-        let active = items.filter(\.active)
-        func moving(_ row: Transfer) -> Bool {
-            (row.receivedBytes ?? 0)>0 || row.progress>0 || row.phase == .processing
+    /// Prefer actual traffic to queued rows, even when an earlier row still
+    /// holds partial bytes from before a suspension. Within the same class,
+    /// keep the current transfer stable as concurrent callbacks interleave.
+    static func focus(_ items: [Transfer], current: UUID?, first: UUID?) -> Transfer? {
+        let stale = Date(timeIntervalSinceNow: -8)
+        var best: Transfer?
+        var score = (-1, -1)
+        for row in items {
+            let rank: Int
+            switch row.phase {
+            case .running:
+                if (row.receivedBytes ?? 0) > 0 || (row.progress.isFinite && row.progress > 0) {
+                    rank = (row.lastProgressAt ?? .distantFuture) >= stale ? 5 : 3
+                } else { rank = 2 }
+            case .processing: rank = 4
+            case .waiting: rank = 1
+            case .paused, .finished, .failed, .cancelled: continue
+            }
+            if rank == 5, row.id == current { return row }
+            let candidate = (rank, row.id == current ? 2 : row.id == first ? 1 : 0)
+            // Rows are newest first. On a tie, the original submission wins.
+            if candidate >= score { score = candidate; best = row }
         }
-        let inFlight = active.filter(moving)
-        let options = inFlight.isEmpty ? active : inFlight
-        return options.first { $0.id == current } ?? options.first { $0.id == first } ?? options.last
+        return best
     }
 
-    func advance(_ items:[Transfer], update: @escaping @MainActor (Data?)->Void) {
-        guard ActivityArtwork.enabled,
-              let row = Self.focus(items,current:focused,first:lead?.id) else {return}
-        let hasFile = row.phase == .processing || row.isSecond
-        guard row.id != focused || (hasFile && !attemptedLocal) else {return}
+    /// Set ownership synchronously, before building either the content state
+    /// or a thumbnail request. Focus is independent of the image preference.
+    func select(_ items: [Transfer]) -> Current? {
+        guard let row = Self.focus(items, current: focused, first: lead?.id) else {
+            if let focused, !items.contains(where: { $0.id == focused }) { cancel() }
+            return nil
+        }
+        use(row)
+        if ordinals[row.id] == nil {
+            for item in items.reversed() { include(item) }
+        }
+        // DownloadActivity retains totals for deleted siblings. Their original
+        // positions still count toward this batch's progress and item number.
+        let index = ordinals[row.id] ?? 1
+        let known = row.phase == .processing || (!row.lengthUnknown && row.progress > 0)
+        return Current(id: row.id, name: row.title, index: index, media: ActivityTotals.media(row),
+                       progress: known ? row.progress : nil, received: row.receivedBytes,
+                       stage: Self.stage(row))
+    }
+
+    private static func stage(_ row: Transfer) -> String {
+        // Do not send diagnostics, URLs, or the task's free-form message.
+        if row.phase == .waiting { return tr("正在排队") }
+        if row.phase == .processing {
+            if row.plan != nil { return tr("校验分段") }
+            if row.asset.kind == .live { return tr("合成实况") }
+            if row.dual { return tr("合并音视频") }
+            return tr("保存中")
+        }
+        if row.isSecond { return row.asset.kind == .live ? tr("实况视频") : tr("音轨") }
+        if (row.receivedBytes ?? 0) == 0 && row.progress <= 0 {
+            return row.attempt > 0 ? fmt("重试 %ld", row.attempt) : tr("正在连接")
+        }
+        return tr("正在下载")
+    }
+
+    private func use(_ row: Transfer) {
+        if focused != row.id {
+            cancel()
+            focused = row.id
+        }
+        if !ActivityArtwork.enabled { picture = nil }
+        else if picture == nil { picture = ActivityArtwork.cached(row.asset.id) }
+    }
+
+    // Recheck only when a new local source becomes readable. Progress ticks
+    // must never repeatedly run an image decoder or restart a poster fetch.
+    private enum Lookup {
+        case initial, firstPiece, secondary, processingSegments, processing
+        init(_ row: Transfer) {
+            if row.phase == .processing { self = row.plan == nil ? .processing : .processingSegments }
+            else if row.isSecond { self = .secondary }
+            else if row.plan?.pieces.first?.done == true { self = .firstPiece }
+            else { self = .initial }
+        }
+    }
+
+    func advance(_ items: [Transfer], update: @escaping @MainActor (Data?) -> Void) {
+        guard ActivityArtwork.enabled else { return }
+        // Do not recompute a time-sensitive ranking after the labels have
+        // been captured. The callback must target the exact same transfer.
+        guard let row = items.first(where: { $0.id == focused && $0.active })
+                ?? Self.focus(items, current: focused, first: lead?.id) else { return }
+        if row.id != focused { use(row) }
+        let source = Lookup(row)
+        guard picture == nil, attempted != source else { return }
+        let initial = attempted == nil
+        attempted = source
         loading?.cancel()
         let token = UUID()
         revision = token
-        focused = row.id
-        attemptedLocal = hasFile
-        let delay = 1.2 - Date().timeIntervalSince(lastPicture)
-        let cover = lead?.traceID == row.traceID && lead?.source == row.source ? parsed : nil
         loading = Task { [weak self] in
-            if delay > 0 {try? await Task.sleep(for:.seconds(min(1.2,delay)))}
-            guard !Task.isCancelled, self?.revision == token else {return}
+            guard !Task.isCancelled, self?.revision == token else { return }
             let started = RequestTrace.now
             var origin = "preview"
-            var data = await ActivityArtwork.read(row.asset,site:row.site,local:row)
-            if data == nil, !Task.isCancelled {
-                // A gallery thumbnail can finish slightly after the transfer
-                // begins. Give it time to join the cache before falling back.
-                try? await Task.sleep(for:.milliseconds(450))
-                guard !Task.isCancelled, self?.revision == token else {return}
-                data = await ActivityArtwork.read(row.asset,site:row.site,local:row)
+            var data = await ActivityArtwork.read(row.asset, site: row.site, local: row)
+            if data == nil, !Task.isCancelled, source == .initial {
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled, self?.revision == token else { return }
+                data = await ActivityArtwork.read(row.asset, site: row.site, local: row)
             }
-            if data == nil, !Task.isCancelled {
+            if data == nil, initial, !Task.isCancelled {
                 origin = "local-library"
-                data = await ActivityArtwork.archived(row.asset,site:row.site,source:row.source)
+                data = await ActivityArtwork.archived(row.asset, site: row.site, source: row.source)
             }
-            if data == nil, !Task.isCancelled {
+            if data == nil, initial, !Task.isCancelled {
                 origin = "poster"
-                data = await ActivityArtwork.poster(row.asset,site:row.site)
+                data = await ActivityArtwork.poster(row.asset, site: row.site)
             }
-            // A video may have no separate poster. A cover is only valid for
-            // the same work, never for another post in a batch.
-            if data == nil, !Task.isCancelled, let cover, cover.id != row.asset.id {
-                origin = "post-cover"
-                data = await ActivityArtwork.read(cover,site:row.site)
-            }
-            guard let self, !Task.isCancelled, self.revision == token, ActivityArtwork.enabled else {return}
-            // One entry per lookup, never per progress tick. No URLs or pixels.
-            DiagnosticLog.record(.lookup,task:row.id,elapsedMS:RequestTrace.elapsed(started),trace:row.traceID,fields:[
-                "stage":"activity.thumbnail","result":data == nil ? "unavailable" : origin,
-                "activity_batch":row.liveBatch.map {RequestTrace.short($0)} ?? "legacy",
-                "thumbnail_bytes":String(data?.count ?? 0),"kind":row.asset.kind.rawValue
+            guard let self, !Task.isCancelled, revision == token, focused == row.id,
+                  ActivityArtwork.enabled else { return }
+            DiagnosticLog.record(.lookup, task: row.id, elapsedMS: RequestTrace.elapsed(started), trace: row.traceID, fields: [
+                "stage": "activity.thumbnail", "result": data == nil ? "unavailable" : origin,
+                "activity_batch": row.liveBatch.map { RequestTrace.short($0) } ?? "legacy",
+                "thumbnail_bytes": String(data?.count ?? 0), "kind": row.asset.kind.rawValue
             ])
-            guard data != self.picture else {return}
-            self.picture = data
-            self.lastPicture = Date()
+            guard let data, picture == nil else { return }
+            picture = data
             update(data)
         }
     }
 
-    func finalPicture(_ rows:[Transfer]) -> Task<Data?, Never>? {
-        guard ActivityArtwork.enabled else {return nil}
-        let saved = pinned, resource = parsed, original = lead?.id
-        let local = rows.first { $0.asset.id == resource?.id && $0.phase == .finished }
-            ?? rows.first { $0.id == original && $0.phase == .finished }
-            ?? rows.last { $0.phase == .finished } ?? lead
-        let prior = picture
-        return Task.detached(priority:.utility) {
-            if let cover = await saved?.value {return cover}
-            guard let local, !Task.isCancelled else {return prior}
-            if let resource, let hit = await ActivityArtwork.read(resource,site:local.site) {return hit}
-            if let hit = await ActivityArtwork.read(local.asset,site:local.site,local:local) {return hit}
-            // If the selected item failed before even its first byte, an
-            // independent pre-existing poster can still be shown.
-            if prior == nil, !Task.isCancelled {
-                return await ActivityArtwork.poster(resource ?? local.asset,site:local.site)
+    func finalPicture(_ rows: [Transfer]) -> Task<Data?, Never>? {
+        guard ActivityArtwork.enabled else { return nil }
+        let original = rows.first { $0.id == lead?.id }
+        let saved = original == nil ? nil : pinned
+        let cover = original == nil ? nil : parsed
+        let selection = rows.first { $0.id == focused }
+        let prior = selection == nil ? nil : picture
+        let local = selection ?? rows.last { $0.phase == .finished } ?? original
+        return Task.detached(priority: .utility) {
+            if let image = await saved?.value { return image }
+            guard !Task.isCancelled, ActivityArtwork.enabled else { return nil }
+            if let original, let cover, let hit = await ActivityArtwork.read(cover, site: original.site) {
+                return hit
             }
-            return prior
+            if let prior { return prior }
+            guard let local, !Task.isCancelled else { return nil }
+            if let hit = await ActivityArtwork.read(local.asset, site: local.site, local: local) { return hit }
+            return await ActivityArtwork.poster(local.asset, site: local.site)
         }
     }
 
     func cancel() {
         focused = nil
+        picture = nil
+        attempted = nil
         revision = UUID()
         loading?.cancel()
         loading = nil
     }
+
     func preferenceChanged() {
         cancel()
-        focused = nil
-        picture = nil
         pinned?.cancel()
         pinned = nil
-        if ActivityArtwork.enabled {pin()} else {ActivityArtwork.purge()}
+        if ActivityArtwork.enabled { pin() } else { ActivityArtwork.purge() }
     }
 }

@@ -100,7 +100,15 @@ struct Transfer:Identifiable,Codable {
 @MainActor
 final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownloadDelegate {
     static let shared=Transfers()
-    @Published private(set) var rows:[Transfer]=[]
+    let objectWillChange = ObservableObjectPublisher()
+    let events = TransferEvents()
+    let notices = DownloadNotifications()
+    private var store = TransferStore()
+    var rows: [Transfer] { store.rows }
+    var activeCount: Int { store.activeCount }
+    func transfer(_ id: UUID) -> Transfer? { store.transfer(id) }
+    func transfers(matching ids: Set<UUID>) -> [Transfer] { store.transfers(matching: ids) }
+    func callbackTransfer(generation: UUID) -> Transfer? { store.callback(generation: generation) }
     var previewSnapshot:Task<PreviewDownloads,Never>?
     let requestTraces=NSMapTable<URLSessionTask,TransferTrace>(keyOptions:[.weakMemory,.objectPointerPersonality],valueOptions:.strongMemory)
     var sessions:[String:URLSession]=[:]
@@ -117,11 +125,13 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     var sessionResets=Set<String>()
     var lanes:Int {min(8,max(1,Space.defaults.object(forKey:"lanes") as? Int ?? 4))}
     #if MAIN_APP
-    let liveDownloads=DownloadActivity()
+    private(set) lazy var liveDownloads = DownloadActivity(rows: { [weak self] ids in self?.transfers(matching:ids) ?? [] })
     #endif
     private override init(){
         super.init()
-        rows=Transfer.readAll()
+        store=TransferStore(Transfer.readAll())
+        events.summary.update(.reset,activeCount:store.activeCount)
+        notices.restore(from:self)
     }
     func session(_ name:String)->URLSession {
         if let s=sessions[name]{return s}
@@ -164,7 +174,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
             let running=Set(tasks.filter{$0.state == .running}.map(\.taskIdentifier))
             Task { @MainActor in
                 guard let self,self.sessions[Space.own]===channel else{return}
-                for item in self.rows where ids.contains(item.id) && item.active {
+                for item in self.transfers(matching:ids) where item.active {
                     let known=Set(item.taskIDs?.map{$0.value} ?? [])
                     let present=known.intersection(running)
                     let companion=item.companion.map{running.contains($0.taskID)} ?? false
@@ -190,7 +200,10 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         let own=Dictionary(uniqueKeysWithValues:rows.filter{$0.session==Space.own && $0.active}.map{($0.id,$0)})
         let ids=Set(disk.map(\.id))
         previewSnapshot=nil
-        rows=disk.map{own[$0.id] ?? $0}+own.values.filter{!ids.contains($0.id)}
+        objectWillChange.send()
+        store=TransferStore(disk.map{own[$0.id] ?? $0}+own.values.filter{!ids.contains($0.id)})
+        notices.restore(from:self)
+        events.send(.reset,activeCount:store.activeCount)
         for name in Set(rows.filter{$0.canResume && $0.plan==nil && ($0.session==Space.own || callbacks[$0.session] != nil)}.map(\.session)) {
             suspendPausedTasks(in:name)
         }
@@ -210,8 +223,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         #endif
     }
     func put(_ t:Transfer,persist:Bool=true,progressOrigin:String="state_update"){
-        if let i=rows.firstIndex(where:{$0.id==t.id}) {
-            let previous=rows[i]
+        if let previous=transfer(t.id) {
             if previous.phase == .finished || t.phase == .finished {previewSnapshot=nil}
             // Covers tiny files delivered directly to didFinishDownloadingTo.
             // lastProgressAt survives a retry even when the byte count resets.
@@ -231,14 +243,16 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
                 default:break
                 }
             }
-            if rows[i].generation != t.generation || !t.active {networkInterruptions.remove(rows[i].generation)}
-            rows[i]=t
+            if previous.generation != t.generation || !t.active {networkInterruptions.remove(previous.generation)}
         }
         else {
             if t.phase == .finished {previewSnapshot=nil}
-            rows.insert(t,at:0)
         }
+        objectWillChange.send()
+        let change=store.put(t)
+        events.send(change,activeCount:store.activeCount)
         if persist {t.write()}
+        if !t.active {notices.changed(t,in:self)}
         #if MAIN_APP
         liveDownloads.changed(t,rows:rows)
         #endif
@@ -270,8 +284,15 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         _=session(Space.own)
         #if MAIN_APP
         for i in new.indices {liveDownloads.include(&new[i])}
+        #else
+        let batch=UUID()
+        for i in new.indices {new[i].liveBatch=batch}
         #endif
-        rows.insert(contentsOf:new.reversed(),at:0)
+        // A missing URL can fail synchronously on the first start().
+        for item in new {notices.begin(item)}
+        objectWillChange.send()
+        store.prepend(Array(new.reversed()))
+        events.send(.reset,activeCount:store.activeCount)
         for item in new {
             DiagnosticLog.record(.queued,task:item.id,trace:item.traceID,fields:item.traceFields)
             start(item)
@@ -279,8 +300,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         }
         confirmSubmission(new)
         #if MAIN_APP
-        ContinuedDownloads.shared.track(new)
-        liveDownloads.start(title,intent:liveIntent,post:coverPost,submitted:new)
+        ContinuedDownloads.shared.track(new, activity:liveDownloads, title:title, intent:liveIntent, post:coverPost)
         #endif
         return new.map(\.id)
     }
@@ -594,9 +614,11 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         t.handoffs=nil
         #if MAIN_APP
         liveDownloads.include(&t)
-        ContinuedDownloads.shared.track([t])
-        liveDownloads.start(t.title,intent:liveIntent)
+        ContinuedDownloads.shared.track([t], activity:liveDownloads, title:t.title, intent:liveIntent)
+        #else
+        t.liveBatch=UUID()
         #endif
+        notices.begin(t)
         if t.isStream && !FileManager.default.fileExists(atPath:t.primary.path) {
             if [401,403,404,410].contains(t.responseIssueCode ?? 0) ||
                 t.message==tr(StreamIssue.failed.rawValue) || t.message==tr(StreamIssue.malformed.rawValue){
@@ -627,16 +649,20 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
         t.plan=nil;t.companion=nil;t.phase = .cancelled;t.message=tr("已停止");put(t)
     }
     func remove(_ item:Transfer){
-        guard !processing.contains(item.id),rows.contains(where:{
-            $0.id==item.id && $0.generation==item.generation && !$0.active
-        }) else{return}
+        guard !processing.contains(item.id), let stored=transfer(item.id),
+              stored.generation==item.generation, !stored.active else{return}
+        #if MAIN_APP
+        liveDownloads.removed(stored)
+        #endif
         RequestTrace.action("download.remove",trace:item.traceID,task:item.id,values:item.traceFields)
         if item.canResume {stopTasks(item);cancelCompanion(item)}
         if item.isStream {dropStream(item,files:false)}
         PhotoIndex.preserveBeforeRemoval(item)
         try? FileManager.default.removeItem(at:item.folder)
         previewSnapshot=nil
-        rows.removeAll{$0.id==item.id}
+        objectWillChange.send()
+        store.remove(item.id)
+        events.send(.reset,activeCount:store.activeCount)
     }
     var flushed=Set<String>()
     func urlSessionDidFinishEvents(forBackgroundURLSession session:URLSession) {
@@ -647,6 +673,7 @@ final class Transfers:NSObject,ObservableObject, @preconcurrency URLSessionDownl
     }
     func release(_ name:String){
         guard flushed.contains(name),!recoveryChecks.contains(name),!pendingValidation.values.contains(name),
+              !notices.isDelivering(in:name),
               !rows.contains(where:{$0.session==name && (processing.contains($0.id) || joining.contains($0.id))}) else{return}
         guard let handlers=callbacks.removeValue(forKey:name) else{return}
         flushed.remove(name)

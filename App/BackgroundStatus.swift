@@ -83,10 +83,12 @@ struct BackgroundReport:Codable,Equatable {
             self?.observation=nil
         }.store(in:&observers)
         if UIApplication.shared.applicationState == .background {begin()}
-        Transfers.shared.$rows.sink { [weak self] rows in
+        Transfers.shared.events.updates.sink { [weak self] change in
             guard let self,self.observation != nil,
                   UIApplication.shared.applicationState == .background else{return}
-            self.observation?.update(rows)
+            if let id=change.id {
+                if let item=Transfers.shared.transfer(id) {self.observation?.update([item])}
+            } else {self.observation?.update(Transfers.shared.rows)}
             self.recordIfNeeded()
         }.store(in:&observers)
     }

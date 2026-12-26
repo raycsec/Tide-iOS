@@ -6,6 +6,27 @@ import AVFoundation
 /// No remote locator in this test can supply an image. The still's local
 /// download has already been removed by SimulatorProbe.
 @MainActor enum AlbumPreviewProbe {
+    // No poster, no history thumbnail and no remote request. The only
+    // possible image is a frame from the first, already downloaded track.
+    private static func activeMovie(_ movie: Transfer) async throws {
+        var row = movie
+        row.id = UUID()
+        row.asset.id = UUID()
+        row.asset.preview = nil
+        row.asset.audio = movie.asset.urls
+        row.phase = .running
+        row.isSecond = true
+        let files = FileManager.default
+        try files.createDirectory(at: row.folder, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: row.folder) }
+        try files.copyItem(at: movie.primary, to: row.primary)
+        guard let bytes = await ActivityArtwork.read(row.asset, site: row.site, local: row),
+              bytes.count <= TransferAttributes.ContentState.thumbnailLimit,
+              let frame = UIImage(data: bytes)?.cgImage, frame.width == frame.height,
+              (32...96).contains(frame.width), !files.fileExists(atPath: row.resultURL.path)
+        else { throw Problem("Missing live thumbnail while the audio track is downloading") }
+    }
+
     static func run(still: Transfer, live: Transfer, movie: Transfer) async throws -> String {
         let clock = ContinuousClock()
         let start = clock.now
@@ -32,6 +53,7 @@ import AVFoundation
         let localMovie = PreviewSource(movie)
         guard let poster = await localMovie.localFrame(pixels: 280), poster.origin == .downloads
         else { throw Problem("Local movie fallback failed") }
+        try await activeMovie(movie)
         try await Library.add(movie)
         guard let video = await localMovie.match().asset, video.mediaType == .video,
               let player = await AlbumPreview.video(video),
@@ -94,6 +116,7 @@ import AVFoundation
         guard count == 12 else { throw Problem("Concurrent Photos reads \(count)/12") }
         return """
         PASS: Live Activity cover restored from Photos without a local file, \(restored.width) px
+        PASS: Live Activity uses a local video frame while its audio track is downloading
         PASS: album-only still, grid, history cover and viewer \(cg.width)x\(cg.height), first image \(firstTime)
         PASS: native Photos Live Photo and movie playback, local video poster fallback
         PASS: album video started without indexing the download queue

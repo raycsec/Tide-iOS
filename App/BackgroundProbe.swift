@@ -248,9 +248,8 @@ import UIKit
         guard app.applicationState == .active, initial.session == Space.own,
               generations.contains(initial.generation), !FileManager.default.fileExists(atPath: entered.path)
         else { throw Problem("Foreground scheduling was not confirmed") }
-        let observation = center.$rows.sink { rows in
-            guard app.applicationState == .background,
-                  let row = rows.first(where: { $0.id == id && generations.contains($0.generation) }) else { return }
+        let observation = center.updates(for: id).sink { row in
+            guard app.applicationState == .background, generations.contains(row.generation) else { return }
             if let bytes = row.receivedBytes, bytes > 0, !FileManager.default.fileExists(atPath: received.path) {
                 try? Data(String(bytes).utf8).write(to: received, options: .atomic)
             }

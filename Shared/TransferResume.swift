@@ -58,9 +58,11 @@ extension Transfers {
         t.handoffs=nil
         #if MAIN_APP
         liveDownloads.include(&t)
-        ContinuedDownloads.shared.track([t])
-        liveDownloads.start(t.title)
+        ContinuedDownloads.shared.track([t], activity:liveDownloads, title:t.title)
+        #else
+        t.liveBatch=UUID()
         #endif
+        notices.begin(t)
         if t.isStream {t.session=Space.own;startStream(t);return}
         if t.plan != nil {
             t.session=Space.own

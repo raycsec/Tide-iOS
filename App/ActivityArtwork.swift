@@ -6,18 +6,22 @@ import UniformTypeIdentifiers
 /// ActivityKit receives only a small square preview, never the source URL, the
 /// original file or its metadata. Works without a shared signing entitlement.
 enum ActivityArtwork {
-    static func encode(_ image: UIImage) -> Data? {
+    private static func encode(_ image: UIImage) -> Data? {
         let width = image.size.width, height = image.size.height
         guard width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
         format.preferredRange = .standard
-        let variants: [(CGFloat, UTType, Double)] = [
-            (96, .heic, 0.60), (96, .jpeg, 0.62), (76, .jpeg, 0.47),
-            (58, .jpeg, 0.41), (44, .jpeg, 0.33), (32, .jpeg, 0.24)
+        let variants: [(CGFloat, [(UTType, Double)])] = [
+            (96, [(.heic, 0.60), (.jpeg, 0.62)]), (76, [(.jpeg, 0.47)]),
+            (58, [(.jpeg, 0.41)]), (44, [(.jpeg, 0.33)]), (32, [(.jpeg, 0.24)])
         ]
-        for (side, type, quality) in variants {
+        // Flatten exactly once at the largest display size. A detailed photo
+        // may require several attempts to fit the ActivityKit payload. Never
+        // draw the source bitmap again for each smaller JPEG.
+        var flattened: UIImage?
+        for (side, formats) in variants {
             guard !Task.isCancelled else { return nil }
             let output: Data? = autoreleasepool {
                 let size = CGSize(width: side, height: side)
@@ -28,17 +32,24 @@ enum ActivityArtwork {
                     UIColor(white: 0.13, alpha: 1).setFill()
                     context.fill(CGRect(origin: .zero, size:size))
                     context.cgContext.interpolationQuality = .high
-                    image.draw(in: rect)
+                    if let flattened { flattened.draw(in: CGRect(origin: .zero, size: size)) }
+                    else { image.draw(in: rect) }
                 }
-                let data = NSMutableData()
-                guard let pixels = tiny.cgImage,
-                      let target = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
-                else { return nil }
-                let options = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
-                CGImageDestinationAddImage(target, pixels, options)
-                guard CGImageDestinationFinalize(target),
-                      data.length <= TransferAttributes.ContentState.thumbnailLimit else { return nil }
-                return data as Data
+                if flattened == nil { flattened = tiny }
+                guard let pixels = tiny.cgImage else { return nil }
+                for (type, quality) in formats {
+                    guard !Task.isCancelled else { return nil }
+                    let data = NSMutableData()
+                    guard let target = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
+                    else { continue }
+                    let options = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+                    CGImageDestinationAddImage(target, pixels, options)
+                    if CGImageDestinationFinalize(target), data.length > 0,
+                       data.length <= TransferAttributes.ContentState.thumbnailLimit {
+                        return data as Data
+                    }
+                }
+                return nil
             }
             if let output { return output }
         }
@@ -61,45 +72,51 @@ enum ActivityArtwork {
         cache.totalCostLimit = 512 * 1024
         return cache
     }()
-    // Scrolling through a long list should not start a separate concurrent
-    // encoder per row. Hold at most six pending covers and one active image.
-    @MainActor private static var queue = [(id:UUID, image:UIImage)]()
-    @MainActor private static var encoding: UUID?
+    // Only one speculative encode is allowed. An actual download can take
+    // its own thumbnail off the warm-up queue or reuse the in-flight result.
+    // Keep only identifiers in this queue. The cache's 12 MB cap also
+    // bounds images retained during rapid scrolling through large albums.
+    @MainActor private static var queue = [UUID]()
+    @MainActor private static var warming: Task<Void, Never>?
+    @MainActor private static var encoding = [UUID: Task<Data?, Never>]()
     @MainActor private static var epoch = UUID()
-    @MainActor static func rememberCover(_ image:UIImage,itemID:UUID) {
-        guard enabled, Space.defaults.object(forKey:"activity") as? Bool != false,
-              covers.object(forKey:itemID as NSUUID) == nil, encoding != itemID,
-              !queue.contains(where:{$0.id == itemID}) else {return}
-        if queue.count == 6 {queue.removeFirst()}
-        queue.append((itemID,image))
-        encodeNext()
+
+    @MainActor private static func retainPreview(_ image: UIImage, id: UUID) -> Bool {
+        guard enabled, let cg = image.cgImage, max(cg.width, cg.height) <= 1280,
+              covers.object(forKey: id as NSUUID) == nil, encoding[id] == nil else { return false }
+        visible.setObject(image, forKey: id as NSUUID, cost: cg.bytesPerRow * cg.height)
+        return true
     }
-    @MainActor private static func encodeNext() {
-        guard encoding == nil, !queue.isEmpty else {return}
-        let ticket = epoch, job = queue.removeFirst()
-        encoding = job.id
-        Task(priority:.utility) {
-            let bytes = await Task.detached(priority:.utility) {encode(job.image)}.value
-            guard ticket == epoch else {return}
-            encoding = nil
-            if enabled, let bytes {
-                covers.setObject(bytes as NSData,forKey:job.id as NSUUID,cost:bytes.count)
+
+    @MainActor static func rememberCover(_ image: UIImage, itemID: UUID) {
+        guard retainPreview(image, id: itemID), !queue.contains(itemID) else { return }
+        if queue.count == 6 { queue.removeFirst() }
+        queue.append(itemID)
+        guard warming == nil else { return }
+        warming = Task(priority: .utility) {
+            while !Task.isCancelled, !queue.isEmpty {
+                let id = queue.removeFirst()
+                _ = await thumbnail(for: id)
             }
-            encodeNext()
+            if !Task.isCancelled { warming = nil }
         }
     }
 
-    static var enabled: Bool { Space.defaults.object(forKey:"activity.cover") as? Bool != false }
+    static var enabled: Bool {
+        Space.defaults.object(forKey: "activity") as? Bool != false &&
+            Space.defaults.object(forKey: "activity.cover") as? Bool != false
+    }
 
     @MainActor static func remember(_ image: UIImage, item: Resource) {
-        guard enabled, Space.defaults.object(forKey:"activity") as? Bool != false,
-              let cg = image.cgImage, max(cg.width,cg.height) <= 800 else {return}
-        visible.setObject(image, forKey:item.id as NSUUID, cost:cg.bytesPerRow * cg.height)
+        _ = retainPreview(image, id: item.id)
     }
     @MainActor static func purge() {
         epoch = UUID()
+        warming?.cancel()
+        warming = nil
         queue.removeAll()
-        encoding = nil
+        encoding.values.forEach { $0.cancel() }
+        encoding.removeAll()
         visible.removeAllObjects()
         covers.removeAllObjects()
     }
@@ -108,17 +125,44 @@ enum ActivityArtwork {
         return covers.object(forKey:id as NSUUID) as Data?
     }
 
+    @MainActor private static func thumbnail(for id: UUID, image: UIImage? = nil) async -> Data? {
+        guard enabled, !Task.isCancelled else { return nil }
+        if let bytes = cached(id) { return bytes }
+        let ticket = epoch
+        if let active = encoding[id] {
+            let bytes = await active.value
+            return ticket == epoch && enabled && !Task.isCancelled ? bytes : nil
+        }
+        guard let input = image ?? visible.object(forKey: id as NSUUID) else { return nil }
+        queue.removeAll { $0 == id }
+        let task = Task.detached(priority: .utility) { encode(input) }
+        encoding[id] = task
+        let bytes = await task.value
+        // A purge may have queued a new encode for the same resource.
+        guard ticket == epoch else { return nil }
+        encoding[id] = nil
+        guard enabled, let bytes else { return nil }
+        covers.setObject(bytes as NSData, forKey: id as NSUUID, cost: bytes.count)
+        visible.removeObject(forKey: id as NSUUID)
+        return Task.isCancelled ? nil : bytes
+    }
+
     // On relaunch use only the first resource from the history snapshot.
     // Never materialize a whole gallery to restore one 32 pt thumbnail.
     static func original(_ row:Transfer, parsed:Resource?) async -> Data? {
+        guard enabled, !Task.isCancelled else { return nil }
         var item = parsed
-        if item == nil, row.source != nil,
-           let snapshot = await HistoryCoverStore.shared.read(HistoryItem(row)), snapshot.site == row.site {
+        if item == nil, let source = row.source,
+           let snapshot = await HistoryCoverStore.shared.read(HistoryItem(row)),
+           snapshot.site == row.site, snapshot.source == source {
             item = snapshot.item
         }
         guard enabled, !Task.isCancelled else {return nil}
-        guard let item else {return await read(row.asset,site:row.site,local:row)}
-        if let image = await read(item,site:row.site) {return image}
+        // Pinning the result cover is speculative. Only the active file
+        // should keep a network preview alive after its gallery disappears.
+        let local = row.active ? nil : row
+        guard let item else { return await read(row.asset, site: row.site, local: local) }
+        if let image = await read(item, site: row.site, local: local) { return image }
         return await archived(item,site:row.site,source:row.source)
     }
 
@@ -141,40 +185,59 @@ enum ActivityArtwork {
               !item.urls.contains(url), !item.motion.contains(url), !item.audio.contains(url),
               let image = await ImagePipeline.shared.load(url, site:site, pixels:640),
               !Task.isCancelled, enabled else {return nil}
-        return encode(image)
+        return await thumbnail(for: item.id, image: image)
+    }
+
+    /// A completed video track is usable while audio is still downloading or
+    /// muxing. A fast-start MP4 may also have a decodable first keyframe in
+    /// its first durable range. Never inspect a URLSession temporary file.
+    private static func movieFrame(_ row: Transfer) async -> UIImage? {
+        if row.phase == .finished || row.isSecond || row.phase == .processing && row.plan == nil {
+            if let frame = await PreviewPoster.frame(row.primary, pixels: 192) { return frame }
+            if row.phase == .finished, row.resultURL != row.primary {
+                return await PreviewPoster.frame(row.resultURL, pixels: 192)
+            }
+        } else if row.phase == .running, let part = row.plan?.pieces.first, part.start == 0, part.done {
+            let file = row.file("part-0")
+            guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  Int64(size) == part.count else { return nil }
+            return await PreviewPoster.frame(file, pixels: 192)
+        }
+        return nil
     }
 
     /// Read the preview of one specific resource. No second download of an
     /// in-flight original, and no network or PhotoKit work in the widget.
-    static func read(_ item: Resource, site:Site, local: Transfer? = nil) async -> Data? {
-        guard enabled, !Task.isCancelled else{return nil}
-        if let art = await cached(item.id) {return art}
-        if let shown = await MainActor.run(body:{visible.object(forKey:item.id as NSUUID)}) {
-            return encode(shown)
-        }
-        let pipeline = ImagePipeline.shared
+    static func read(_ item: Resource, site: Site, local: Transfer? = nil) async -> Data? {
+        guard enabled, !Task.isCancelled else { return nil }
+        if let bytes = await thumbnail(for: item.id) { return bytes }
+        let row = local.flatMap { $0.asset.id == item.id && $0.site == site ? $0 : nil }
+        var sources = [item.preview, item.photoSource].compactMap { $0 }
+        if item.kind != .video { sources.append(contentsOf: item.urls) }
         var seen = Set<URL>()
-        var sources = [item.preview,item.photoSource].compactMap{$0}
-        if item.kind != .video {sources.append(contentsOf:item.urls)}
-        for url in sources where seen.insert(url).inserted {
-            guard !Task.isCancelled else {return nil}
-            for pixels in [640,280,2880] {
-                if let cached = await pipeline.cached(url,pixels:pixels) {return encode(cached)}
-            }
-            if url.isFileURL, let image = await pipeline.load(url,site:site,pixels:280) {
-                return encode(image)
+        sources = sources.filter { seen.insert($0).inserted }
+
+        // The final state has a short delivery deadline. Never wait on an
+        // in-flight gallery request if the transfer already has local media.
+        var files = sources.filter(\.isFileURL)
+        if let row {
+            let paths = item.kind == .video ? [row.file("thumbnail.png")] : [row.primary, row.resultURL]
+            files += paths.filter { seen.insert($0).inserted && FileManager.default.isReadableFile(atPath: $0.path) }
+        }
+        let join = files.isEmpty && row?.active == true && row?.phase != .processing
+            && row?.isSecond != true && row?.plan?.pieces.first?.done != true
+        let pipeline = ImagePipeline.shared
+        if let image = await pipeline.existingPreview(sources, site: site, join: join) {
+            return await thumbnail(for: item.id, image: image)
+        }
+        for file in files {
+            guard !Task.isCancelled, enabled else { return nil }
+            if let image = await pipeline.load(file, site: site, pixels: 280) {
+                return await thumbnail(for: item.id, image: image)
             }
         }
-        guard let row = local, !Task.isCancelled else {return nil}
-        let files = item.kind == .video ? [row.file("thumbnail.png")] : [row.primary,row.resultURL]
-        for url in files where FileManager.default.isReadableFile(atPath:url.path) {
-            if let image = await pipeline.load(url, site:row.site, pixels:280) {return encode(image)}
-        }
-        if item.kind == .video, row.phase == .finished {
-            for url in [row.resultURL,row.primary] {
-                if let image = await PreviewPoster.frame(url, pixels:280) {return encode(image)}
-            }
-        }
-        return nil
+        guard let row, item.kind == .video, !Task.isCancelled, enabled,
+              let frame = await movieFrame(row) else { return nil }
+        return await thumbnail(for: item.id, image: frame)
     }
 }

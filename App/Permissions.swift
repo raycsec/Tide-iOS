@@ -9,16 +9,16 @@ import UserNotifications
     private static var pending:Task<Void,Never>?
 
     static func request()async {
-        #if !targetEnvironment(simulator)
-        let center=UNUserNotificationCenter.current()
-        let status=await center.notificationSettings()
-        if status.authorizationStatus == .notDetermined {
-            _=try? await center.requestAuthorization(options:[.alert])
-        }
-        #endif
         if let pending {await pending.value;return}
-        guard PHPhotoLibrary.authorizationStatus(for:.readWrite) == .notDetermined else{return}
         let task=Task { @MainActor in
+            #if !targetEnvironment(simulator)
+            let center=UNUserNotificationCenter.current()
+            let status=await center.notificationSettings()
+            if status.authorizationStatus == .notDetermined {
+                _=try? await center.requestAuthorization(options:[.alert])
+            }
+            #endif
+            guard PHPhotoLibrary.authorizationStatus(for:.readWrite) == .notDetermined else{return}
             #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("-LaunchProbe"){
                 try? "PASS: first foreground requested Photos access\n".write(
@@ -85,8 +85,9 @@ struct PermissionsView:View {
             Section {
                 LabeledContent("剪贴板识别",value:clipboard ? tr("由系统确认"):tr("已关闭"))
                 LabeledContent("实时活动",value:!activity ? tr("已关闭"):allowed ? tr("可用"):tr("未允许"))
+                LabeledContent("下载结果通知",value:notices ? tr("已开启"):tr("已关闭"))
             } footer:{
-                Text("粘贴提示由系统在读取时显示。")
+                Text("仅在下载完成或出错时通知。粘贴提示由系统在读取时显示。")
             }
             Section {
                 LabeledContent("传输方式",value:continued.mode)
@@ -100,7 +101,6 @@ struct PermissionsView:View {
             }
             Section {
                 LabeledContent("主应用共享容器",value:Space.shared == nil ? tr("不可用"):tr("可用"))
-                LabeledContent("交接通知",value:notices ? tr("已开启"):tr("已关闭"))
                 if let lastShare {
                     LabeledContent("分享扩展上次访问") {
                         Text(lastShare,format:.dateTime.month().day().hour().minute())
@@ -111,8 +111,7 @@ struct PermissionsView:View {
                 }
             } header:{Text("分享扩展")} footer:{
                 if Space.shared == nil {
-                    if notices {Text("轻点分享通知，在拾流中开始后台下载。")}
-                    else {Text("开启通知可交给拾流下载。关闭时在分享窗口保存。")}
+                    Text("分享扩展无法访问共享容器。要在后台下载，请把链接粘贴到拾流。")
                 } else if lastShare == nil {
                     Text("从其他应用分享链接后，可在这里查看扩展访问时间。")
                 } else {

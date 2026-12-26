@@ -1,8 +1,9 @@
 import SwiftUI
 import UserNotifications
 
-/// Only local, user-initiated notifications carry a selection. Never accept
-/// transfer state, file paths, cookies or request headers from a URL scheme.
+/// Decode local handoff alerts left by earlier builds. New notifications
+/// contain only a result summary and never a selection or a media address.
+#if MAIN_APP
 struct ShareDelivery: Codable, Identifiable {
     struct Selection: Codable {
         let id: UUID
@@ -76,22 +77,8 @@ struct ShareDelivery: Codable, Identifiable {
         return packet
     }
 
-    #if !MAIN_APP
-    func notify() async throws {
-        let system = UNUserNotificationCenter.current()
-        let settings = await system.notificationSettings()
-        guard settings.authorizationStatus == .authorized, settings.alertSetting == .enabled else {
-            throw Problem("通知不可用")
-        }
-        let content = UNMutableNotificationContent()
-        content.title = tr("拾流")
-        content.body = selection.isEmpty ? tr("下载已开始，轻点查看进度。") :
-            fmt("轻点在拾流中开始下载 %ld 项。", selection.count)
-        content.userInfo = ["tide.selection": try payload()]
-        try await system.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
-    }
-    #endif
 }
+#endif
 
 /// Normal app previews and the share extension use the same reviewed selection.
 struct ShareSubmission {

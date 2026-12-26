@@ -16,33 +16,27 @@ struct TransferWidget: Widget {
             let state = context.state
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    HStack(spacing: 4) {
-                        IslandMark(state: state).frame(width: 20, height: 20)
-                        Text(verbatim: state.ended ? state.phase.label : tr("拾流"))
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1).minimumScaleFactor(0.72)
-                    }.foregroundStyle(state.phase.tint)
+                    IslandHeaderLeading(state: state)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    if let date = state.finishedAt {
-                        Text(date, style: .time).font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        IslandValue(state: state).font(.headline)
-                    }
+                    IslandHeaderTrailing(state: state)
+                }
+                DynamicIslandExpandedRegion(.center) {
+                    IslandHeaderCenter(state: state)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     DownloadActivityView(title: context.attributes.title, state: state, expanded: true)
-                        .padding(.horizontal, 6).padding(.top, 3)
+                        .padding(.horizontal, 6).padding(.top, 4)
                 }
             } compactLeading: {
-                IslandMark(state: state).frame(width: 19, height: 19)
+                IslandMark(state: state)
             } compactTrailing: {
-                IslandValue(state: state).font(.caption).frame(maxWidth: 42)
+                IslandValue(state: state)
             } minimal: {
-                IslandMark(state: state, minimal: true).frame(width: 20, height: 20)
+                IslandMark(state: state, minimal: true)
             }
             .widgetURL(downloads)
-            .keylineTint(Color.tide.opacity(0.6))
+            .keylineTint(state.phase.tint.opacity(0.6))
         }
     }
 }

@@ -1,10 +1,8 @@
 import SwiftUI
 import QuickLook
-import Combine
 
 struct Timeline:View {
     @Binding var records:[HistoryItem]
-    let finished:[UUID]
     let center:Transfers
     let onSubmit:()->Void
     @State private var groups:[HistoryListing]=[]
@@ -118,7 +116,7 @@ struct Timeline:View {
         .tabRoot(selection==nil)
         .alert("写入失败，请检查剩余空间。",isPresented:$storageFailure){}
         .onAppear{reload()}
-        .onChange(of:finished){_,_ in refresh()}
+        .onChange(of:center.events.summary.finishedRevision){_,_ in refresh()}
         .onChange(of:records.map(\.date)){_,_ in refresh()}
         .onChange(of:search){_,_ in validateSelection()}
         .onChange(of:filter){_,_ in validateSelection()}
@@ -316,20 +314,11 @@ struct HistoryDetail:View {
         guard record.url.scheme=="https",record.url.absoluteString.address != nil else{return false}
         return record.url.path.count>1 || record.url.query != nil
     }
-    private var completedFiles:AnyPublisher<[Transfer],Never> {
-        // Timeline already provides the current list of verified files.
-        guard dismissOnSubmit else {return Empty<[Transfer],Never>().eraseToAnyPublisher()}
-        return center.$rows.map { (rows:[Transfer])->[Transfer] in
-            rows.filter{$0.phase == .finished}
-        }.removeDuplicates(by:{ (lhs:[Transfer],rhs:[Transfer]) -> Bool in
-            lhs.map(\.id)==rhs.map(\.id)
-        }).eraseToAnyPublisher()
-    }
-    private func syncFiles(_ files:[Transfer]) {
+    private func syncFiles() {
         // The timeline already supplies a verified set of local files.
         guard dismissOnSubmit else{return}
         let key=HistoryFavorites.key(record)
-        let samePost=files.filter{HistoryFavorites.key(HistoryItem($0))==key}
+        let samePost=center.rows.filter{$0.phase == .finished && HistoryFavorites.key(HistoryItem($0))==key}
         let next=Transfer.deduplicated(samePost)
         if current.files.map(\.id) != next.map(\.id){refreshedFiles=next}
     }
@@ -344,7 +333,7 @@ struct HistoryDetail:View {
                     }
                 }
             }
-            .onReceive(completedFiles,perform:syncFiles)
+            .onChange(of:dismissOnSubmit ? center.events.summary.finishedRevision : nil,initial:true){_,_ in syncFiles()}
             .refreshable{await load(force:true)}
             .task(id:request){
                 let requested=request != handled

@@ -1,6 +1,5 @@
 import UIKit
 import BackgroundTasks
-import ActivityKit
 import Combine
 
 /// A download still belongs to URLSession. This foreground-initiated request
@@ -11,7 +10,7 @@ import Combine
     @Published private var job:BGContinuedProcessingTask?
     private var ids=Set<UUID>()
     private var observer:AnyCancellable?
-    private var previous=Date.distantPast
+    private var focusID:UUID?
     @Published private var submission:UUID?
     var isManaging:Bool {submission != nil || job != nil}
 
@@ -46,12 +45,16 @@ import Combine
         }) {identifier=name}
     }
 
-    func track(_ items:[Transfer]){
+    /// A continued-processing request presents its own system Live Activity.
+    /// Give one presenter ownership of the batch. URLSession, the finite handoff
+    /// window and local export protection are independent of that decision.
+    func track(_ items:[Transfer], activity:DownloadActivity, title:String, intent:Bool = false, post:Post? = nil) {
         guard !items.isEmpty else{return}
         InitialTransferWindow.shared.include(items)
         if isManaging {ids.formUnion(items.map(\.id));return}
-        guard let identifier,UIApplication.shared.applicationState == .active,
-              Space.defaults.object(forKey:"activity") as? Bool != false else{return}
+        activity.start(title,intent:intent,post:post,submitted:items)
+        guard !activity.hasActiveCard, activity.canUseSystemFallback,
+              let identifier, UIApplication.shared.applicationState == .active else{return}
         // Small static images with a known length already have a short handoff
         // window. Unknown-length media may need a longer user-visible job.
         let needsTime=items.count>1 || items.contains{item in
@@ -71,16 +74,17 @@ import Combine
             let failure=RequestTrace.error(error)
             Task { @MainActor in
                 guard self.submission==token else{return}
-                for row in Transfers.shared.rows where self.ids.contains(row.id) {
+                let center=Transfers.shared
+                let tracked=center.transfers(matching:self.ids)
+                for row in tracked {
                     DiagnosticLog.record(.backgroundDenied,task:row.id,code:failure["error.code"].flatMap(Int.init),
                         trace:row.traceID,fields:failure.merging(["stage":"background.continued",
                         "operation":"background.continued.rejected","fallback":"URLSession"]) {$1})
                 }
                 self.submission=nil
                 self.ids.removeAll()
-                let center=Transfers.shared
-                if let active=center.rows.first(where:\.active) {
-                    center.liveDownloads.start(active.title)
+                if let active=tracked.first(where:\.active) {
+                    center.liveDownloads.start(active.title,submitted:tracked)
                     center.liveDownloads.refresh(center.rows)
                 }
             }
@@ -92,7 +96,7 @@ import Combine
         submission=nil
         job=task
         DiagnosticLog.record(.continued,count:ids.count,fields:["stage":"background.continued"])
-        previous = .distantPast
+        focusID=nil
         task.progress.totalUnitCount=1000
         task.expirationHandler={ [weak task] in
             Task { @MainActor in
@@ -102,21 +106,20 @@ import Combine
                 let tracked=self.ids
                 self.complete(false)
                 if cancel {
-                    for item in Transfers.shared.rows where tracked.contains(item.id) && item.canPause {
+                    for item in Transfers.shared.transfers(matching:tracked) where item.canPause {
                         Transfers.shared.pause(item)
                     }
                 }
             }
         }
-        observer=Transfers.shared.$rows.receive(on:RunLoop.main).sink{[weak self] _ in
-            // An older queued snapshot may predate a newly appended batch.
-            self?.report(Transfers.shared.rows)
-        }
+        observer=Transfers.shared.changeEvents
+            .throttle(for:.milliseconds(600),scheduler:RunLoop.main,latest:true)
+            .sink { [weak self] _ in self?.report() }
     }
 
-    private func report(_ rows:[Transfer]){
+    private func report(){
         guard let job else{return}
-        let items=rows.filter{ids.contains($0.id)}
+        let items=Transfers.shared.transfers(matching:ids)
         guard items.contains(where:\.active) else{
             guard !items.isEmpty else {complete(false);return}
             let final=ActivityTotals.summarize(items).snapshot(at:Date(),minutes:0)
@@ -124,14 +127,12 @@ import Combine
             complete(final.phase == .complete)
             return
         }
-        guard Date().timeIntervalSince(previous)>0.6 else{return}
-        previous=Date()
-        let done=items.filter{$0.phase == .finished}.count
-        let value=items.reduce(0.0){$0+($1.progress.isFinite ? max(0,min(1,$1.progress)):0)}/Double(items.count)
-        job.progress.completedUnitCount=min(999,Int64(value*1000))
-        let detail=items.count==1 ? (items[0].message.isEmpty ? tr("正在下载"):items[0].message)
-            : fmt("%ld 项 · 已完成 %ld",items.count,done)
-        job.updateTitle(tr("拾流"),subtitle:detail)
+        let state=ActivityTotals.summarize(items).snapshot(at:Date(),minutes:0)
+        job.progress.completedUnitCount=Int64(state.progress*1000)
+        let focused=ActivityPresentation.focus(items,current:focusID,first:nil)
+        focusID=focused?.id
+        let name=TransferAttributes.short(focused?.title ?? "")
+        job.updateTitle(name.isEmpty ? tr("拾流"):name,subtitle:"\(state.compact) · \(state.detail)")
     }
 
     private func complete(_ success:Bool){
@@ -202,11 +203,11 @@ import Combine
             }
         }
         guard observer==nil else{return}
-        observer=Transfers.shared.$rows.receive(on:RunLoop.main).sink{ [weak self] _ in
+        observer=Transfers.shared.activeEvents.receive(on:RunLoop.main).sink{ [weak self] _ in
             guard let self,self.generation==id else{return}
             // Read the newest published state. enqueue() first installs all
             // rows synchronously, then hands the individual tasks to iOS.
-            if !Transfers.shared.rows.contains(where:{$0.active && self.ids.contains($0.id)}) {
+            if !self.ids.contains(where:{Transfers.shared.transfer($0)?.active == true}) {
                 self.ids.removeAll()
                 if self.preparing.isEmpty {self.end(id)}
             }

@@ -91,8 +91,31 @@ actor ImagePipeline {
         }
     }
 
+    private func cacheKey(_ url: URL, pixels: Int) -> String {
+        url.absoluteString + "#" + String(pixels)
+    }
+
     func cached(_ url: URL, pixels: Int) -> UIImage? {
-        cache.object(forKey: (url.absoluteString + "#" + String(pixels)) as NSString)
+        cache.object(forKey: cacheKey(url, pixels: pixels) as NSString)
+    }
+
+    /// Prefer an already visible mirror to waiting for the first CDN. If a
+    /// gallery thumbnail is still loading, join it without starting a request
+    /// or keeping a large full-screen viewer download alive.
+    func existingPreview(_ urls: [URL], site: Site, join: Bool = true) async -> UIImage? {
+        var pending: (URL, Int)?
+        for url in urls {
+            guard !Task.isCancelled else { return nil }
+            for pixels in [640, 280, 2880] {
+                let key = cacheKey(url, pixels: pixels)
+                if let image = cache.object(forKey: key as NSString) { return image }
+                if join, pending == nil, pixels <= 640, flights[key] != nil { pending = (url, pixels) }
+            }
+        }
+        guard let (url, pixels) = pending,
+              case let .ready(image) = await read(url, site: site, pixels: pixels, startIfMissing: false),
+              !Task.isCancelled else { return nil }
+        return image
     }
 
     func load(_ url: URL, site: Site, pixels: Int) async -> UIImage? {
@@ -102,10 +125,10 @@ actor ImagePipeline {
 
     // One underlying request per size. A disappearing cell leaves immediately.
     // Stop the transfer only when the last consumer leaves the screen.
-    private func read(_ url: URL, site: Site, pixels: Int) async -> Result {
+    private func read(_ url: URL, site: Site, pixels: Int, startIfMissing: Bool = true) async -> Result {
         guard !Task.isCancelled else { return .unavailable }
         if let image = cached(url, pixels: pixels) { return .ready(image) }
-        let key = url.absoluteString + "#" + String(pixels)
+        let key = cacheKey(url, pixels: pixels)
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { waiter in
@@ -114,6 +137,7 @@ actor ImagePipeline {
                     flights[key]?.subscribers[id] = waiter
                     return
                 }
+                guard startIfMissing else { waiter.resume(returning: .unavailable); return }
                 let ticket = UUID(), connection = network
                 let task = Task.detached(priority: pixels > 640 || url.isFileURL ? .userInitiated : .utility) {
                     let result = await Self.decode(url, site: site, pixels: pixels, connection: connection)
