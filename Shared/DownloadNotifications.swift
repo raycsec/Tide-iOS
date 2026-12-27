@@ -2,13 +2,25 @@ import Foundation
 import UserNotifications
 
 extension DownloadResults.Notice {
-    var request: UNNotificationRequest {
+    private var content: UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
         content.title = title
         content.subtitle = subtitle
         content.body = body
-        return UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        return content
     }
+
+    var request: UNNotificationRequest {
+        UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+    }
+
+    #if os(iOS)
+    func request(with attachment: UNNotificationAttachment) -> UNNotificationRequest {
+        let rich = content
+        rich.attachments = [attachment]
+        return UNNotificationRequest(identifier: identifier, content: rich, trigger: nil)
+    }
+    #endif
 
     static func batchID(in request: UNNotificationRequest) -> UUID? {
         request.trigger == nil ? batchID(for: request.identifier) : nil
@@ -32,6 +44,10 @@ extension Transfer {
 @MainActor final class DownloadNotifications {
     private var results = DownloadResults()
     private var pending = [UUID: (session: String, focus: UUID?, task: Task<Void, Never>)]()
+
+    #if os(iOS)
+    init() { DownloadAttachment.cleanAfterInterruption() }
+    #endif
 
     // A stop or error can be deleted before its last sibling settles. Retain
     // only the result UUID, never a deleted title, transfer ID or outcome.
@@ -144,6 +160,9 @@ extension Transfer {
         guard Space.shared != nil else { return }
         #endif
         let session = item.session
+        #if os(iOS)
+        let generation = center.transfer(notice.focus)?.generation
+        #endif
         let task = Task { @MainActor [weak self, weak center] in
             defer {
                 self?.pending[notice.batch] = nil
@@ -152,13 +171,53 @@ extension Transfer {
             let system = UNUserNotificationCenter.current()
             let settings = await system.notificationSettings()
             guard !Task.isCancelled, settings.authorizationStatus == .authorized, settings.alertSetting == .enabled else { return }
-            var result = notice
-            if self?.pending[notice.batch]?.focus == nil {
-                guard let center, let current = Self.remainingError(notice.batch, in: center) else { return }
-                result = current
+            // A deletion during settings lookup, decoding or a failed add
+            // invalidates the former focus. Recompute only in that case.
+            @MainActor func currentResult() -> DownloadResults.Notice? {
+                guard !Task.isCancelled else { return nil }
+                if self?.pending[notice.batch]?.focus != nil { return notice }
+                guard let center else { return nil }
+                return Self.remainingError(notice.batch, in: center)
             }
+            #if os(iOS)
+            if DownloadAttachment.permitted(settings), let initial = currentResult(),
+               let row = center?.transfer(initial.focus), row.resultBatch == initial.batch,
+               (row.id != notice.focus || row.generation == generation),
+               (row.resultOutcome?.priority ?? 0) > 0,
+               let image = await DownloadAttachment.prepare(for: row) {
+                defer { withExtendedLifetime(image) {} }
+                guard !Task.isCancelled else { return }
+                let latest = await system.notificationSettings()
+                guard latest.authorizationStatus == .authorized, latest.alertSetting == .enabled,
+                      let result = currentResult() else { return }
+                if DownloadAttachment.permitted(latest), result.focus == row.id,
+                   let live = center?.transfer(row.id, generation: row.generation),
+                   live.resultBatch == result.batch, live.resultOutcome == row.resultOutcome,
+                   live.asset == row.asset {
+                    #if MAIN_APP
+                    if ResultBanner.present(result, jpeg: image.jpeg) { return }
+                    #endif
+                    do {
+                        try await system.add(result.request(with: image.value))
+                        Self.expireResult(result.identifier, system: system)
+                        return
+                    } catch {
+                        // iOS can reject an attachment even after local
+                        // construction. Retry only a rejected request, once,
+                        // using the same ID and the surviving text result.
+                    }
+                }
+            }
+            #endif
+            guard let result = currentResult() else { return }
+            #if os(iOS) && MAIN_APP
+            if ResultBanner.present(result, jpeg: nil) { return }
+            #endif
             do {
                 try await system.add(result.request)
+                #if os(iOS)
+                Self.expireResult(result.identifier, system: system)
+                #endif
             } catch {
                 DiagnosticLog.record(.operationError, code: (error as NSError).code,
                                      fields: ["operation": "notification.result"])
@@ -166,6 +225,32 @@ extension Transfer {
         }
         pending[notice.batch] = (session, notice.focus, task)
     }
+
+    #if os(iOS)
+    // The Lock Screen result is a separate ActivityKit card. Retire only
+    // this result notification. Never hold a background assertion for it.
+    private static func expireResult(_ identifier: String, system: UNUserNotificationCenter) {
+        Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            system.removeDeliveredNotifications(withIdentifiers: [identifier])
+        }
+    }
+
+    #if MAIN_APP
+    static func removeStaleResults() async {
+        // iOS can suspend the process before the short timer fires.
+        let system = UNUserNotificationCenter.current()
+        let cutoff = Date(timeIntervalSinceNow: -6)
+        let shown = await system.deliveredNotifications()
+        let ids = shown.compactMap { notice -> String? in
+            guard notice.date <= cutoff,
+                  DownloadResults.Notice.batchID(in: notice.request) != nil else { return nil }
+            return notice.request.identifier
+        }
+        if !ids.isEmpty { system.removeDeliveredNotifications(withIdentifiers: ids) }
+    }
+    #endif
+    #endif
 
     // Finish the short scheduling call before returning the last background
     // session callback to iOS, or closing an extension that completed early.

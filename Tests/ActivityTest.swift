@@ -49,7 +49,7 @@ enum ActivityTest {
             precondition(finished.removeAt == (choice == 0 ? nil : now.addingTimeInterval(Double(choice * 60))))
         }
         precondition(ActivityTiming.retention(241) == 15 && ActivityTiming.retention(-1) == 15)
-        precondition(ActivityTiming.island > .seconds(2) && ActivityTiming.island <= .seconds(3))
+        precondition(ActivityTiming.island == .seconds(6))
 
         var local = ActivityTotals()
         local.include(.complete, album: true, savedToPhotos: false)

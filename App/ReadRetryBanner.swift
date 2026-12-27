@@ -21,6 +21,7 @@ struct ReadRetryBanner: View {
     }
 
     let source: Source
+    var detail: LocalizedStringKey? = nil
     let retry: () -> Void
 
     var button: some View {
@@ -35,7 +36,7 @@ struct ReadRetryBanner: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Label(source.message, systemImage: "exclamationmark.triangle")
+            Label(detail ?? source.message, systemImage: "exclamationmark.triangle")
                 .font(.footnote)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)

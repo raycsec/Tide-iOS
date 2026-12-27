@@ -743,14 +743,12 @@ import WebKit
     }
 
     private static func backgroundHandoffFixture() throws->String {
-        let permitted=["app.test.downloadBatch.*","app.test.finalize"]
+        let permitted=["app.test.finalize"]
         var workload=ProcessingWorkload()
         let first=UUID(),second=UUID()
         workload.begin(first);workload.begin(second);workload.begin(first)
         guard !workload.end(first),!workload.end(second),workload.end(first),!workload.end(first),
-              ProcessingPolicy.identifier(bundleID:"app.other",permitted:permitted)=="app.test.finalize",
-              ContinuedDownloads.permittedID(bundleID:"app.other",permitted:permitted)==nil,
-              ContinuedDownloads.permittedID(bundleID:"app.test",permitted:permitted)=="app.test.downloadBatch.current"
+              ProcessingPolicy.identifier(bundleID:"app.other",permitted:permitted)=="app.test.finalize"
         else{throw Problem("Invalid background registration or overlapping completion")}
         let url=URL(string:"https://example.org/probe.mp4")!
         var row=Transfer(title:"Probe",site:.web,asset:Resource(kind:.video,urls:[url]),album:false,retries:1,source:url)

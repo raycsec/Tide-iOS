@@ -588,7 +588,6 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
             else if item.plan != nil {recoverAssembly(item)} else {finish(item)}
         }
         #if MAIN_APP
-        ContinuedDownloads.shared.reconcileAuthorization()
         liveDownloads.restore(rows)
         let active=rows.filter(\.active)
         if !active.isEmpty, UIApplication.shared.applicationState == .active {
@@ -1187,7 +1186,6 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
     }
     #if MAIN_APP
     func activityPreferenceChanged(_ enabled:Bool) {
-        if !enabled {ContinuedDownloads.shared.stopPresenting()}
         liveDownloads.preferenceChanged(enabled,rows:rows)
     }
     #endif

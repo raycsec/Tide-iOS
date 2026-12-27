@@ -9,6 +9,10 @@ struct Timeline:View {
     @State private var feed=HistoryFeed()
     @State private var filter=HistoryFilter()
     @State private var search=""
+    @State private var searching=false
+    @AppStorage(HistoryNotice.key,store:Space.defaults) private var noticeCode=""
+    @Environment(\.verticalSizeClass) private var verticalSize
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var depth=ListDepth()
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
@@ -128,19 +132,82 @@ struct Timeline:View {
     }
     private var activeFilter:some View {
         HStack(spacing:6){
-            if filter.favoritesOnly {Label("仅看收藏",systemImage:"star.fill")}
-            if filter.status != .all {Text(tr(filter.status.rawValue))}
+            VStack(alignment:.leading,spacing:4){
+                if filter.favoritesOnly {Label("仅看收藏",systemImage:"star.fill")}
+                if filter.status != .all {Text(tr(filter.status.rawValue))}
+            }.fixedSize(horizontal:false,vertical:true)
             Spacer(minLength:0)
-            Button("清除筛选",systemImage:"xmark.circle.fill"){filter=HistoryFilter()}
-                .labelStyle(.iconOnly).buttonStyle(.borderless).font(.body)
+            Button {filter=HistoryFilter()} label:{
+                Label("清除筛选",systemImage:"xmark.circle.fill")
+                    .labelStyle(.iconOnly).font(.body)
+                    .frame(minWidth:44,minHeight:44).contentShape(.rect)
+            }.buttonStyle(.borderless)
         }.font(.subheadline.weight(.medium)).foregroundStyle(Color.tide)
     }
+    private var failureMessage:LocalizedStringKey {
+        switch feed.readIssue {
+        case .busy: return "历史记录正在更新，请稍后重试。"
+        case .space: return "可用空间不足，请腾出空间后重试。"
+        default: return ReadRetryBanner.Source.history.message
+        }
+    }
+    private var readFailure:some View {
+        VStack(spacing:12) {
+            Image(systemName:"exclamationmark.triangle")
+                .font(.largeTitle).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(failureMessage)
+                .font(.headline).multilineTextAlignment(.center)
+                .fixedSize(horizontal:false,vertical:true)
+            ReadRetryBanner(source:.history) { feed.retry() }.button
+                .buttonStyle(.borderedProminent)
+        }.frame(maxWidth:.infinity).padding(.vertical)
+    }
+    @ViewBuilder private var emptyHistory:some View {
+        if feed.failed {readFailure}
+        else if !feed.loaded || feed.loading {ProgressView().padding()}
+        else if !search.isEmpty {ContentUnavailableView.search(text:search)}
+        else if filter.favoritesOnly && feed.favorites.isEmpty {
+            ContentUnavailableView("暂无收藏",systemImage:"star",description:Text("向右滑动作品即可收藏。"))
+        }else if filter.active {
+            ContentUnavailableView("没有符合筛选条件的作品",systemImage:"line.3.horizontal.decrease.circle")
+        }else{ContentUnavailableView("暂无记录",systemImage:"clock")}
+    }
     private var sidebar:some View {
+        // Keep navigation and search on a stable container. A warning must never
+        // occupy the navigation bar's top safe area or cover a list row.
+        let inline=searching || verticalSize == .compact || typeSize.isAccessibilitySize
+        let notice=feed.failed ? nil:HistoryNotice(rawValue:noticeCode)
+        return VStack(spacing:0) {
+            historyList(inline:inline,notice:notice)
+            if !inline {
+                if !feed.entries.isEmpty {
+                    if feed.failed {
+                        ReadRetryBanner(source: .history, detail:failureMessage) { feed.retry() }.background(.bar)
+                    }
+                }
+                if let notice {HistoryNoticeBanner(notice:notice)}
+            }
+        }
+        .navigationTitle("历史")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar{ToolbarItem(placement:.topBarTrailing){filterMenu}}
+        .searchable(text:$search,isPresented:$searching,prompt:"搜索标题或平台")
+    }
+    private func historyList(inline:Bool,notice:HistoryNotice?)->some View {
         let entries=feed.entries
         let tail=entries.last?.id
         let chosen=Binding<HistoryEntry.ID?>(get:{selection},set:{selection=$0})
         return List(selection:split ? chosen:nil) {
+            if inline,let notice {Section{HistoryNoticeBanner(notice:notice)}}
             if filter.active {Section{activeFilter}}
+            if entries.isEmpty {
+                Section {
+                    emptyHistory.frame(maxWidth:.infinity)
+                        .listRowBackground(Color.clear)
+                }
+            } else if inline && feed.failed && !feed.hasMore {
+                Section {readFailure}
+            }
             ForEach(entries.enumerated(),id:\.element.id){offset,item in
                 Section {
                     NavigationLink(value:item.id) {HistoryRow(item:item,favorite:feed.favorites.contains(item.favoriteKey))}
@@ -161,6 +228,9 @@ struct Timeline:View {
                         .disabled(feed.writing.contains(item.id))
                 }
             }
+            if inline && feed.failed && feed.hasMore && !entries.isEmpty {
+                Section {readFailure}
+            }
             if feed.hasMore && !feed.failed {
                 Button {
                     feed.scroll(.reached,after:tail)
@@ -178,51 +248,27 @@ struct Timeline:View {
             if scenePhase == .active {feed.scroll(edge,after:tail)}
         }
         .jumpToTop(depth,first:entries.first?.id,last:tail,count:entries.count)
-        .listStyle(.insetGrouped).listSectionSpacing(12).navigationTitle("历史")
-        .toolbar{ToolbarItem(placement:.topBarTrailing){filterMenu}}
-        .searchable(text:$search,prompt:"搜索标题或平台")
-        .overlay{
-            Group {
-                if !feed.failed && entries.isEmpty {
-                    if !feed.loaded || feed.loading {ProgressView()}
-                    else if !search.isEmpty {ContentUnavailableView.search(text:search)}
-                    else if filter.favoritesOnly && feed.favorites.isEmpty {
-                        ContentUnavailableView("暂无收藏",systemImage:"star",description:Text("向右滑动作品即可收藏。"))
-                    }else if filter.active {
-                        ContentUnavailableView("没有符合筛选条件的作品",systemImage:"line.3.horizontal.decrease.circle")
-                    }else{ContentUnavailableView("暂无记录",systemImage:"clock")}
-                }
-            }.padding(.top,filter.active ? 58:0).allowsHitTesting(false)
-        }
-        .safeAreaInset(edge:.top,spacing:0){
-            VStack(spacing:0){
-                if !feed.failed {HistoryNoticeBanner()}
-                if feed.failed {
-                    ReadRetryBanner(source: .history) { feed.retry() }.background(.bar)
-                }
-            }
-        }
+        .listStyle(.insetGrouped).listSectionSpacing(12)
+        .scrollDismissesKeyboard(.interactively)
         .refreshable{await feed.refresh()}
     }
 }
 private struct HistoryNoticeBanner:View {
-    @AppStorage(HistoryNotice.key,store:Space.defaults) private var code=""
+    let notice:HistoryNotice
     var body:some View {
-        if let notice=HistoryNotice(rawValue:code) {
-            HStack(alignment:.center,spacing:8) {
-                Label(tr(notice.message),systemImage:"exclamationmark.triangle")
-                    .font(.footnote).fixedSize(horizontal:false,vertical:true)
-                    .frame(maxWidth:.infinity,alignment:.leading)
-                    .accessibilityIdentifier("history.saveNotice")
-                Button {HistoryNotice.dismiss(notice)} label:{
-                    Image(systemName:"xmark.circle.fill").frame(width:44,height:44)
-                }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .accessibilityLabel("关闭").accessibilityIdentifier("history.dismissNotice")
+        HStack(alignment:.center,spacing:8) {
+            Label(tr(notice.message),systemImage:"exclamationmark.triangle")
+                .font(.footnote).fixedSize(horizontal:false,vertical:true)
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .accessibilityIdentifier("history.saveNotice")
+            Button {HistoryNotice.dismiss(notice)} label:{
+                Image(systemName:"xmark.circle.fill").frame(width:44,height:44)
             }
-            .padding(.leading,16).padding(.trailing,4).padding(.vertical,4)
-            .background(.bar)
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .accessibilityLabel("关闭").accessibilityIdentifier("history.dismissNotice")
         }
+        .padding(.leading,16).padding(.trailing,4).padding(.vertical,4)
+        .background(.bar)
     }
 }
 private struct DownloadBadge:View {

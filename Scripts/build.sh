@@ -32,6 +32,8 @@ swiftc -parse-as-library -swift-version 5 Shared/StorageMaintenance.swift Shared
 check_model build/check-storage
 swiftc -parse-as-library -swift-version 5 Shared/HistoryArchive.swift Tests/HistoryArchiveTest.swift -o build/check-history-archive
 check_model build/check-history-archive
+swiftc -parse-as-library -swift-version 5 Shared/HistorySQLite.swift Tests/HistoryAliasTest.swift -o build/check-history-alias
+check_model build/check-history-alias
 swiftc -parse-as-library -swift-version 5 Shared/DownloadBudget.swift Shared/Ranges.swift Shared/MediaAssembly.swift Tests/MediaAssemblyTest.swift -o build/check-media
 check_model build/check-media
 swiftc -parse-as-library -swift-version 6 -D TIDE_PREVIEW_WORK_TEST Shared/PreviewWorkQueue.swift Tests/PreviewWorkTest.swift -o build/check-preview-work
@@ -77,7 +79,7 @@ for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'Pl
  if not suffix:
   assert len(p['UISupportedInterfaceOrientations~ipad'])==4 and not p.get('UIRequiresFullScreen',False)
   assert 'processing' in p['UIBackgroundModes']
-  assert set(p['BGTaskSchedulerPermittedIdentifiers'])=={identity+'.finalize',identity+'.downloadBatch.*'},p['BGTaskSchedulerPermittedIdentifiers']
+  assert set(p['BGTaskSchedulerPermittedIdentifiers'])=={identity+'.finalize'},p['BGTaskSchedulerPermittedIdentifiers']
   assert '127.0.0.1' not in str(p.get('NSAppTransportSecurity',{}))
   assert p['CFBundleURLTypes'][0]['CFBundleURLName']==identity
  assert p['MinimumOSVersion']=='27.3' and p['DTSDKName'].startswith('iphoneos27.3') and (target/p['CFBundleExecutable']).stat().st_size>10000

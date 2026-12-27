@@ -332,7 +332,7 @@ extension TransferAttributes: ActivityAttributes {}
 enum ActivityTiming {
     static let minutes = [0, 1, 5, 15, 30, 60, 240]
     static let standard = 15
-    static let island: Duration = .milliseconds(2400)
+    static let island: Duration = .seconds(6)
 
     static func retention(_ choice: Int?) -> Int {
         guard let choice, minutes.contains(choice) else { return standard }
@@ -349,7 +349,7 @@ enum ActivityTiming {
     }
 }
 
-/// Shared by the native Live Activity and the OS-managed continued processing job.
+/// Aggregated progress for the active batch and its retained result.
 /// Progress never reaches 100 percent until the output file has been committed.
 struct ActivityTotals {
     typealias Phase = TransferAttributes.Phase

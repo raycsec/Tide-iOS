@@ -435,10 +435,25 @@ final class HistoryDatabase {
         return result
     }
 
+    // Only a malformed row may be skipped by a listing. Opening the store,
+    // stepping a statement, cancellation, writes and maintenance stay strict.
+    private static func damagedRow(_ error: Error) -> Bool {
+        if case Failure.invalid = error { return true }
+        return error is DecodingError
+    }
+
+    private static func listing(_ row: SQL.Statement) throws -> HistoryItem {
+        var item = try decode(row)
+        // Seek with exactly the timestamp used by the SQLite sort. A stale
+        // payload timestamp must not skip other rows or repeat the same page.
+        item.date = Date(timeIntervalSinceReferenceDate: try row.real(3))
+        return item
+    }
+
     /// Seek by date and stable key. Localized Unicode matching is performed
     /// only on title and platform; unmatched rows never decode payloads.
     func page(before: HistoryItem?, limit: Int, favoritesOnly: Bool,
-              search: String, excluding: Set<String>) throws -> [HistoryItem] {
+              search: String, excluding: Set<String>, strict: Bool = false) throws -> [HistoryItem] {
         guard limit > 0 else { return [] }
         let matchingSites = search.isEmpty ? Set<String>() :
             Set(Site.allCases.filter { $0.label.localizedCaseInsensitiveContains(search) }.map(\.rawValue))
@@ -450,21 +465,27 @@ final class HistoryDatabase {
         if favoritesOnly { filters.append("key IN (SELECT key FROM favorites)") }
         let searchColumns = search.isEmpty ? "" : ",title,site"
         let clause = filters.isEmpty ? "" : " WHERE " + filters.joined(separator: " AND ")
-        let query = "SELECT key,snapshot,payload" + searchColumns + " FROM works" + clause +
+        let query = "SELECT key,snapshot,payload,updated" + searchColumns + " FROM works" + clause +
             " ORDER BY updated DESC,key DESC"
         var result = [HistoryItem]()
+        var skipped = false
         try sql.rows(query, values) { row in
             try Task.checkCancellation()
-            if !excluding.isEmpty, excluding.contains(try row.text(0)) { return true }
-            if !search.isEmpty {
-                let site = try row.text(4)
-                if !matchingSites.contains(site), !(try row.text(3)).localizedCaseInsensitiveContains(search) {
-                    return true
+            do {
+                if !excluding.isEmpty, excluding.contains(try row.text(0)) { return true }
+                if !search.isEmpty {
+                    let site = try row.text(5)
+                    if !matchingSites.contains(site), !(try row.text(4)).localizedCaseInsensitiveContains(search) {
+                        return true
+                    }
                 }
+                result.append(try Self.listing(row))
+            } catch where !strict && Self.damagedRow(error) {
+                skipped = true
             }
-            result.append(try Self.decode(row))
             return result.count < limit
         }
+        if skipped { HistoryNotice.partialRead.report() }
         return result
     }
 
@@ -487,7 +508,12 @@ final class HistoryDatabase {
 
     func records(_ keys: Set<String>) throws -> [HistoryItem] {
         var items = [HistoryItem]()
-        try keyed(keys, query: Self.select) { items.append(try Self.decode($0)) }
+        var skipped = false
+        try keyed(keys, query: "SELECT key,snapshot,payload,updated FROM works") { row in
+            do { items.append(try Self.listing(row)) }
+            catch where Self.damagedRow(error) { skipped = true }
+        }
+        if skipped { HistoryNotice.partialRead.report() }
         return items
     }
 

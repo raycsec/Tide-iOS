@@ -424,6 +424,9 @@ struct Detail:View {
     }
     func toggle(_ item:Resource) {
         if picked.contains(item.id){picked.remove(item.id)}else{picked.insert(item.id)}
+        #if MAIN_APP
+        if picked.contains(item.id) {ActivityArtwork.prime(item,site:post.site)}
+        #endif
         RequestTrace.action(picked.contains(item.id) ? "image.select":"image.deselect",trace:post.id,values:RequestTrace.media(item))
     }
     @ViewBuilder private func videoSection(_ v:Resource)->some View {
@@ -436,6 +439,9 @@ struct Detail:View {
     }
     private func toggleVideo(_ v:Resource) {
         movie.toggle()
+        #if MAIN_APP
+        if movie {ActivityArtwork.prime(v,site:post.site)}
+        #endif
         RequestTrace.action(movie ? "video.select":"video.deselect",trace:post.id,values:RequestTrace.media(v))
     }
     private func platformVideo(_ v:Resource)->some View {
@@ -609,6 +615,9 @@ struct Detail:View {
         guard downloadQueueReady,!saving,pending==nil,captionExport==nil,hasMedia else{return}
         let assets=selected
         guard !assets.isEmpty else{return}
+        #if MAIN_APP
+        if let first=assets.first {ActivityArtwork.prime(first,site:post.site)}
+        #endif
         let caption=withText && hasCaption ? post.caption:nil
         let toAlbum=album,attempts=retries,format=preference,work=post
         notice=""

@@ -82,7 +82,7 @@ struct HistorySource: Sendable {
         let listings = HistoryListing.build(records: records, transfers: transfers, hiddenDates: hidden)
         try Task.checkCancellation()
         completed = listings.sorted(by: HistoryListing.precedes)
-        favorites = HistoryFavorites.load()
+        favorites = try HistoryItem.favoriteKeysForReading()
     }
 
     func cursor(for query: HistoryQuery) throws -> HistoryCursor {

@@ -13,6 +13,8 @@ import Foundation
     private var overview: Overview?
     private var pinned: Task<ActivityArtwork.Cover, Never>?
     private var loading: Task<Void, Never>?
+    private var waiting: ActivityArtwork.Subscription?
+    private var focusedAsset: UUID?
     private var revision = UUID()
     private var attempted: Lookup?
 
@@ -162,10 +164,11 @@ import Foundation
     }
 
     private func use(_ row: Transfer) {
-        if focused != row.id {
+        if focused != row.id || (focusedAsset != nil && focusedAsset != row.asset.id) {
             cancel()
             focused = row.id
         }
+        focusedAsset = row.asset.id
         if !ActivityArtwork.enabled { picture = nil }
         else if picture == nil { picture = ActivityArtwork.cached(row.asset.id) }
     }
@@ -189,7 +192,7 @@ import Foundation
         let index = items.indices.first { items[$0].id == focused && items[$0].active }
         guard let row = index.map({ items[$0] })
                 ?? Self.focus(items, current: focused, first: lead?.id) else { return }
-        if row.id != focused { use(row) }
+        if row.id != focused || focusedAsset != row.asset.id { use(row) }
         // Reuse any cached preview while waiting. Don't start a separate
         // poster request ahead of admission into the download queue.
         guard !row.pendingAdmission else { return }
@@ -205,16 +208,26 @@ import Foundation
         loading?.cancel()
         let token = UUID()
         revision = token
+        let id = row.id, asset = row.asset.id
+        let receive: @MainActor (Data) -> Void = { [weak self] data in
+            guard let self, self.revision == token, self.focused == id, self.focusedAsset == asset,
+                  self.picture == nil, ActivityArtwork.enabled else { return }
+            self.waiting = nil
+            self.picture = data
+            update(data)
+        }
+        // A gallery image can arrive after the first cache lookup or a
+        // completed poster miss. Subscribe before the lookup, not on a timer.
+        waiting = ActivityArtwork.Subscription(asset) { [weak self] bytes in
+            guard let self, self.revision == token else { return }
+            self.loading?.cancel()
+            receive(bytes)
+        }
         loading = Task { [weak self] in
             guard !Task.isCancelled, self?.revision == token else { return }
             let started = RequestTrace.now
             var origin = "preview"
             var data = await ActivityArtwork.read(row.asset, site: row.site, local: row)
-            if data == nil, !Task.isCancelled, source == .initial {
-                try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled, self?.revision == token else { return }
-                data = await ActivityArtwork.read(row.asset, site: row.site, local: row)
-            }
             if data == nil, initial, !Task.isCancelled {
                 origin = "local-library"
                 data = await ActivityArtwork.archived(row.asset, site: row.site, source: row.source)
@@ -230,9 +243,7 @@ import Foundation
                 "activity_batch": row.liveBatch.map { RequestTrace.short($0) } ?? "legacy",
                 "thumbnail_bytes": String(data?.count ?? 0), "kind": row.asset.kind.rawValue
             ])
-            guard let data, picture == nil else { return }
-            picture = data
-            update(data)
+            if let data { receive(data) }
         }
     }
 
@@ -289,6 +300,8 @@ import Foundation
 
     func cancel() {
         focused = nil
+        focusedAsset = nil
+        waiting = nil
         picture = nil
         attempted = nil
         revision = UUID()

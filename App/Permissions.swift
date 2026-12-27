@@ -46,7 +46,6 @@ struct PermissionsView:View {
     @State private var lastShare=ShareAccess.lastVisit
     @State private var report=BackgroundStatus.latest()
     @State private var lowPower=ProcessInfo.processInfo.isLowPowerModeEnabled
-    @ObservedObject private var continued=ContinuedDownloads.shared
 
     private func label(_ status:PHAuthorizationStatus)->String {
         switch status {
@@ -90,7 +89,7 @@ struct PermissionsView:View {
                 Text("实时活动显示进度。每批仅在完成或出错时通知一次，轻点查看本次下载。粘贴提示由系统显示。")
             }
             Section {
-                LabeledContent("传输方式",value:continued.mode)
+                LabeledContent("传输方式",value:tr("系统后台传输"))
                 LabeledContent("后台刷新",value:refresh == .available ? tr("可用"):refresh == .restricted ? tr("受限制"):tr("已关闭"))
                 LabeledContent("低电量模式",value:lowPower ? tr("已开启"):tr("已关闭"))
                 if let report {LabeledContent("上次后台下载",value:report.label)}

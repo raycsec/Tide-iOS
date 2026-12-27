@@ -108,7 +108,11 @@ struct ShareSceneReader: UIViewRepresentable {
 
     func updateUIView(_ view: Reader, context: Context) {
         view.identifier = $identifier
-        view.requestDisplay(phase == .active ? onFirstDisplay : nil)
+        if phase == .active {
+            view.requestDisplay(onFirstDisplay)
+        } else {
+            view.requestDisplay(nil)
+        }
     }
 
     static func dismantleUIView(_ view: Reader, coordinator: ()) {
@@ -161,7 +165,7 @@ final class ShareReceiver: NSObject, UNUserNotificationCenterDelegate {
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler(DownloadResults.Notice.batchID(in: notification.request) != nil ? [.banner, .list] : [])
+        completionHandler(DownloadResults.Notice.batchID(in: notification.request) != nil ? [.banner] : [])
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,

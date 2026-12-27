@@ -348,7 +348,7 @@ struct HistoryItem:Codable,Identifiable {
                         """)
                     guard bytes > 0, bytes <= 1024 * 1024 else { return [] }
                     return try db.page(before: nil, limit: firstWindow, favoritesOnly: false,
-                                       search: "", excluding: [])
+                                       search: "", excluding: [], strict: true)
                 }
                 // Check after ending the read transaction. A writer in the
                 // other process could have committed during the snapshot.
@@ -413,8 +413,12 @@ struct HistoryItem:Codable,Identifiable {
         }
     }
 
+    static func favoriteKeysForReading() throws -> Set<String> {
+        try withDatabase(whenEmpty: HistoryFavorites.legacy) { try $0.favorites() }
+    }
+
     static func favoriteKeys() -> Set<String> {
-        do { return try withDatabase(whenEmpty: HistoryFavorites.legacy) { try $0.favorites() } }
+        do { return try favoriteKeysForReading() }
         catch {
             report(error, fallback: .unreadable)
             return HistoryFavorites.legacy()

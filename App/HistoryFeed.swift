@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SQLite3
 
 /// Convert continuous scroll updates into three boundaries. Ignore initial
 /// layout and top overscroll, even with a large iPad window or a short list.
@@ -24,7 +25,23 @@ enum HistoryPageEdge: Equatable, Sendable {
     private(set) var selected: HistoryListing?
     private(set) var loaded = false
     private(set) var loading = false
-    private(set) var failed = false
+    enum ReadIssue: Equatable, Sendable {
+        case busy, space, unavailable
+
+        init(_ error: Error) {
+            switch error {
+            case HistorySQLite.Failure.sqlite(let code) where code & 255 == SQLITE_BUSY || code & 255 == SQLITE_LOCKED:
+                self = .busy
+            case HistorySQLite.Failure.space:
+                self = .space
+            default:
+                self = .unavailable
+            }
+        }
+    }
+
+    private(set) var readIssue: ReadIssue?
+    var failed: Bool { readIssue != nil }
     private(set) var hasMore = false
     private(set) var writing = Set<String>()
 
@@ -151,7 +168,7 @@ enum HistoryPageEdge: Equatable, Sendable {
             hasMore = false
         }
         loading = true
-        failed = false
+        readIssue = nil
         let fixture = fixture
         task = Task {
             defer {
@@ -161,8 +178,7 @@ enum HistoryPageEdge: Equatable, Sendable {
                     task = nil
                 }
             }
-            do {
-                if debounce { try await Task.sleep(for: .milliseconds(180)) }
+            @MainActor func load() async throws {
                 try Task.checkCancellation()
                 let source: HistorySource
                 if let cache, cache.version == query.version {
@@ -221,9 +237,23 @@ enum HistoryPageEdge: Equatable, Sendable {
                 cursor = next
                 hasMore = next.hasMore
                 loaded = true
+            }
+            do {
+                if debounce { try await Task.sleep(for: .milliseconds(180)) }
+                // A second process may be finishing its import. Retry one
+                // visible read only, never a long import or speculative page.
+                let deadline = ContinuousClock.now + .seconds(2)
+                do { try await load() }
+                catch where !preparing && ReadIssue(error) == .busy && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(180))
+                    try await load()
+                }
             } catch {
                 guard !Task.isCancelled, !preparing else { return }
-                failed = true
+                readIssue = ReadIssue(error)
+                if case HistorySQLite.Failure.sqlite(let code) = error {
+                    DiagnosticLog.record(.operationError, code: Int(code), fields: ["operation": "history.read"])
+                }
             }
         }
     }

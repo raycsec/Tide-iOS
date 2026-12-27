@@ -51,6 +51,7 @@ struct ActivityThumbnail: View {
     var side: CGFloat = 32
     var circular = false
     @Environment(\.displayScale) private var scale
+    @Environment(\.redactionReasons) private var redaction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isLuminanceReduced) private var dimmed
 
@@ -62,7 +63,7 @@ struct ActivityThumbnail: View {
     }()
 
     private var bitmap: UIImage? {
-        guard let data = state.picture, !data.isEmpty,
+        guard !redaction.contains(.privacy), let data = state.picture, !data.isEmpty,
               data.count <= TransferAttributes.ContentState.thumbnailLimit else { return nil }
         let pixels = min(96, max(1, Int((side * scale).rounded(.up))))
         var key = data
@@ -86,8 +87,8 @@ struct ActivityThumbnail: View {
     }
 
     var body: some View {
-        let quiet = reduceMotion || dimmed
         let image = bitmap
+        let quiet = reduceMotion || dimmed || image == nil
         let mask = RoundedRectangle(cornerRadius: circular ? side / 2 : side * 0.22,
                                     style: circular ? .circular : .continuous)
         ZStack {
@@ -112,42 +113,78 @@ struct ActivityThumbnail: View {
     }
 }
 
-/// Both the detached minimal island and the limited-width trailing region
-/// fit inside a 28 pt circle. Only the detached view needs its own artwork.
+/// A compact pair already has its thumbnail in the leading region. A
+/// detached minimal presentation must keep the subject through completion.
+private enum IslandReadout: Equatable {
+    case progress(Double)
+    case bytes(String)
+    case status(String)
+
+    init(_ state: TransferAttributes.ContentState, stale: Bool) {
+        if stale { self = .status("clock") }
+        else if state.ended { self = .status(state.statusSymbol) }
+        else if state.showsBytes, let amount = state.amountBytes { self = .bytes(amount) }
+        else if let fraction = state.fraction { self = .progress(fraction) }
+        else { self = .status(state.statusSymbol) }
+    }
+}
+
 private struct IslandGauge: View {
     let state: TransferAttributes.ContentState
     let artwork: Bool
     let stale: Bool
+    @Environment(\.redactionReasons) private var redaction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isLuminanceReduced) private var dimmed
 
+    private func symbol(_ name: String, size: CGFloat) -> some View {
+        Image(systemName: name)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(state.statusTint)
+            .contentTransition(reduceMotion || dimmed ? .identity : .symbolEffect(.replace))
+    }
+
     var body: some View {
-        let quiet = reduceMotion || dimmed
-        let bytes = !stale && state.showsBytes ? state.amountBytes : nil
-        let ring = stale || bytes != nil ? nil : state.fraction
-        let showSymbol = stale || !state.hasAmount || state.ended || !artwork
+        let picture = artwork && !redaction.contains(.privacy) && state.picture?.isEmpty == false
         ZStack {
-            if let value = ring {
+            switch IslandReadout(state, stale: stale) {
+            case .progress(let value):
                 Circle().strokeBorder(.primary.opacity(0.2), lineWidth: 2.5)
                 Circle().inset(by: 1.25).trim(from: 0, to: CGFloat(value))
                     .stroke(Color.tide, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-                    .animation(quiet ? nil : .smooth(duration: 0.28), value: value)
-            }
-            if artwork && !state.ended {
-                ActivityThumbnail(state: state, side: ring == nil ? 24 : 18, circular: true)
-                    .opacity(showSymbol || bytes != nil ? 0.25 : 1)
-            }
-            if let bytes {
-                Text(verbatim: bytes.split(whereSeparator: \.isWhitespace).joined(separator: "\n"))
-                    .font(.system(size: 10, weight: .bold).monospacedDigit())
-                    .lineLimit(2).minimumScaleFactor(0.75).multilineTextAlignment(.center)
-                    .frame(width: 22, height: 22)
-            } else if showSymbol {
-                Image(systemName: stale ? "clock" : state.statusSymbol)
-                    .font(.system(size: ring == nil ? 16 : 12, weight: .semibold))
-                    .foregroundStyle(state.statusTint)
-                    .contentTransition(quiet ? .identity : .symbolEffect(.replace))
+                    .animation(reduceMotion || dimmed ? nil : .smooth(duration: 0.28), value: value)
+                if artwork {
+                    ActivityThumbnail(state: state, side: 18, circular: true)
+                } else {
+                    symbol(state.statusSymbol, size: 12)
+                }
+            case .bytes(let bytes):
+                if picture {
+                    ActivityThumbnail(state: state, side: 24, circular: true)
+                    Text(verbatim: bytes.filter { !$0.isWhitespace })
+                        .font(.system(size: 9, weight: .bold).monospacedDigit()).fontWidth(.compressed)
+                        .lineLimit(1).minimumScaleFactor(0.82)
+                        .frame(width: 22, height: 10)
+                        .foregroundStyle(.white).background(.black, in: Capsule())
+                        .offset(y: 5)
+                } else {
+                    Text(verbatim: bytes.split(whereSeparator: \.isWhitespace).joined(separator: "\n"))
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .lineLimit(2).minimumScaleFactor(0.75).multilineTextAlignment(.center)
+                        .frame(width: 22, height: 22)
+                }
+            case .status(let name):
+                if picture {
+                    ActivityThumbnail(state: state, side: 21, circular: true)
+                        .offset(x: -1.5, y: -1.5)
+                    symbol(name, size: 8)
+                        .frame(width: 12, height: 12)
+                        .background(.black, in: Circle())
+                        .offset(x: 4.75, y: 4.75)
+                } else {
+                    symbol(name, size: 16)
+                }
             }
         }
         .frame(width: 26, height: 26)
@@ -340,12 +377,14 @@ struct DownloadActivityView: View {
     let state: TransferAttributes.ContentState
     var expanded = false
     var stale = false
+    @Environment(\.redactionReasons) private var redaction
 
     private var name: some View {
         Text(verbatim: state.current?.name ?? state.overview?.groupTitle ?? title)
             .font(.headline).lineLimit(1).truncationMode(.middle)
             .frame(maxWidth: .infinity, alignment: .leading)
             .privacySensitive()
+            .accessibilityHidden(redaction.contains(.privacy))
     }
 
     private var lockHeader: some View {

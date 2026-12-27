@@ -1,5 +1,10 @@
 import Foundation
 import SQLite3
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// A connection belongs to the history store. Neither handles nor column
 /// pointers escape a query. Errors carry result codes, never paths or SQL.
@@ -24,6 +29,21 @@ final class HistorySQLite {
 
     private let handle: OpaquePointer
 
+    // The Unix VFS checks every component with SQLITE_OPEN_NOFOLLOW.
+    // Resolve OS container aliases (/var -> /private/var) only above our
+    // Transfers folder. Leave that folder and the database leaf untouched.
+    private static func openPath(_ file: URL) -> String {
+        #if canImport(Darwin) || canImport(Glibc)
+        let folder = file.deletingLastPathComponent()
+        let container = folder.deletingLastPathComponent()
+        guard let resolved = realpath(container.path, nil) else { return file.path }
+        defer { free(resolved) }
+        return String(cString: resolved) + "/" + folder.lastPathComponent + "/" + file.lastPathComponent
+        #else
+        return file.path
+        #endif
+    }
+
     init(_ file: URL, create: Bool) throws {
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW
@@ -34,10 +54,11 @@ final class HistorySQLite {
         #else
         let options = flags
         #endif
-        let result = sqlite3_open_v2(file.path, &db, options, nil)
+        let result = sqlite3_open_v2(Self.openPath(file), &db, options, nil)
         guard result == SQLITE_OK, let db else {
+            let code = db.map { sqlite3_extended_errcode($0) } ?? result
             if let db { sqlite3_close_v2(db) }
-            throw Failure.sqliteCode(result)
+            throw Failure.sqliteCode(code == SQLITE_OK ? result : code)
         }
         handle = db
         try Self.check(sqlite3_busy_timeout(db, 1_500))

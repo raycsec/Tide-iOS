@@ -185,7 +185,7 @@ def executable(archive, folder, info):
 
 
 def background_issues(app, identifier):
-    # 与 ProcessingPolicy.identifier 和 ContinuedDownloads.permittedID 一致。
+    # 与 ProcessingPolicy.identifier 一致。
     modes = app.get("UIBackgroundModes")
     if not isinstance(modes, list) or "processing" not in modes:
         yield "缺少后台处理模式 processing"
@@ -196,9 +196,6 @@ def background_issues(app, identifier):
     if not any(v.endswith(".finalize") and len(v) > len(".finalize")
                and "*" not in v and "$" not in v for v in allowed):
         yield "缺少可用于后台收尾的明确 .finalize 标识"
-    base = identifier + ".downloadBatch."
-    if base + "*" not in allowed and base + "current" not in allowed:
-        yield "持续处理标识与主应用不匹配，请核对当前 Bundle ID 后的 .downloadBatch.* 或 .downloadBatch.current"
 
 
 def inspect(archive):
@@ -218,11 +215,11 @@ def inspect(archive):
     binary = executable(archive, root, app)
     print(f"通过  主应用版本 {expected[0]}，构建号 {expected[1]}")
     if identifier != "app.raysec.tide":
-        print("说明  主应用 Bundle ID 已更改，按当前值核对扩展和持续处理标识。群组仍须使用原名称。")
+        print("说明  主应用 Bundle ID 已更改，按当前值核对扩展标识。群组仍须使用原名称。")
     errors, doubts = [], []
     doubts.extend(background_issues(app, identifier))
     if not doubts:
-        print("通过  已声明后台收尾和持续处理标识")
+        print("通过  已声明后台处理模式和收尾标识")
     urls = app.get("CFBundleURLTypes")
     if isinstance(urls, list) and any(isinstance(v, dict) and isinstance(v.get("CFBundleURLSchemes"), list)
                                       and "tide" in v["CFBundleURLSchemes"] for v in urls):

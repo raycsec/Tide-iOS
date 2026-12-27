@@ -78,8 +78,23 @@ enum ActivityArtwork {
     // bounds images retained during rapid scrolling through large albums.
     @MainActor private static var queue = [UUID]()
     @MainActor private static var warming: Task<Void, Never>?
+    @MainActor private static var selected: UUID?
+    @MainActor private static var selection: Task<Void, Never>?
     @MainActor private static var encoding = [UUID: Task<Data?, Never>]()
     @MainActor private static var epoch = UUID()
+    @MainActor private static weak var waiting: Subscription?
+
+    /// Only the currently focused transfer consumes late gallery pixels.
+    /// Its owner drops the reference on focus change, cancellation or reset.
+    @MainActor final class Subscription {
+        fileprivate let item: UUID
+        fileprivate let receive: @MainActor (Data) -> Void
+        init(_ item: UUID, receive: @escaping @MainActor (Data) -> Void) {
+            self.item = item
+            self.receive = receive
+            ActivityArtwork.waiting = self
+        }
+    }
 
     @MainActor private static func retainPreview(_ image: UIImage, id: UUID) -> Bool {
         guard enabled, let cg = image.cgImage, max(cg.width, cg.height) <= 1280,
@@ -89,9 +104,18 @@ enum ActivityArtwork {
     }
 
     @MainActor static func rememberCover(_ image: UIImage, itemID: UUID) {
-        guard retainPreview(image, id: itemID), !queue.contains(itemID) else { return }
-        if queue.count == 6 { queue.removeFirst() }
-        queue.append(itemID)
+        guard retainPreview(image, id: itemID) else { return }
+        enqueue(itemID)
+    }
+
+    @MainActor private static func enqueue(_ itemID: UUID) {
+        guard !queue.contains(itemID) else { return }
+        if queue.count >= 6 {
+            guard let slot = queue.firstIndex(where: { $0 != selected && $0 != waiting?.item }) else { return }
+            queue.remove(at: slot)
+        }
+        if itemID == waiting?.item || itemID == selected { queue.insert(itemID, at: 0) }
+        else { queue.append(itemID) }
         guard warming == nil else { return }
         warming = Task(priority: .utility) {
             while !Task.isCancelled, !queue.isEmpty {
@@ -102,16 +126,49 @@ enum ActivityArtwork {
         }
     }
 
+    /// Start on selection, before duplicate checking, permission prompts or
+    /// submission. Never delay resume(), fetch a URL, enumerate a gallery or
+    /// run an image decoder on the main actor to build the initial state.
+    @MainActor static func prime(_ item: Resource, site: Site) {
+        guard enabled else { return }
+        if selected != item.id {
+            selection?.cancel()
+            selection = nil
+            selected = item.id
+        }
+        guard cached(item.id) == nil, encoding[item.id] == nil else { return }
+        if visible.object(forKey: item.id as NSUUID) != nil {
+            queue.removeAll { $0 == item.id }
+            enqueue(item.id)
+            return
+        }
+        guard selection == nil else { return }
+        let ticket = epoch
+        selection = Task(priority: .utility) {
+            let input = [item.preview, item.photoSource].compactMap { $0 }
+                + (item.kind == .video ? [] : Array(item.urls.prefix(10)))
+            let image = await ImagePipeline.shared.existingPreview(input, site: site, join: false)
+            guard !Task.isCancelled, epoch == ticket, selected == item.id else { return }
+            selection = nil
+            if let image { rememberCover(image, itemID: item.id) }
+        }
+    }
+
     static var enabled: Bool {
         Space.defaults.object(forKey: "activity") as? Bool != false &&
             Space.defaults.object(forKey: "activity.cover") as? Bool != false
     }
 
     @MainActor static func remember(_ image: UIImage, item: Resource) {
-        _ = retainPreview(image, id: item.id)
+        guard retainPreview(image, id: item.id) else { return }
+        if item.id == selected || item.id == waiting?.item { enqueue(item.id) }
     }
     @MainActor static func purge() {
         epoch = UUID()
+        selection?.cancel()
+        selection = nil
+        selected = nil
+        waiting = nil
         warming?.cancel()
         warming = nil
         queue.removeAll()
@@ -147,6 +204,14 @@ enum ActivityArtwork {
             if enabled, let bytes {
                 covers.setObject(bytes as NSData, forKey: id as NSUUID, cost: bytes.count)
                 visible.removeObject(forKey: id as NSUUID)
+                if selected == id { selected = nil; selection?.cancel(); selection = nil }
+                if let observer = waiting, observer.item == id {
+                    // Never retain a superseded presentation via a late encoder.
+                    Task { @MainActor [weak observer] in
+                        guard let observer, waiting === observer, epoch == ticket, enabled else { return }
+                        observer.receive(bytes)
+                    }
+                }
             }
         }
         return enabled && !Task.isCancelled ? bytes : nil
@@ -209,6 +274,11 @@ enum ActivityArtwork {
     // leaves any preview still in use by the gallery running.
     static func poster(_ item:Resource, site:Site) async -> Data? {
         let ticket = await epoch
+        #if os(iOS)
+        // Cache reads already ran. A background callback may never start
+        // an additional network request solely for the activity artwork.
+        guard await MainActor.run(body: { UIApplication.shared.applicationState == .active }) else { return nil }
+        #endif
         guard enabled, !Task.isCancelled, let url = item.preview,
               WebLink.isPublic(url), let key = requestKey(url),
               item.photoSource.flatMap(requestKey) != key,

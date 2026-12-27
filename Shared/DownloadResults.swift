@@ -25,6 +25,7 @@ struct DownloadResults {
         let title: String
         let subtitle: String
         let body: String
+        let isSuccess: Bool
         var identifier: String { Self.prefix + batch.uuidString }
 
         static func batchID(for identifier: String) -> UUID? {
@@ -157,6 +158,7 @@ struct DownloadResults {
         let count = totals.total > 1 ? fmt("%ld 项", totals.total) : ""
         let subtitle = [count, String(name.prefix(36))].filter { !$0.isEmpty }.joined(separator: " · ")
         let body = [state.detail, state.resultAction].compactMap { $0 }.joined(separator: " · ")
-        return Notice(batch: batch, focus: focus, title: state.resultTitle, subtitle: subtitle, body: body)
+        return Notice(batch: batch, focus: focus, title: state.resultTitle, subtitle: subtitle, body: body,
+                      isSuccess: totals.done == totals.total && totals.missing == 0)
     }
 }

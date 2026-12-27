@@ -56,7 +56,6 @@ extension ActivityTotals {
     private var lastState: State?
     private var closing = [String: Completion]()
     private var dismissed = false
-    private var requestFailed = false
     private var presentation = ActivityPresentation()
 
     init(rows: (@MainActor (Set<UUID>) -> [Transfer])? = nil) {
@@ -64,12 +63,6 @@ extension ActivityTotals {
     }
 
     var hasActiveCard: Bool { current.map(usable) ?? false }
-    // A user dismissal, disabled preference or a background-only start must
-    // never be mistaken for a request failure and bring up a second Island.
-    var canUseSystemFallback: Bool {
-        requestFailed && !dismissed && current == nil && !pending.isEmpty && enabled
-    }
-
     private var enabled: Bool {
         Space.defaults.object(forKey: "activity") as? Bool != false &&
             ActivityAuthorizationInfo().areActivitiesEnabled
@@ -96,7 +89,7 @@ extension ActivityTotals {
     }
 
     func start(_ title: String, intent: Bool = false, post: Post? = nil, submitted: [Transfer] = []) {
-        guard !pending.isEmpty, !dismissed, current == nil, !ContinuedDownloads.shared.isManaging,
+        guard !pending.isEmpty, !dismissed, current == nil,
               intent || UIApplication.shared.applicationState == .active, enabled else { return }
         // The rows may already contain a synchronous failure or a resumed
         // transfer's saved bytes. Never start a restored batch at a fake 0%.
@@ -115,13 +108,24 @@ extension ActivityTotals {
         let attributes = TransferAttributes(title: text.isEmpty ? tr("拾流") : text, batchID: batchID)
         presentation.configure(post: post)
         let state = snapshot(items, attributes: attributes)
+        var initial = state
+        func request(_ value: State) throws -> Card {
+            try Card.request(attributes: attributes,
+                             content: ActivityContent(state: value, staleDate: Date(timeIntervalSinceNow: 1800)),
+                             pushType: nil)
+        }
         do {
-            current = try Card.request(attributes: attributes,
-                                       content: ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: 1800)),
-                                       pushType: nil)
-            requestFailed = false
+            do {
+                current = try request(state)
+            } catch {
+                // A payload may exceed the OS budget even after measuring
+                // the encoded state. Try once without pixels, then update
+                // the same card. Never start an OS-branded second activity.
+                guard state.picture != nil, enabled else { throw error }
+                initial.picture = nil
+                current = try request(initial)
+            }
         } catch {
-            requestFailed = true
             DiagnosticLog.record(.operationError,task:presentation.lead?.id,trace:presentation.lead?.traceID,
                 fields:RequestTrace.error(error).merging(["operation":"activity.request",
                     "activity_batch":RequestTrace.short(batchID)]){$1})
@@ -132,12 +136,13 @@ extension ActivityTotals {
         }
         DiagnosticLog.record(.operation,task:presentation.lead?.id,count:items.count,trace:presentation.lead?.traceID,fields:[
             "operation":"activity.request","activity_batch":RequestTrace.short(batchID),
-            "thumbnail_bytes":String(state.picture?.count ?? 0)
+            "thumbnail_bytes":String(initial.picture?.count ?? 0)
         ])
-        lastState = state
+        lastState = initial
         lastSnapshot = nil
         if let current {
             JoinedBatches.save(items, for: current)
+            if initial != state { publish(state, to: current) }
             loadCurrent(items, card: current)
         }
     }
@@ -253,7 +258,6 @@ extension ActivityTotals {
         writing = nil
         lastState = nil
         lastSnapshot = nil
-        requestFailed = false
     }
 
     private func reset() {
@@ -353,13 +357,8 @@ extension ActivityTotals {
     func restore(_ rows: [Transfer]) {
         guard enabled else { preferenceChanged(false, rows: rows); return }
         let active = rows.filter(\.active)
-        let systemManaged = ContinuedDownloads.shared.isManaging
         if let card = current, !usable(card) { detach(); dismissed = true }
         if dismissed && !active.contains(where: { members.contains($0.id) }) { reset() }
-        if systemManaged, let current {
-            finish(current, state: nil, after: writing, animate: false)
-            detach()
-        }
         for card in Card.activities where card.id != current?.id && closing[card.id] == nil && usable(card) {
             let state = card.content.state
             if state.ended {
@@ -376,10 +375,9 @@ extension ActivityTotals {
                 final.current = recovered.select(restored)
                 final = final.withThumbnail(recovered.picture,attributes:card.attributes)
                 let art = final.phase.retain ? recovered.finalPicture(restored) : nil
-                finish(card, state: final, after: nil, animate: !systemManaged, artwork:art)
-            } else if current == nil, !restored.isEmpty, !dismissed, !systemManaged {
+                finish(card, state: final, after: nil, animate: true, artwork:art)
+            } else if current == nil, !restored.isEmpty, !dismissed {
                 current = card
-                requestFailed = false
                 batchID = card.attributes.batchID ?? batchID
                 members.formUnion(restored.map(\.id))
                 for row in restored.reversed() { presentation.include(row) }
@@ -489,7 +487,7 @@ extension ActivityTotals {
                 ])
                 if animate && !shortened && card.activityState != .dismissed {
                     await card.update(ActivityContent(state: final, staleDate: nil))
-                    if !shortened && (assertion != .invalid || UIApplication.shared.applicationState == .active) {
+                    if state.phase.retain, !shortened, assertion != .invalid || UIApplication.shared.applicationState == .active {
                         let delay = Task<Void, Never> { try? await Task.sleep(for: ActivityTiming.island) }
                         wait = delay
                         await delay.value

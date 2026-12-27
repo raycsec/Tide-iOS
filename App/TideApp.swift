@@ -12,7 +12,6 @@ final class Lifecycle:NSObject,UIApplicationDelegate {
         #endif
         UNUserNotificationCenter.current().delegate=ShareReceiver.shared
         ProcessingWindow.shared.register()
-        ContinuedDownloads.shared.register()
         // Only registration belongs to launch. A visible scene will start
         // its own read. Headless sessions and BG tasks have separate entry points.
         SystemDiagnostics.start()
@@ -643,6 +642,7 @@ struct Root:View {
     private func activate(){
         guard firstDisplay,sceneActive else{return}
         if needsActivation {
+            Task(priority: .utility) { await DownloadNotifications.removeStaleResults() }
             // Warm just the first history page. A foreground search or a
             // queued handoff takes precedence over speculative work.
             if tab==0 && incoming.pending==nil && !incoming.hasDelivery(in:shareSceneID) {

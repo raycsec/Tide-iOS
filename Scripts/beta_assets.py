@@ -146,7 +146,7 @@ def inspect_ipa(path: Path, adhoc: bool):
                         and any("tide" in u["CFBundleURLSchemes"] for u in d["CFBundleURLTypes"]),
                         "Missing Live Activities, processing or URL scheme")
                 require(set(d["BGTaskSchedulerPermittedIdentifiers"]) ==
-                        {APP + ".finalize", APP + ".downloadBatch.*"}, "Incorrect background identifiers")
+                        {APP + ".finalize"}, "Incorrect background identifiers")
             binary = package.getinfo(folder + target)
             require(0 < binary.file_size <= 96 * MIB, "Invalid executable size")
             identities.append(executable(package.read(binary), adhoc, suffix != ".activity"))
