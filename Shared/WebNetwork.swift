@@ -140,6 +140,34 @@ enum WebNetwork {
         return (data,length)
     }
 
+    /// Verify one published original, never the whole rendition list. Reuse
+    /// the range proof for the transfer and cancel even if Range is ignored.
+    static func redOriginalMissing(_ url: URL) async -> Bool {
+        guard WebLink.isPublic(url), !Task.isCancelled, SizeHeader.rangeProof(url) == nil else { return false }
+        var request = Resolver.request(url, site: .red)
+        request.timeoutInterval = 3
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        do {
+            let (bytes, response) = try await client.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { return false }
+            switch http.statusCode {
+            case 401, 403, 404, 410, 451: return true
+            case 200, 206:
+                let mime = http.mimeType?.lowercased() ?? ""
+                if mime.hasPrefix("image/") || mime.contains("html") || mime.contains("json") ||
+                    mime.contains("xml") || mime.contains("mpegurl") { return true }
+                if let length = SizeHeader.length(http) { SizeHeader.record(url, metadata: ["size": length]) }
+                return false
+            default: return false
+            }
+        } catch {
+            // A transient network error is not evidence that the original is gone.
+            return false
+        }
+    }
+
     /// Remove only definitive failures. Many CDNs disallow HEAD while a GET
     /// with the same URL works, so a 403, timeout or 405 is not grounds to drop.
     static func check(_ url:URL,kind:Kind) async->Bool? {

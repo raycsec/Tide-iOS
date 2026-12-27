@@ -475,7 +475,10 @@ struct Detail:View {
                     Image(systemName:"chevron.right").font(.caption)
                 }.multilineTextAlignment(.leading).padding(15).background(Color.surface,in:.rect(cornerRadius:17))
             }.buttonStyle(.plain)
-
+            if post.site == .red, !post.videos.contains(where: { $0.redVideoSource == .original }) {
+                Text("此笔记未提供可用原片，播放版本可能含有水印。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .task(id:v.id){
             guard history==nil else{return}
@@ -710,7 +713,7 @@ struct Detail:View {
                             HStack(spacing:12) {
                                 VStack(alignment:.leading,spacing:4){
                                     Text(v.resolution+(v.fpsLabel.isEmpty ? "":" · "+v.fpsLabel)).font(.body.weight(.semibold))
-                                    let info=[v.codec ?? "",v.tag==v.resolution ? "":tr(v.tag),v.rate>0 ? String(format:"%.1f Mbps",Double(v.rate)/1e6):""].filter{!$0.isEmpty}
+                                    let info=[v.codec ?? "",tr(v.tag)==v.resolution ? "":tr(v.tag),v.rate>0 ? String(format:"%.1f Mbps",Double(v.rate)/1e6):""].filter{!$0.isEmpty}
                                     if !info.isEmpty {Text(info.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)}
                                 }
                                 Spacer()

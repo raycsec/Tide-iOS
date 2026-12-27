@@ -821,3 +821,9 @@
 "所选项目减少 %@，仍占用 %@。" = "Selected items decreased by %@. %@ remains.";
 "所选项目已减少 %@" = "Selected items decreased by %@";
 "已清理所选缓存，未测到磁盘占用变化。" = "Selected caches cleared. No measurable change in disk usage.";
+"平台原片" = "Platform original";
+"平台转码" = "Platform transcode";
+"投屏视频" = "Cast video";
+"只找到带水印的视频，已跳过。" = "Only watermarked videos were found. Video download skipped.";
+"原片暂时不可用，请稍后重新解析。" = "The original is unavailable. Try resolving the link again later.";
+"此笔记未提供可用原片，播放版本可能含有水印。" = "No original is available for this post. Playback copies may contain a watermark.";

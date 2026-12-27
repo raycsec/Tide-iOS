@@ -57,7 +57,7 @@ struct Resource: Codable, Identifiable, Hashable {
     var stream:StreamRef?
     var resolution:String {w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? tr("源文件") : tr(tag)}
     var quality:String {
-        let extra=[tag==resolution ? "" : tr(tag), fpsLabel,codec ?? "",rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000):""].filter{!$0.isEmpty}.joined(separator:" · ")
+        let extra=[tr(tag)==resolution ? "" : tr(tag), fpsLabel,codec ?? "",rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000):""].filter{!$0.isEmpty}.joined(separator:" · ")
         return resolution+(extra.isEmpty ? "" : " · "+extra)
     }
     var fpsLabel:String {
@@ -170,6 +170,8 @@ enum VideoProfile {
             guard (1...131072).contains(item.w), (1...131072).contains(item.h) else { return 0 }
             return Int64(item.w) * Int64(item.h)
         }
+        let original = a.redVideoSource == .original
+        if original != (b.redVideoSource == .original) { return original }
         let ap = area(a), bp = area(b)
         if ap != bp {return ap>bp}
         if (a.fps ?? 0) != (b.fps ?? 0){return (a.fps ?? 0)>(b.fps ?? 0)}
@@ -178,6 +180,14 @@ enum VideoProfile {
     static func index(_ list:[Resource],limit:Int)->Int? {
         guard !list.isEmpty else{return nil}
         let known=list.indices.filter{list[$0].w>0 && list[$0].h>0}
+        // AUTO preserves the published original even without dimensions. Cast
+        // URLs may also omit sizes. Keep HD ahead of the default cast URL.
+        if limit <= 0 {
+            if let original = list.firstIndex(where: { $0.redVideoSource == .original }) { return original }
+            if let cast = list.firstIndex(where: { $0.redVideoSource == .cast }),
+               (list[cast].w == 0 || list[cast].h == 0),
+               !known.contains(where: { min(list[$0].w, list[$0].h) > 720 }) { return cast }
+        }
         let all=known.isEmpty ? Array(list.indices):known
         var pool=all
         if limit>0 && !known.isEmpty {
@@ -369,7 +379,14 @@ enum Resolver {
         let platform=dest == .web ? site:dest
         switch platform {
         case .red:
-            if let post=red(page){return post}
+            if var post = red(page) {
+                if let index = post.videos.firstIndex(where: { $0.redVideoSource == .original }),
+                   let url = post.videos[index].urls.first, await WebNetwork.redOriginalMissing(url) {
+                    post.videos.remove(at: index)
+                    if post.videos.isEmpty { post.warning = tr("原片暂时不可用，请稍后重新解析。") }
+                }
+                return post
+            }
         case .douyin:
             if let post=douyin(page){return post}
             let id=page.url.absoluteString.one(#"(?:/(?:video|note|slides)/|modal_id=)(\d{12,22})"#)
@@ -472,7 +489,7 @@ enum Resolver {
                 // The still URL is not a video fallback when a stream is absent.
                 let info = photo["stream"] == nil ? live : photo
                 if info["stream"] != nil || info["media"] != nil || info["playAddr"] != nil || info["play_addr"] != nil {
-                    PlatformMedia.attachMotion(PlatformMedia.streams(info), to: &item)
+                    RedVideo.motion(info, to: &item)
                 }
             }
             if key.utf8.count <= 1024, !key.one(#"^([a-zA-Z0-9_./~-]+)$"#).isEmpty,
@@ -486,24 +503,7 @@ enum Resolver {
             if !item.urls.isEmpty { post.images.append(item) }
         }
         post.images = PlatformMedia.unique(post.images)
-        guard !note.protectedMedia, !movie.protectedMedia, !movie.obj("media").protectedMedia else { return post }
-        let streams = PlatformMedia.streams(movie)
-        for row in streams {
-            let links = PlatformMedia.videoURLs(row)
-            if links.isEmpty { continue }
-            let rate = Int(row.firstText("videoBitrate","video_bitrate","bitrate")) ?? 0
-            post.videos.append(Resource(kind: .video, urls: links, preview: post.cover, w: row.num("width"),
-                                        h: row.num("height"), rate: rate, fps: row.frames ?? movie.frames, codec: row.encoding))
-        }
-        let original = movie.obj("consumer").firstText("originVideoKey","origin_video_key")
-        if post.videos.isEmpty, !streams.contains(where: \.protectedMedia),
-           !movie.obj("media").obj("stream").protectedMedia, !movie.obj("stream").protectedMedia,
-           original.utf8.count <= 1024, !original.one(#"^([a-zA-Z0-9_./~-]+)$"#).isEmpty,
-           !original.contains(".."), !original.hasPrefix("/"),
-           let url = ("https://sns-video-bd.xhscdn.com/" + original).address {
-            post.videos = [Resource(kind: .video, urls: [url], preview: post.cover)]
-        }
-        post.videos = PlatformMedia.unique(post.videos)
+        if !note.protectedMedia { RedVideo.collect(movie, into: &post) }
         return post
     }
 
@@ -840,15 +840,20 @@ enum Resolver {
         let urls = videoTags.flatMap { tags[$0] ?? [] } + src
         let size: Object = ["width":tags["og:video:width"]?.first ?? "", "height":tags["og:video:height"]?.first ?? "",
                             "fps":tags["og:video:fps"]?.first ?? ""]
+        var markedVideo = false
         for raw in urls.prefix(WebLimits.alternatives) {
             guard let link = target(raw), WebLink.accepts(link, as: .video), WebLink.stream(link) == nil,
                   seen.insert(link).inserted,
                   WebLink.mediaKind(link) == .video || tags["og:video:type"]?.first == "video/mp4" ||
                     tags["twitter:player:stream:content_type"]?.first == "video/mp4" else { continue }
+            if site == .red && RedVideo.marked(link) { markedVideo = true; continue }
             let suffix = WebLink.suffix(link)
+            let label = site == .red ? RedVideo.Source.playback.rawValue :
+                (WebLink.movies.contains(suffix) ? suffix.uppercased() : "MP4")
             p.videos.append(Resource(kind:.video, urls:[link], preview:p.cover, w:size.num("width"), h:size.num("height"),
-                                     fps:size.frames, tag:WebLink.movies.contains(suffix) ? suffix.uppercased() : "MP4"))
+                                     fps:size.frames, tag:label))
         }
+        if markedVideo && p.videos.isEmpty { p.warning = tr(RedVideo.unavailable) }
         return p
     }
 }

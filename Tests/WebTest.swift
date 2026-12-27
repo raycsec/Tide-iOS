@@ -164,10 +164,90 @@ enum WebTest {
 /// Synthetic public metadata only. These fixtures never contact the sites.
 private enum SourceChecks {
     static func run() throws {
+        try redVideoSelection()
         try platformRows()
         try documents()
         limits()
         print("PASS: platform metadata, selected posts, Live Photos, multiple movies, article captions and bounded scans")
+    }
+
+    private static func redVideoSelection() throws {
+        func json(_ value: Object) throws -> String {
+            String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+        }
+        let link = URL(string: "https://www.xiaohongshu.com/discovery/item/test")!
+        func parse(_ movie: Object) throws -> Post {
+            let note: Object = ["title": "Clip", "desc": "Keep the caption", "video": movie,
+                                "imageList": [["url": "https://cdn.example.org/cover.jpg"]]]
+            let payload: Object = ["noteData": ["data": ["noteData": note]]]
+            let page = Resolver.Page(url: link, body: "window.__INITIAL_STATE__=" + (try json(payload)))
+            guard var post = Resolver.red(page) else { preconditionFailure("missing note") }
+            post.videos = PlatformMedia.unique(post.videos).sorted(by: VideoProfile.higher)
+            return post
+        }
+
+        let mini: Object = ["streamType": 259, "streamDesc": "MINI_APP_259", "videoBitrate": 5000000,
+                            "masterUrl": "https://cdn.example.org/export.mp4", "width": 720, "height": 1280]
+        let backup = "https://cdn.example.org/stream/1/110/309/export.mp4"
+        let web: Object = ["stream_type": 537, "video_bitrate": 810000, "video_codec": "h265", "fps": 30,
+                           "master_url": "https://cdn.example.org/play.mp4", "width": 720, "height": 1280,
+                           "backup_urls": [backup, "https://cdn.example.org/play.mp4?wm=1",
+                                           "https://cdn.example.org/other.mp4"]]
+        let meta: Object = ["video": ["width": 1080, "height": 1920, "drm_type": 0], "stream": ["h265": [web]]]
+        let streams: Object = ["stream": ["h264": [mini], "h265": [web]]]
+        var movie: Object = ["consumer": ["originVideoKey": "spectrum/demo"], "media": streams,
+                             "mediaV2": try json(meta)]
+        let post = try parse(movie)
+        precondition(post.videos.count == 2 && !post.needsRedVideoRefresh)
+        let source = post.videos[0], player = post.videos[1]
+        precondition(source.urls.map(\.absoluteString) == ["https://sns-video-bd.xhscdn.com/spectrum/demo"])
+        precondition(source.redVideoSource == .original && source.w == 1080 && source.h == 1920)
+        precondition(source.fps == nil && source.preview == post.images.first?.thumb)
+        precondition(player.redVideoSource == .playback && player.codec == "HEVC" && player.rate == 810000)
+        precondition(player.urls.map(\.lastPathComponent) == ["play.mp4", "other.mp4"])
+        precondition(ShortcutMedia.select(post, kind: "video", videoLimit: 0) == [source])
+        precondition(ShortcutMedia.select(post, kind: "video", videoLimit: 720) == [player])
+        precondition(post.clipGroups.first?.preferred(limit: 0, manual: player.id) == player)
+        let restored = try JSONDecoder().decode(Post.self, from: JSONEncoder().encode(post))
+        precondition(!restored.needsRedVideoRefresh && restored.videos.first?.redVideoSource == .original)
+        var legacy = post
+        legacy.videos[0].tag = ""
+        precondition(legacy.needsRedVideoRefresh)
+
+        movie.removeValue(forKey: "mediaV2")
+        let unknown = try parse(movie)
+        precondition(unknown.videos[0].w == 0 && unknown.videos[0].redVideoSource == .original)
+        precondition(unknown.clipGroups.first?.preferred(limit: 0)?.redVideoSource == .original)
+        precondition(unknown.clipGroups.first?.preferred(limit: 720)?.redVideoSource == .playback)
+        let signed = "https://sns-video-bd.xhscdn.com/file.mp4?a=1&b=2"
+        let direct = try parse(["consumer": ["original_video_url": signed]])
+        precondition(direct.videos.first?.urls.first?.absoluteString == signed)
+        let cast: Object = ["hd_screencast_stream": ["master_url": "https://cdn.example.org/cast.mp4",
+                                                       "width": 1920, "height": 1080]]
+        let castOnly = try parse(["media_v2": ["video": ["opaque1": try json(cast)]]])
+        precondition(castOnly.videos.first?.redVideoSource == .cast)
+
+        let castURL = "http://sns-video-v2.xhscdn.com/stream/1/110/301/hd.mp4"
+        movie["mediaV2"] = ["video": ["opaque1": ["hd_screencast_stream": castURL]]]
+        movie.removeValue(forKey: "consumer")
+        let noOriginal = try parse(movie)
+        precondition(noOriginal.clipGroups.first?.preferred(limit: 0)?.redVideoSource == .cast)
+        precondition(noOriginal.clipGroups.first?.preferred(limit: 720)?.redVideoSource == .playback)
+        let duplicate: Object = ["master_url": "https://cdn.example.org/export.mp4"]
+        let mixed = try parse(["media": streams, "mediaV2": ["stream": ["h264": [duplicate]]]])
+        precondition(mixed.videos.count == 1 && mixed.videos.first?.urls.first?.lastPathComponent == "play.mp4")
+
+        let denied: Object = ["stream_type": "309", "master_url": "https://cdn.example.org/export2.mp4"]
+        let flagged: Object = ["has_watermark": true, "master_url": "https://cdn.example.org/w.mp4"]
+        let blocked = try parse(["stream": ["h264": [mini, denied, flagged]]])
+        precondition(blocked.warning != nil && blocked.videos.isEmpty && !blocked.images.isEmpty && blocked.hasCaption)
+        let unsafe = try parse(["origin_video_key": "../file", "originVideoUrl": "https://xhscdn.com.example.org/file"])
+        precondition(unsafe.videos.isEmpty)
+        movie["consumer"] = ["origin_video_key": "demo/file"]
+        movie["mediaV2"] = ["video": ["drm_type": 1]]
+        let protected = try parse(movie)
+        precondition(protected.videos.isEmpty)
+        print("PASS: RedNote original, capped playback, watermarked backups, v2, DRM and legacy snapshots")
     }
 
     private static func platformRows() throws {

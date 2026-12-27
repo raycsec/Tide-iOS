@@ -22,7 +22,7 @@ extension Dictionary where Key==String, Value==Any {
         return nil
     }
     var encoding:String? {
-        let raw=[str("codecs"),str("codec"),str("videoCodec"),str("mimeType"),str("vcodec")].joined(separator:" ").lowercased()
+        let raw=[str("codecs"),str("codec"),str("videoCodec"),str("video_codec"),str("mimeType"),str("vcodec")].joined(separator:" ").lowercased()
         if raw.contains("av01") || raw.contains("av1"){return "AV1"}
         if raw.contains("hev") || raw.contains("hvc") || raw.contains("265") || raw.contains("dvh") {return "HEVC"}
         if raw.contains("avc") || raw.contains("264"){return "H.264"}

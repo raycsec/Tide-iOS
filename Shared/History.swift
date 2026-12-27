@@ -262,7 +262,7 @@ struct HistoryItem:Codable,Identifiable {
             let site=Site.detect(input)
             let id=Self.identity(site:site,url:input,title:"")
             let match=try? Self.withDatabase(whenEmpty: { nil }) { try $0.lookup(input:input,site:site,id:id) }
-            guard !Task.isCancelled,let match,let post=match.readSnapshot(),!post.images.isEmpty || !post.videos.isEmpty,
+            guard !Task.isCancelled,let match,let post=match.readSnapshot(),!post.needsRedVideoRefresh,!post.images.isEmpty || !post.videos.isEmpty,
                   HistoryFavorites.key(HistoryItem(post))==HistoryFavorites.key(match) else{return nil}
             return post
         }
