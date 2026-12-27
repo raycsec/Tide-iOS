@@ -23,6 +23,9 @@ jobs:
     timeout-minutes: 4
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
+      # A packaging-only push still builds, verifies and publishes the IPA.
+      # Leave any independent simulator checks in their original queue.
+      package_only: ${{ inputs.package_only || (github.event_name == 'push' && contains(github.event.head_commit.message, '[package-only]')) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -126,14 +129,14 @@ jobs:
         timeout-minutes: 32
         run: bash Scripts/screens.sh island
       - name: Check share delivery and result screen
-        if: ${{ needs.plan.outputs.mode == 'full' && !inputs.package_only && contains(github.event.head_commit.message, 'share-check') }}
+        if: ${{ needs.plan.outputs.mode == 'full' && needs.plan.outputs.package_only != 'true' && contains(github.event.head_commit.message, 'share-check') }}
         run: bash Scripts/screens.sh share
       - name: Check background transfers and Live Photos
-        if: ${{ needs.plan.outputs.mode == 'full' && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
+        if: ${{ needs.plan.outputs.mode == 'full' && needs.plan.outputs.package_only != 'true' && !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 31
         run: bash Scripts/screens.sh transport
       - uses: actions/upload-artifact@v6
-        if: always() && needs.plan.outputs.mode == 'full' && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/Build.txt') != ''
+        if: always() && needs.plan.outputs.mode == 'full' && needs.plan.outputs.package_only != 'true' && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/Build.txt') != ''
         with:
           name: Tide-background
           path: |
@@ -153,13 +156,13 @@ jobs:
             out/EmptyLaunch.png
           retention-days: 14
       - name: Check iPhone and Duo screens
-        if: ${{ needs.plan.outputs.mode == 'full' && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
+        if: ${{ needs.plan.outputs.mode == 'full' && needs.plan.outputs.package_only != 'true' && !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 28
         run: bash Scripts/screens.sh views
       # Keep system evidence independent of transfer and media failures.
       # A failed probe stays failed even when this fallback succeeds.
       - name: Capture system Live Activity after an interrupted simulator run
-        if: ${{ failure() && !cancelled() && !inputs.package_only && steps.package.outcome == 'success' && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/SystemExpanded.png') == '' }}
+        if: ${{ failure() && !cancelled() && needs.plan.outputs.package_only != 'true' && steps.package.outcome == 'success' && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/SystemExpanded.png') == '' }}
         timeout-minutes: 12
         run: bash Scripts/screens.sh island
       - uses: actions/upload-artifact@v6
@@ -173,7 +176,7 @@ jobs:
 
   ipad:
     needs: plan
-    if: ${{ needs.plan.outputs.mode != 'island' && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
+    if: ${{ needs.plan.outputs.mode != 'island' && needs.plan.outputs.package_only != 'true' && !contains(github.event.head_commit.message, 'share-check') }}
     concurrency:
       group: tide-ipad-tests-${{ github.ref_name }}
       cancel-in-progress: true

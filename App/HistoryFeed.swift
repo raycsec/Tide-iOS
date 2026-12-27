@@ -237,6 +237,7 @@ enum HistoryPageEdge: Equatable, Sendable {
                 cursor = next
                 hasMore = next.hasMore
                 loaded = true
+                if !append { HistoryItem.checkLegacyNotice() }
             }
             do {
                 if debounce { try await Task.sleep(for: .milliseconds(180)) }

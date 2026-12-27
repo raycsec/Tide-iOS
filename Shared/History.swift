@@ -403,12 +403,40 @@ struct HistoryItem:Codable,Identifiable {
         }
     }
 
+    /// A legacy message may predate the container path fix. Check once per
+    /// visible load, off the UI thread. Never create a library for this check.
+    /// The empty transaction exercises file, space and writer admission without
+    /// changing a record, replaying an old operation or growing the journal.
+    static func checkLegacyNotice() {
+        guard HistoryNotice.current == .legacyRecord else { return }
+        indexQueue.async {
+            guard HistoryNotice.current == .legacyRecord else { return }
+            do {
+                let writable = try withDatabase(whenEmpty: { false }) { db in
+                    try db.write { true }
+                }
+                if writable { HistoryNotice.dismiss(.legacyRecord) }
+            } catch {
+                // A real failure stays visible. Never turn a probe into a new alert.
+            }
+        }
+    }
+
     private static func report(_ error: Error, fallback: HistoryNotice) {
         if error is CancellationError { return }
         switch error {
         case HistorySQLite.Failure.space: HistoryNotice.space.report()
         case HistorySQLite.Failure.full: HistoryNotice.full.report()
         case HistorySQLite.Failure.invalid, is DecodingError: HistoryNotice.unreadable.report()
+        case let failure as HistorySQLite.Failure:
+            #if os(iOS)
+            if case .sqlite(let code) = failure {
+                DiagnosticLog.record(.operationError, code: Int(code),
+                    fields: ["operation": "history." + fallback.rawValue])
+            }
+            #endif
+            if fallback == .record && failure.isBusy { HistoryNotice.busy.report() }
+            else { fallback.report() }
         default: fallback.report()
         }
     }
@@ -730,7 +758,7 @@ struct HistoryItem:Codable,Identifiable {
                 return item?.schedule(post, version: version)
             }
             if let overflow { Self.save(overflow) }
-        } catch { Self.report(error, fallback: .record) }
+        } catch { Self.report(error, fallback: .snapshot) }
     }
 
     func updateSnapshotAsync(_ post: Post) async {
@@ -752,7 +780,7 @@ struct HistoryItem:Codable,Identifiable {
             var overflow = [DetailJob]()
             let changed = try withDatabase { db in
                 var next: [(HistoryItem, Post, UUID)] = []
-                try db.write {
+                try db.write(retryWriter: true) {
                     var keys = Set<String>(), budget: Int64 = 0
                     for entry in entries {
                         var item = HistoryItem(entry.post)
@@ -782,6 +810,7 @@ struct HistoryItem:Codable,Identifiable {
                         next.append((item, entry.post, version))
                     }
                 }
+                if !next.isEmpty { HistoryNotice.didSaveRecord() }
                 for (item, post, version) in next {
                     item.clearLegacyHidden()
                     if let job = item.schedule(post, version: version) { overflow.append(job) }
@@ -866,6 +895,7 @@ struct HistoryItem:Codable,Identifiable {
                     try db.remove(key)
                     return snapshot
                 }
+                HistoryNotice.dismiss(.removal)
                 releasePending(key)
                 if let name, StorageMaintenance.digest(name) {
                     let file = details.appendingPathComponent(name + ".json")
@@ -875,7 +905,7 @@ struct HistoryItem:Codable,Identifiable {
                 }
             }
             return true
-        } catch { report(error, fallback: .record); return false }
+        } catch { report(error, fallback: .removal); return false }
     }
 }
 

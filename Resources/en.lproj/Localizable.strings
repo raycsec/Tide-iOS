@@ -761,6 +761,9 @@
 "正文过长，仅显示和导出已解析的部分。" = "This post is too long. Only the text shown here will be exported.";
 "历史写入达到安全上限，请稍后重试或分批处理。" = "History reached its write limit. Try again later or use smaller batches.";
 "历史记录未能更新，请稍后重试。" = "History couldn’t be updated. Try again later.";
+"上次未能保存历史记录，请重新解析链接。" = "The last history entry wasn’t saved. Parse the link again.";
+"历史记录正被占用，上次保存未完成，请重新解析链接。" = "History was busy and the last save didn’t finish. Parse the link again.";
+"历史记录未能删除，请重试。" = "Couldn’t delete the history entry. Try again.";
 "收藏更改未能保存，请重试。" = "Changes to favorites couldn’t be saved. Try again.";
 "作品详情未能保存，下次打开时可能需要重新解析。" = "Item details couldn’t be saved. You may need to reload them next time.";
 "暂时无法读取历史记录，请稍后重试。" = "History is temporarily unavailable. Try again later.";

@@ -12,6 +12,11 @@ final class HistorySQLite {
     enum Failure: Error {
         case invalid, space, full, sqlite(Int32)
 
+        var isBusy: Bool {
+            guard case .sqlite(let code) = self else { return false }
+            return code & 255 == SQLITE_BUSY || code & 255 == SQLITE_LOCKED
+        }
+
         static func sqliteCode(_ code: Int32) -> Self {
             switch code & 255 {
             case SQLITE_FULL: return .space
@@ -230,9 +235,19 @@ final class HistorySQLite {
     }
 
     func transaction<T>(write: Bool = true, importProgress: (() -> Int64)? = nil,
-                        _ body: () throws -> T) throws -> T {
-        if write { try acquire("BEGIN IMMEDIATE", progress: importProgress) }
-        else { try execute("BEGIN") }
+                        retryWriter: Bool = false, _ body: () throws -> T) throws -> T {
+        if write {
+            do { try acquire("BEGIN IMMEDIATE", progress: importProgress) }
+            catch let error as Failure where retryWriter && importProgress == nil && error.isBusy &&
+                    !Thread.isMainThread && sqlite3_get_autocommit(handle) != 0 {
+                // Only retry admission. A second BEGIN has the same bounded
+                // busy timeout. Never replay SQL, COMMIT or the caller's body.
+                try Task.checkCancellation()
+                sqlite3_sleep(100)
+                try Task.checkCancellation()
+                try execute("BEGIN IMMEDIATE")
+            }
+        } else { try execute("BEGIN") }
         do {
             let value = try body()
             try execute("COMMIT")

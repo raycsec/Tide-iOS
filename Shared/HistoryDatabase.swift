@@ -380,7 +380,7 @@ final class HistoryDatabase {
         else { throw Failure.space }
     }
 
-    func write<T>(removing: Bool = false, _ body: () throws -> T) throws -> T {
+    func write<T>(removing: Bool = false, retryWriter: Bool = false, _ body: () throws -> T) throws -> T {
         try verifyFile()
         // A stalled reader can prevent automatic checkpoints indefinitely.
         // Do not keep appending a full journal while waiting for that reader.
@@ -389,7 +389,7 @@ final class HistoryDatabase {
             if (Stamp(Self.journal)?.bytes ?? 0) > 16 * Self.mib { throw Failure.full }
         }
         if !removing { try ensureSpace() }
-        return try sql.transaction {
+        return try sql.transaction(retryWriter: retryWriter) {
             let result = try body()
             if !removing { try ensureSpace() }
             return result
