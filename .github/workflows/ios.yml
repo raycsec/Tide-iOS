@@ -8,6 +8,11 @@ on:
         description: "Build, verify and publish the Beta without simulator tests"
         type: boolean
         default: false
+      simulator:
+        description: "Run only a selected simulator check, without replacing a release"
+        type: choice
+        options: [none, history, island, screens]
+        default: none
 
 permissions:
   contents: read
@@ -27,15 +32,22 @@ jobs:
         id: scope
         env:
           BEFORE: ${{ github.event.before }}
+          REQUEST: ${{ inputs.simulator }}
+          PACKAGE: ${{ inputs.package_only }}
+          ISLAND: ${{ contains(github.event.head_commit.message, '[island-only]') }}
           HISTORY: ${{ contains(github.event.head_commit.message, '[history-only]') }}
           SCREENS: ${{ contains(github.event.head_commit.message, '[screens-only]') }}
         run: |
           set -euo pipefail
           mode=full
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PACKAGE" != true ]]; then
+            case "$REQUEST" in history|island|screens) mode="$REQUEST" ;; esac
+          fi
           # App changes always get a full build, even if a marker was supplied.
           if [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE" && "$(git rev-parse --verify HEAD^ 2>/dev/null || true)" == "$BEFORE" ]] &&
              git diff --quiet "$BEFORE" HEAD -- . ':(exclude)Scripts/screens.sh' ':(exclude)Tests/ViewerControls.swift' ':(exclude).github/workflows/ios.yml' ':(exclude).github/workflows/checks.yml' ':(exclude).gitattributes'; then
             if [[ "$HISTORY" == true ]]; then mode=history
+            elif [[ "$ISLAND" == true ]]; then mode=island
             elif [[ "$SCREENS" == true ]]; then mode=screens
             fi
           fi
@@ -48,7 +60,7 @@ jobs:
       contents: write
     concurrency:
       group: tide-ios-build-${{ github.ref_name }}
-      cancel-in-progress: ${{ github.event_name == 'push' }}
+      cancel-in-progress: ${{ github.event_name == 'push' && needs.plan.outputs.mode == 'full' }}
     runs-on: xcode-27
     timeout-minutes: 62
     env:
@@ -107,8 +119,12 @@ jobs:
           retention-days: 14
       - name: Check history and Live Activity layouts
         if: needs.plan.outputs.mode == 'screens'
-        timeout-minutes: 18
+        timeout-minutes: 38
         run: bash Scripts/screens.sh focus
+      - name: Check compact and expanded system Live Activity
+        if: needs.plan.outputs.mode == 'island'
+        timeout-minutes: 32
+        run: bash Scripts/screens.sh island
       - name: Check share delivery and result screen
         if: ${{ needs.plan.outputs.mode == 'full' && !inputs.package_only && contains(github.event.head_commit.message, 'share-check') }}
         run: bash Scripts/screens.sh share
@@ -157,7 +173,7 @@ jobs:
 
   ipad:
     needs: plan
-    if: ${{ !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
+    if: ${{ needs.plan.outputs.mode != 'island' && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
     concurrency:
       group: tide-ipad-tests-${{ github.ref_name }}
       cancel-in-progress: true
