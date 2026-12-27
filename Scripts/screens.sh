@@ -2,7 +2,7 @@
 set -euo pipefail
 mode=${1:-phone}
 mkdir -p build out
-if [ "$mode" = "pad" ]; then
+if [ ! -d Tide.xcodeproj ]; then
   export HOMEBREW_NO_AUTO_UPDATE=1
   mkdir -p Generated
   swift Scripts/icon.swift
@@ -341,6 +341,13 @@ grep -q 'PASS: four distinct Live Activity thumbnails' out/Build.txt
 for image in out/Activity{Light,Dark,Island}.png; do test -s "$image"; done
 grep -q 'PASS: compact, minimal, expanded and Lock Screen' "$data/Documents/activity-test.txt"
 grep -q 'PASS: cold local download thumbnail' "$data/Documents/activity-test.txt"
+if [ "$mode" = "focus" ]; then
+  shot "$PHONE" zh-Hans dark -HistoryProbe HistoryNight
+  shot "$PHONE" zh-Hans light -HistoryProbe History
+  system_island
+  xcrun simctl shutdown "$PHONE" || true
+  exit 0
+fi
 rm -f "$data/Documents/share-ready"
 shot "$PHONE" zh-Hans dark -ShareProbe ShareResult
 grep -q PASS "$data/Documents/share-ready"

@@ -28,6 +28,19 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Identify simulator-only changes
+        id: scope
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[screens-only]')
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Never skip packaging when a push includes app or release changes.
+          if [[ "$(git rev-parse HEAD^)" == "$BEFORE" ]] &&
+             git diff --quiet "$BEFORE" HEAD -- . ':(exclude)Scripts/screens.sh' ':(exclude).github/workflows/ios.yml' ':(exclude).github/workflows/checks.yml' ':(exclude).gitattributes'; then
+            echo "focus=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Check iOS 27 SDK
         run: |
           set -eo pipefail
@@ -35,17 +48,21 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version | grep '^27\.'
           xcrun simctl list devices available | head -30 || true
       - name: Parser tests
+        if: steps.scope.outputs.focus != 'true'
         run: |
           swiftc -swift-version 5 Shared/Language.swift Shared/DiagnosticLog.swift Shared/RequestTrace.swift Shared/PageRequest.swift Tests/LogEnvironment.swift Shared/WebCatalog.swift Shared/WebMarkup.swift Shared/WebScan.swift Shared/WebNetwork.swift Shared/WebMovieInfo.swift Shared/StreamManifest.swift Shared/DASH.swift Shared/Sources.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/ShareLinks.swift Shared/LiveImport.swift Shared/Ranges.swift Shared/LiveJPEG.swift App/AccountCheck.swift Tests/JPEGTest.swift Tests/WebTest.swift Tests/LinksTest.swift Tests/main.swift -o /tmp/parse-test
           /tmp/parse-test
           python3 -B Tests/test_diagnose.py
       - name: Build for iPhone
+        if: steps.scope.outputs.focus != 'true'
         id: compile
         run: bash Scripts/build.sh
       - name: Verify entitlements in the separate re-signing package
+        if: steps.scope.outputs.focus != 'true'
         id: package
         run: bash Scripts/resign-package.sh
       - name: Publish verified IPA files as a Beta prerelease
+        if: steps.scope.outputs.focus != 'true'
         id: beta
         timeout-minutes: 8
         env:
@@ -72,15 +89,19 @@ jobs:
           path: out/Tide-Resign/
           if-no-files-found: error
           retention-days: 14
+      - name: Check history and Live Activity layouts
+        if: steps.scope.outputs.focus == 'true'
+        timeout-minutes: 18
+        run: bash Scripts/screens.sh focus
       - name: Check share delivery and result screen
-        if: ${{ !inputs.package_only && contains(github.event.head_commit.message, 'share-check') }}
+        if: ${{ steps.scope.outputs.focus != 'true' && !inputs.package_only && contains(github.event.head_commit.message, 'share-check') }}
         run: bash Scripts/screens.sh share
       - name: Check background transfers and Live Photos
-        if: ${{ !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
+        if: ${{ steps.scope.outputs.focus != 'true' && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 31
         run: bash Scripts/screens.sh transport
       - uses: actions/upload-artifact@v6
-        if: always() && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/Build.txt') != ''
+        if: always() && steps.scope.outputs.focus != 'true' && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') && hashFiles('out/Build.txt') != ''
         with:
           name: Tide-background
           path: |
@@ -100,7 +121,7 @@ jobs:
             out/EmptyLaunch.png
           retention-days: 14
       - name: Check iPhone and Duo screens
-        if: ${{ !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
+        if: ${{ steps.scope.outputs.focus != 'true' && !inputs.package_only && !contains(github.event.head_commit.message, 'share-check') }}
         timeout-minutes: 28
         run: bash Scripts/screens.sh views
       # Keep system evidence independent of transfer and media failures.
@@ -110,7 +131,7 @@ jobs:
         timeout-minutes: 12
         run: bash Scripts/screens.sh island
       - uses: actions/upload-artifact@v6
-        if: always() && hashFiles('out/Tide.ipa') != ''
+        if: always() && hashFiles('out/Build.txt', 'out/*.png') != ''
         with:
           name: Tide-validation
           path: |
@@ -140,6 +161,7 @@ jobs:
           path: out/Pad*.png
           retention-days: 14
       - name: Verify gallery controls on iPhone
+        if: ${{ !contains(github.event.head_commit.message, '[screens-only]') }}
         timeout-minutes: 25
         run: bash Scripts/screens.sh viewer
       - uses: actions/upload-artifact@v6

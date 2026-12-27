@@ -2,6 +2,11 @@ name: Tide quick checks
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'Scripts/screens.sh'
+      - '.github/workflows/ios.yml'
+      - '.github/workflows/checks.yml'
+      - '.gitattributes'
   workflow_dispatch:
 
 permissions:
