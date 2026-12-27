@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths-ignore:
       - 'Scripts/screens.sh'
+      - 'Tests/ViewerControls.swift'
       - '.github/workflows/ios.yml'
       - '.github/workflows/checks.yml'
       - '.gitattributes'

@@ -20,6 +20,7 @@ pickPad() {
 }
 available() {
   if [ "$mode" = "island" ]; then pick "iPhone 18 Pro"; return; fi
+  if [ "$mode" = "history" ]; then pickPad && pick "iPhone 18 Pro"; return; fi
   if [ "$mode" = "pad" ]; then pickPad; else pick "iPhone 18 Pro" && pick "iPhone Duo"; fi
 }
 if ! available >/dev/null 2>&1; then
@@ -32,7 +33,7 @@ if ! available >/dev/null 2>&1; then
 fi
 if [ "$mode" != "views" ]; then echo "UI runtime $runtime (simulator only)" | tee -a out/Build.txt; fi
 DUO=""
-if [ "$mode" = "pad" ]; then
+if [ "$mode" = "pad" ] || [ "$mode" = "history" ]; then
   deviceID=$(pickPad)
 else
   PHONE=$(pick "iPhone 18 Pro")
@@ -49,6 +50,53 @@ install() {
   xcrun simctl privacy "$1" grant photos-add "$bundle" || true
   xcrun simctl privacy "$1" grant photos "$bundle" || true
 }
+# A pre-launch screenshot can be a valid PNG of a completely different
+# tab. Wait for the navigation title and a row after a real app relaunch.
+history_screen() {
+  local target="$1" name="$2" style="$3" rc=0
+  xcrun simctl bootstatus "$target" -b
+  xcrun simctl ui "$target" appearance "$style"
+  xcodebuild -project Tide.xcodeproj -scheme Tide -configuration Debug \
+    -destination "platform=iOS Simulator,id=$target" -derivedDataPath build/Simulator \
+    ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO "${flags[@]}" \
+    -parallel-testing-enabled NO -only-testing:TideViewerTests/HistoryControls \
+    -resultBundlePath "build/$name.xcresult" test > "build/$name.log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then tail -130 "build/$name.log"; fi
+  xcrun xcresulttool export attachments --path "build/$name.xcresult" --output-path "build/$name-shots" || return 1
+  python3 - "$name" "$rc" <<'PY' || return 1
+import json, pathlib, shutil, subprocess, sys
+name, rc = sys.argv[1:]
+folder = pathlib.Path("build", name + "-shots")
+for test in json.loads((folder/"manifest.json").read_text()):
+    for entry in test.get("attachments", []):
+        label = entry.get("suggestedHumanReadableName", "")
+        if name not in label:
+            continue
+        suffix = next((part for part in ("SeedFailure","ReadFailure","Detail") if name+part in label), "")
+        src = folder / entry["exportedFileName"]
+        dest = pathlib.Path("out", name + suffix + ".png")
+        if src.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+            shutil.copyfile(src, dest)
+        else:
+            subprocess.run(["sips", "-s", "format", "png", str(src), "--out", str(dest)], check=True)
+if int(rc):
+    raise SystemExit(int(rc))
+assert pathlib.Path("out", name + ".png").stat().st_size > 0
+PY
+  grep 'HISTORY-READY' "build/$name.log" | tee -a out/Build.txt
+}
+if [ "$mode" = "history" ]; then
+  # Preserve evidence from the other device even if one assertion fails.
+  status=0
+  boot "$deviceID"
+  history_screen "$deviceID" PadHistory light || status=$?
+  xcrun simctl shutdown "$deviceID" || true
+  PHONE=$(pick "iPhone 18 Pro")
+  boot "$PHONE"
+  history_screen "$PHONE" PhoneHistory dark || status=$?
+  xcrun simctl shutdown "$PHONE" || true
+  exit "$status"
+fi
 shot() {
   device=$1; language=$2; style=$3; flag=$4; name=$5
   local marker=""
@@ -84,7 +132,7 @@ shot() {
     for t in $(seq 1 16); do if [ -f "$data/Documents/youtube.txt" ]; then break; fi; sleep 1; done
     if [ -f "$data/Documents/youtube.txt" ]; then cat "$data/Documents/youtube.txt" | tee -a out/Build.txt; fi
     sleep 3
-  elif [ "$flag" = "-LogsProbe" ] || [ "$flag" = "-LogDetailProbe" ] || [ "$flag" = "-LongHistoryProbe" ] || [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-PadHistoryProbe" ] || [ "$flag" = "-LicenseProbe" ]; then
+  elif [ "$flag" = "-LogsProbe" ] || [ "$flag" = "-LogDetailProbe" ] || [ "$flag" = "-LongHistoryProbe" ] || [ "$flag" = "-DetailProbe" ] || [ "$flag" = "-DuplicateProbe" ] || [ "$flag" = "-PreviewProbe" ] || [ "$flag" = "-MixedProbe" ] || [ "$flag" = "-LicenseProbe" ]; then
     sleep 3
   fi
   if [ "$flag" = "-LongHistoryProbe" ]; then
@@ -294,11 +342,11 @@ install "$deviceID"
 if [ "$mode" = "pad" ]; then
   shot "$deviceID" zh-Hans dark -HomeProbe PadHome
   shot "$deviceID" zh-Hans dark -MixedProbe PadPreview
-  shot "$deviceID" zh-Hans light -PadHistoryProbe PadHistory
   shot "$deviceID" zh-Hans light -ConfigProbe PadSettings
   shot "$deviceID" en light -PreviewProbe PadSingle
   shot "$deviceID" en light -LinkBatchProbe PadBatchLinks
   shot "$deviceID" zh-Hans dark -GalleryProbe PadGallery
+  history_screen "$deviceID" PadHistory light
   xcrun simctl shutdown "$deviceID" || true
   exit 0
 fi

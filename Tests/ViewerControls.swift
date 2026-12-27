@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 final class ViewerControls: XCTestCase {
     @MainActor
@@ -250,3 +251,50 @@ final class FirstInputControls: XCTestCase {
     }
 }
 #endif
+
+/// The first frame can still be the extraction tab. Only accept an actual
+/// History title and a persisted fixture row after the app has restarted.
+final class HistoryControls: XCTestCase {
+    @MainActor
+    func testHistoryAfterRelaunch() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let fixture = pad ? "-PadHistoryProbe" : "-FavoritesProbe"
+        let name = pad ? "PadHistory" : "PhoneHistory"
+        func start(_ argument: String) {
+            app.launchArguments = ["-TideUITest", argument, "-AppleLanguages", "(zh-Hans)", "-autoClip", "NO"]
+            app.launch()
+        }
+        func snapshot(_ label: String) {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = label
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        func requireHistory() -> Bool {
+            let row = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS %@", "Sunset · 01")).firstMatch
+            guard row.waitForExistence(timeout: 70) else { return false }
+            let title = app.navigationBars.matching(identifier: "历史").firstMatch
+            return title.exists || app.navigationBars.staticTexts.matching(identifier: "历史").firstMatch.exists ||
+                app.staticTexts.matching(identifier: "历史").firstMatch.waitForExistence(timeout: 8)
+        }
+        start(fixture)
+        guard requireHistory() else {
+            snapshot(name + "SeedFailure")
+            XCTFail("History did not display the saved fixture\n" + app.debugDescription)
+            return
+        }
+        if pad { snapshot(name + "Detail") }
+        app.terminate()
+        start("-HistoryProbe")
+        guard requireHistory() else {
+            snapshot(name + "ReadFailure")
+            XCTFail("History did not restore the saved fixture after relaunch\n" + app.debugDescription)
+            return
+        }
+        snapshot(name)
+        print("HISTORY-READY", name, "title and persisted record after relaunch")
+    }
+}
