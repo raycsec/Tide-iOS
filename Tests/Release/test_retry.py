@@ -48,7 +48,8 @@ class Fixture:
                         status="completed", conclusion="cancelled", steps=[], runner_id=0, runner_name="",
                         labels=["xcode-27"], check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/99")
         self.ipad = dict(self.ios, id=89, name="ipad", steps=[dict(name="Tests")], conclusion="success")
-        self.jobs = dict(total_count=2, jobs=[self.ios, self.ipad])
+        self.plan = dict(self.ipad, id=90, name="plan", labels=["ubuntu-24.04"])
+        self.jobs = dict(total_count=3, jobs=[self.plan, self.ios, self.ipad])
         self.notes = [{"message": ACQUISITION}, {"message": "Internal server error."}]
         self.current = copy.deepcopy(self.original)
         self.latest = copy.deepcopy(self.original)
@@ -125,9 +126,12 @@ def check_structure():
         source = (Path(sys.argv[1]) / ".github/workflows/ios.yml").read_text(encoding="utf-8")
         assert re.search(r"^name: Tide iOS$", source, re.M)
         jobs = source.split("\njobs:\n", 1)[1]
-        assert set(re.findall(r"^  ([A-Za-z0-9_-]+):", jobs, re.M)) == {"ios", "ipad"}
-        assert not re.search(r"^    needs:", jobs, re.M)
-        print("PASS: upstream ios and ipad are independent jobs")
+        sections = re.split(r"^  ([A-Za-z0-9_-]+):", jobs, flags=re.M)
+        assert len(sections) == 7 and set(sections[1::2]) == {"plan", "ios", "ipad"}
+        for name, body in zip(sections[1::2], sections[2::2]):
+            dependencies = re.findall(r"^    needs: *(.*)$", body, re.M)
+            assert dependencies == ([] if name == "plan" else ["plan"])
+        print("PASS: ios and ipad depend only on the shared plan, never on each other")
 
 
 def main():
@@ -137,6 +141,16 @@ def main():
     state = Fixture()
     state.run("hosted acquisition failure with ipad already successful", 1)
     state.run("duplicate webhook after rerun request")
+    state = Fixture()
+    state.jobs = dict(total_count=2, jobs=[state.ios, state.ipad])
+    state.run("compatible two-job workflow", 1)
+    state = Fixture()
+    state.jobs["jobs"].append(state.plan)
+    state.jobs["total_count"] = 4
+    state.run("duplicate plan")
+    state = Fixture()
+    state.ipad["conclusion"] = "skipped"
+    state.run("packaging-only push", 1)
     state = Fixture()
     state.ipad["conclusion"] = "failure"
     state.ios.update(runner_name=None, runner_id=None, conclusion="timed_out")
@@ -158,7 +172,9 @@ def main():
                 dict(name="Simulator", conclusion="failure")]), dict(runner_id=15), dict(runner_name="mac"),
                 dict(labels=["self-hosted"]), dict(check_run_url=None), dict(check_run_url="/check-runs/55?url=...")],
         "ipad": [dict(name="ios"), dict(name="new-job")],
-        "jobs": [dict(total_count=3), dict(jobs=[], total_count=0)],
+        "plan": [dict(status="queued"), dict(conclusion="failure"), dict(conclusion="skipped"),
+                 dict(head_sha="b"*40), dict(run_attempt=2), dict(run_id=78)],
+        "jobs": [dict(total_count=4), dict(jobs=[], total_count=0)],
         "current": [dict(run_attempt=2), dict(status="in_progress"), dict(workflow_id=9), dict(conclusion="success")],
         "latest": [dict(id=80), dict(head_sha="b"*40), dict(run_attempt=2)],
         "main": [dict(sha="c"*40)],

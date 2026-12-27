@@ -82,8 +82,12 @@ jobs:
           entries = jobs["jobs"]
           names = [job["name"] for job in entries]
           require(len(entries) == jobs["total_count"] and names.count("ios") == 1
-                  and names.count("ipad") <= 1 and set(names) <= {"ios", "ipad"},
-                  "unrecognized workflow layout")
+                  and names.count("ipad") <= 1 and names.count("plan") <= 1
+                  and set(names) <= {"plan", "ios", "ipad"}, "unrecognized workflow layout")
+          for plan in (row for row in entries if row["name"] == "plan"):
+              require(plan.get("run_id") == run_id and plan.get("head_sha") == head
+                      and plan.get("run_attempt") == 1 and plan.get("status") == "completed"
+                      and plan.get("conclusion") == "success", "planning failed or is stale")
           job = next(row for row in entries if row["name"] == "ios")
           job_id = job["id"]
           require(type(job_id) is int and job_id > 0 and job["run_id"] == run_id

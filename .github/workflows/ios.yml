@@ -2,6 +2,13 @@ name: Tide iOS
 on:
   push:
     branches: [main]
+    # Validate release harness changes on Linux without superseding an
+    # already-queued iOS package or republishing the same build number.
+    paths-ignore:
+      - 'Tests/Release/**'
+      - '.github/workflows/ios.yml'
+      - '.github/workflows/retry-ios-runner.yml'
+      - '.github/workflows/checks.yml'
   workflow_dispatch:
     inputs:
       package_only:
