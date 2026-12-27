@@ -262,7 +262,7 @@ struct HistoryItem:Codable,Identifiable {
             let site=Site.detect(input)
             let id=Self.identity(site:site,url:input,title:"")
             let match=try? Self.withDatabase(whenEmpty: { nil }) { try $0.lookup(input:input,site:site,id:id) }
-            guard !Task.isCancelled,let match,let post=match.readSnapshot(),!post.needsRedVideoRefresh,!post.images.isEmpty || !post.videos.isEmpty,
+            guard !Task.isCancelled,let match,let post=match.readSnapshot(),!post.needsRedMediaRefresh,!post.images.isEmpty || !post.videos.isEmpty,
                   HistoryFavorites.key(HistoryItem(post))==HistoryFavorites.key(match) else{return nil}
             return post
         }
@@ -607,6 +607,8 @@ struct HistoryItem:Codable,Identifiable {
                 addAll(media.motion)
                 add(media.preview)
                 add(media.photoSource)
+                add(media.redLimited?.preview)
+                add(media.redLimited?.watermarked)
                 add(media.stream?.master)
                 add(media.stream?.audio)
                 size += (media.stream?.videoID?.utf8.count ?? 0) + (media.stream?.audioID?.utf8.count ?? 0)

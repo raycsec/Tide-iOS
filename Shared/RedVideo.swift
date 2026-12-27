@@ -21,23 +21,14 @@ enum RedVideo {
         let name = row.firstText("streamDesc", "stream_desc").uppercased()
         if type == "259" || type == "309" || name.contains("MINI_APP_259") ||
             name.contains("MINI_APP_309") { return true }
-        for key in ["watermark", "waterMark", "hasWatermark", "has_watermark",
-                    "isWatermark", "is_watermark", "watermarkType", "watermark_type"] {
-            if row.num(key) > 0 || row.str(key).lowercased() == "true" { return true }
-        }
-        return false
+        return MediaWatermark.flagged(row)
     }
 
     /// Some backup URLs refer to the mini-app export even on a playback row.
     static func marked(_ url: URL) -> Bool {
         let path = url.path.lowercased()
         if path.contains("/stream/1/110/259/") || path.contains("/stream/1/110/309/") { return true }
-        guard url.query != nil else { return false }
-        return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains {
-            let key = $0.name.lowercased()
-            let value = $0.value?.lowercased()
-            return (key == "watermark" || key == "wm") && (value == "1" || value == "true")
-        } ?? false
+        return MediaWatermark.flagged(url)
     }
 
     private static func original(_ fields: [Object]) -> URL? {
@@ -80,7 +71,7 @@ enum RedVideo {
         var used = Set<URL>()
         // A duplicate in the other metadata version may omit the watermark
         // flag. Reject a positively identified export in both versions.
-        let exports = Set(rows.filter(marked).flatMap(PlatformMedia.videoURLs))
+        let exports = Set(rows.filter(marked).flatMap { PlatformMedia.videoURLs($0, includeFlagged: true) })
         var blocked = !exports.isEmpty
         // The dimensions of a player stream describe that transcode only.
         // Never mix a lower quality fallback into the original's URL list.
@@ -121,9 +112,17 @@ enum RedVideo {
     static let unavailable = "只找到带水印的视频，已跳过。"
 
     static func motion(_ video: Object, to item: inout Resource) {
-        let rows = PlatformMedia.streams(video).filter { !marked($0) }
+        let streams = PlatformMedia.streams(video)
+        let rows = streams.filter { !marked($0) }
+        let exports = Set(streams.filter(marked).flatMap { PlatformMedia.videoURLs($0, includeFlagged: true) })
         PlatformMedia.attachMotion(rows, to: &item)
-        item.motion.removeAll(where: marked)
+        item.motion.removeAll { marked($0) || exports.contains($0) }
+        if !video.protectedMedia, !video.obj("media").protectedMedia, !video.obj("stream").protectedMedia,
+           !video.obj("media").obj("stream").protectedMedia, !streams.contains(where: \.protectedMedia),
+           let source = original([video.obj("consumer"), video]), !exports.contains(source) {
+            item.motion = PlatformMedia.links([source] + item.motion, as: .video)
+            if item.tag.isEmpty { item.tag = "实况" }
+        }
         if item.motion.isEmpty { item.motionMillis = 0; item.tag = "" }
     }
 }
@@ -133,7 +132,16 @@ extension Resource {
 }
 
 extension Post {
-    var needsRedVideoRefresh: Bool {
-        site == .red && videos.contains { $0.redVideoSource == nil }
+    var needsRedMediaRefresh: Bool {
+        site == .red && (videos.contains { $0.redVideoSource == nil } ||
+                         images.contains { $0.redOriginalCount == nil })
+    }
+
+    /// Preserve local files, captions and already classified options while an
+    /// older snapshot is refreshed. Unknown URLs must not enter a new queue.
+    mutating func removeUnclassifiedRedMedia() {
+        guard site == .red else { return }
+        videos.removeAll { $0.redVideoSource == nil }
+        images.removeAll { $0.redOriginalCount == nil }
     }
 }

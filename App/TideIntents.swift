@@ -103,6 +103,24 @@ struct QueueTideMedia:LiveActivityIntent {
 }
 
 extension IntentResolver {
+    @MainActor private static func photoChoice<I: AppIntent>(_ photos: [Resource], selection: TideSelection,
+                                                            intent: I) async throws -> RedPhoto.Choice {
+        guard let prompt = RedPhoto.Prompt(photos, kind: selection.rawValue) else { return .skip }
+        let skip = IntentChoiceOption(title: "跳过这些图片")
+        let preview = IntentChoiceOption(title: "保存预览图")
+        let marked = IntentChoiceOption(title: "保存带水印图")
+        var options = [skip]
+        if prompt.previews > 0 { options.append(preview) }
+        if prompt.watermarked > 0 { options.append(marked) }
+        options.append(.cancel)
+        let result = try await intent.requestChoice(between: options,
+            dialog: "有 \(prompt.total) 张图片没有可用原图或高清版本。缺少所选版本的图片将跳过。")
+        try Task.checkCancellation()
+        if result == skip { return .skip }
+        if result == preview { return .preview }
+        if result == marked { return .watermarked }
+        throw CancellationError()
+    }
     @MainActor static func download<I:AppIntent>(_ text:String,selection:TideSelection,intent:I)async throws->Int {
         let input=await ShareLinks.scan([text])
         try Task.checkCancellation()
@@ -118,7 +136,9 @@ extension IntentResolver {
         }
         let post=try await resolve(first.absoluteString)
         let config=Space.defaults
-        let items=ShortcutMedia.select(post,kind:selection.rawValue,videoLimit:config.integer(forKey:"video"))
+        let decision = try await photoChoice(post.images, selection: selection, intent: intent)
+        let items=ShortcutMedia.select(post,kind:selection.rawValue,videoLimit:config.integer(forKey:"video"),photoChoice:decision)
+        if items.isEmpty, RedPhoto.Prompt(post.images, kind: selection.rawValue) != nil { return 0 }
         guard !items.isEmpty else {throw Problem("作品中没有所选类型的媒体。")}
         if let video=items.first(where:{$0.kind == .video}){
             Task {await ForegroundPlan.prepare(video,site:post.site)}
@@ -150,6 +170,7 @@ extension IntentResolver {
         let media=BatchMedia(rawValue:selection.rawValue) ?? .all
         guard !rows.isEmpty else{throw Problem("解析失败，请在最近批量预览中重试。")}
         guard rows.contains(where:{($0.result?.count(media) ?? 0)>0}) else{throw Problem("作品中没有所选类型的媒体。")}
+        let decision = try await photoChoice(rows.flatMap { $0.post?.images ?? [] }, selection: selection, intent: intent)
         let config=Space.defaults
         let toAlbum=config.object(forKey:"album") as? Bool ?? true
         if toAlbum {
@@ -162,7 +183,8 @@ extension IntentResolver {
         defer {handoff.end()}
         let plan=try await BatchDownload.prepare(rows,media:media,batch:session.key,active:center.rows,
             album:toAlbum,allowed:toAlbum,videoLimit:config.integer(forKey:"video"),
-            format:config.string(forKey:"photoPreference") ?? "AUTO",retries:config.object(forKey:"retries") as? Int ?? 2)
+            format:config.string(forKey:"photoPreference") ?? "AUTO",retries:config.object(forKey:"retries") as? Int ?? 2,
+            photoChoice:decision)
         let keep=try await keepDuplicates(plan.duplicates.count,intent:intent)
         try Task.checkCancellation()
         let tasks=plan.confirmed(keep:keep,queue:center.rows)

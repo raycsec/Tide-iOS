@@ -82,6 +82,7 @@ struct Detail:View {
         let caption:String?
     }
     @State private var pending:Submission?
+    @State private var limitedPhotos: LimitedPhotoQuestion?
     @State private var preparing:Task<Void,Never>?
     @State var ready=false
     @AppStorage("photoPreference",store:Space.defaults) private var preference="AUTO"
@@ -235,6 +236,7 @@ struct Detail:View {
         GeometryReader {viewport in content(in:viewport)}
         .background(TideBackground())
         .captionExporter($captionExport,message:$notice)
+        .limitedPhotoAlert($limitedPhotos)
         .navigationTitle(tr(history == nil ? "预览":"作品详情")).navigationBarTitleDisplayMode(.inline)
         .toolbar{
             if history==nil {ToolbarItem(placement:.topBarLeading){ShareLink(item:post.source)}}
@@ -384,7 +386,7 @@ struct Detail:View {
                 HStack(spacing:3){
                     if !pic.motion.isEmpty {Image(systemName:"livephoto");Text(pic.motionMillis>0 ? String(format:"%.1fs",Double(pic.motionMillis)/1000):tr("实况"))}
                     Spacer(minLength:1)
-                    Text(chosen.resolution)
+                    Text(chosen.redLimited?.label ?? chosen.resolution)
                 }.font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(.white).padding(10).frame(maxWidth:.infinity,alignment:.leading).background(LinearGradient(colors:[.clear,.black.opacity(0.68)],startPoint:.top,endPoint:.bottom)).allowsHitTesting(false)
             }
             .clipShape(.rect(cornerRadius:17)).contentShape(.rect).onTapGesture{showPhoto(i)}
@@ -615,9 +617,21 @@ struct Detail:View {
         }.controlSize(.large).disabled(saving || webBusy || captionExport != nil)
     }
     func submit(){
-        guard downloadQueueReady,!saving,pending==nil,captionExport==nil,hasMedia else{return}
-        let assets=selected
-        guard !assets.isEmpty else{return}
+        guard downloadQueueReady,!saving,pending==nil,limitedPhotos==nil,captionExport==nil,hasMedia else{return}
+        let selection = selected
+        if let prompt = RedPhoto.Prompt(selection) {
+            let postID = post.id
+            limitedPhotos = LimitedPhotoQuestion(prompt: prompt) { choice in
+                guard post.id == postID else { return }
+                submit(selection.compactMap { RedPhoto.approved($0, choice: choice) })
+            }
+            return
+        }
+        submit(selection)
+    }
+    private func submit(_ assets: [Resource]) {
+        guard downloadQueueReady,!saving,pending==nil,captionExport==nil else{return}
+        guard !assets.isEmpty else { notice = tr("已跳过这些图片"); return }
         #if MAIN_APP
         if let first=assets.first {ActivityArtwork.prime(first,site:post.site)}
         #endif

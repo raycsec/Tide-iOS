@@ -165,6 +165,7 @@ enum WebTest {
 private enum SourceChecks {
     static func run() throws {
         try redVideoSelection()
+        try redPhotoSelection()
         try platformRows()
         try documents()
         limits()
@@ -198,7 +199,7 @@ private enum SourceChecks {
         var movie: Object = ["consumer": ["originVideoKey": "spectrum/demo"], "media": streams,
                              "mediaV2": try json(meta)]
         let post = try parse(movie)
-        precondition(post.videos.count == 2 && !post.needsRedVideoRefresh)
+        precondition(post.videos.count == 2 && !post.needsRedMediaRefresh)
         let source = post.videos[0], player = post.videos[1]
         precondition(source.urls.map(\.absoluteString) == ["https://sns-video-bd.xhscdn.com/spectrum/demo"])
         precondition(source.redVideoSource == .original && source.w == 1080 && source.h == 1920)
@@ -209,10 +210,10 @@ private enum SourceChecks {
         precondition(ShortcutMedia.select(post, kind: "video", videoLimit: 720) == [player])
         precondition(post.clipGroups.first?.preferred(limit: 0, manual: player.id) == player)
         let restored = try JSONDecoder().decode(Post.self, from: JSONEncoder().encode(post))
-        precondition(!restored.needsRedVideoRefresh && restored.videos.first?.redVideoSource == .original)
+        precondition(!restored.needsRedMediaRefresh && restored.videos.first?.redVideoSource == .original)
         var legacy = post
         legacy.videos[0].tag = ""
-        precondition(legacy.needsRedVideoRefresh)
+        precondition(legacy.needsRedMediaRefresh)
 
         movie.removeValue(forKey: "mediaV2")
         let unknown = try parse(movie)
@@ -230,7 +231,13 @@ private enum SourceChecks {
         let castURL = "http://sns-video-v2.xhscdn.com/stream/1/110/301/hd.mp4"
         movie["mediaV2"] = ["video": ["opaque1": ["hd_screencast_stream": castURL]]]
         movie.removeValue(forKey: "consumer")
-        let noOriginal = try parse(movie)
+        var noOriginal = try parse(movie)
+        guard let castIndex = noOriginal.videos.firstIndex(where: { $0.redVideoSource == .cast }) else {
+            preconditionFailure("missing cast variant")
+        }
+        precondition(noOriginal.clipGroups.first?.preferred(limit: 0)?.redVideoSource == .playback)
+        noOriginal.videos[castIndex].w = 1080
+        noOriginal.videos[castIndex].h = 1920
         precondition(noOriginal.clipGroups.first?.preferred(limit: 0)?.redVideoSource == .cast)
         precondition(noOriginal.clipGroups.first?.preferred(limit: 720)?.redVideoSource == .playback)
         let duplicate: Object = ["master_url": "https://cdn.example.org/export.mp4"]
@@ -248,6 +255,56 @@ private enum SourceChecks {
         let protected = try parse(movie)
         precondition(protected.videos.isEmpty)
         print("PASS: RedNote original, capped playback, watermarked backups, v2, DRM and legacy snapshots")
+    }
+
+    private static func redPhotoSelection() throws {
+        let original = "https://sns-img-bd.xhscdn.com/spectrum/demo"
+        let full = "https://sns-webpic-qc.xhscdn.com/123456/sign/spectrum/demo!h5_1080jpg"
+        let thumb = "https://cdn.example.org/preview.jpg"
+        let marked = "https://cdn.example.org/picture.jpg?watermark=1"
+        let info: [Object] = [
+            ["imageScene": "H5_PRV", "url": thumb], ["imageScene": "H5_DTL", "url": full],
+            ["url": marked], ["url": "https://cdn.example.org/mark.jpg", "hasWatermark": true]
+        ]
+        let source: Object = ["url": thumb, "infoList": info]
+        guard let picture = RedPhoto.collect(source) else { preconditionFailure("missing original") }
+        precondition(picture.redLimited == nil && picture.redOriginalCount == 1)
+        precondition(picture.urls.map(\.absoluteString) == [original, full])
+        precondition(RedPhoto.ranked(picture, measured: [URL(string: full)!]) == picture.urls)
+        precondition(RedPhoto.transferURLs(picture).map(\.absoluteString) ==
+            [original, "https://sns-img-qc.xhscdn.com/spectrum/demo", full])
+        let small = "https://cdn.example.org/small.jpg", large = "https://cdn.example.org/large.jpg"
+        let fallback = RedPhoto.collect(["url": small, "urlDefault": large, "urlPre": thumb])!
+        precondition(RedPhoto.ranked(fallback, measured: [URL(string: large)!, URL(string: small)!]).first?.absoluteString == large)
+        precondition(!fallback.urls.contains(URL(string: thumb)!))
+        let image = RedPhoto.collect(["urlPre": thumb, "url": thumb, "urlDefault": marked])!
+        let onlyMarked = RedPhoto.collect(["url": small, "has_watermark": 1])!
+        let onlyPreview = RedPhoto.collect(["url_pre": thumb])!
+        let selection = [picture, image, onlyMarked, onlyPreview]
+        let question = RedPhoto.Prompt(selection)
+        precondition(question?.total == 3 && question?.previews == 2 && question?.watermarked == 2)
+        precondition(RedPhoto.Prompt(selection, kind: "video") == nil)
+        precondition(RedPhoto.transferURLs(image).isEmpty && RedPhoto.approved(image, choice: .skip) == nil)
+        precondition(RedPhoto.approved(onlyMarked, choice: .preview) == nil)
+        precondition(RedPhoto.approved(onlyPreview, choice: .watermarked) == nil)
+        let p = Post(source: URL(string: "https://www.rednote.com/explore/test")!, site: .red,
+                     title: "Example", images: [picture, image])
+        precondition(ShortcutMedia.select(p, kind: "all", videoLimit: 0) == [picture])
+        let preview = ShortcutMedia.select(p, kind: "images", videoLimit: 0, photoChoice: .preview)
+        let wm = ShortcutMedia.select(p, kind: "images", videoLimit: 0, photoChoice: .watermarked)
+        precondition(preview.count == 2 && preview[1].urls.map(\.absoluteString) == [thumb])
+        precondition(wm.count == 2 && wm[1].urls.map(\.absoluteString) == [marked])
+        precondition(wm[1].redLimited == nil && RedPhoto.transferURLs(wm[1]) == wm[1].urls)
+        let restored = try JSONDecoder().decode(Post.self, from: JSONEncoder().encode(p))
+        precondition(ShortcutMedia.select(restored, kind: "all", videoLimit: 0) == [picture])
+        var old = p
+        old.images[0].redOriginalCount = nil
+        precondition(old.needsRedMediaRefresh)
+        old.removeUnclassifiedRedMedia()
+        precondition(old.images == [image])
+        precondition(MediaWatermark.flagged(URL(string: large + "?imageView2/2/w/1080%7Cwatermark/2/test")!))
+        precondition(!MediaWatermark.flagged(URL(string: large + "?watermark=0")!))
+        print("PASS: original image and mirror, full-size fallback, restricted variants and per-download consent")
     }
 
     private static func platformRows() throws {

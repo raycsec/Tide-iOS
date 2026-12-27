@@ -3,9 +3,10 @@ import Foundation
 // Build media from a post resolved on this device. Only native App Intents
 // enqueue this selection. External URLs can open a preview but cannot queue jobs.
 enum ShortcutMedia {
-    static func select(_ post:Post,kind:String,videoLimit:Int)->[Resource] {
+    static func select(_ post:Post,kind:String,videoLimit:Int,photoChoice:RedPhoto.Choice = .skip)->[Resource] {
         var picked=[Resource]()
-        for var image in post.images {
+        for candidate in post.images {
+            guard var image = RedPhoto.approved(candidate, choice: photoChoice) else { continue }
             if !image.motion.isEmpty {image.kind = .live}
             if kind=="all" || (kind=="images" && image.kind == .image) ||
                 (kind=="live" && image.kind == .live) {picked.append(image)}

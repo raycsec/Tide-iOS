@@ -96,7 +96,10 @@ struct Transfer:Identifiable,Codable {
     var primary:URL {file(outputNames.primary)}
     var secondary:URL {file(asset.kind == .live ? "motion.mp4":"audio.m4a")}
     var resultURL:URL {file(outputNames.result)}
-    var urls:[URL] {isSecond ? (asset.kind == .live ? asset.motion:asset.audio) : asset.urls}
+    var urls:[URL] {
+        if isSecond { return asset.kind == .live ? asset.motion : asset.audio }
+        return site == .red ? RedPhoto.transferURLs(asset) : asset.urls
+    }
     var dual:Bool {asset.kind == .live || !asset.audio.isEmpty}
     var active:Bool {phase == .running || phase == .processing || phase == .waiting}
     var exportFiles:[URL] {
@@ -689,7 +692,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         DiagnosticLog.record(.waiting,task:item.id,bytes:item.receivedBytes,attempt:item.attempt,code:code,elapsedMS:item.elapsedMS,trace:item.traceID,fields:item.traceFields)
     }
     func enqueue(_ assets:[Resource],post:Post,album:Bool,retries:Int,liveIntent:Bool=false,forward:(@MainActor (ShareSubmission)->[UUID])?=nil)->[UUID] {
-        guard !assets.isEmpty else{return []}
+        guard !assets.isEmpty, !assets.contains(where: { $0.redLimited != nil }) else{return []}
         let total=max(post.historyKeys.count,Set(assets.map{$0.historyKey(site:post.site)}).count)
         let plans=assets.map{Transfer(title:post.title,site:post.site,asset:$0,album:album,retries:RetryPolicy.count(retries),source:post.source,expectedCount:total,traceID:post.id)}
         if let forward {return forward(ShareSubmission(items:plans,title:post.title,cover:post))}
@@ -705,7 +708,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         // Replayed handoffs keep their original UUIDs. Never start a second
         // URLSession task for an item already admitted to the queue.
         var seen=Set<UUID>()
-        var new=plans.filter{transfer($0.id)==nil && seen.insert($0.id).inserted}
+        var new=plans.filter{$0.asset.redLimited == nil && transfer($0.id)==nil && seen.insert($0.id).inserted}
         guard !new.isEmpty else{return []}
         // Send the first resume() before requesting UI or doing disk I/O for
         // the rest of a batch. start persists the real task IDs before resume.

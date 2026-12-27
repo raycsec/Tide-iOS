@@ -18,7 +18,8 @@ struct BatchDownload {
         return Self.available(included,in:queue)
     }
     static func prepare(_ rows:[BatchLink],media:BatchMedia,batch:String,
-                        active:[Transfer],album:Bool,allowed:Bool,videoLimit:Int,format:String,retries:Int)async throws->Self {
+                        active:[Transfer],album:Bool,allowed:Bool,videoLimit:Int,format:String,retries:Int,
+                        photoChoice:RedPhoto.Choice = .skip)async throws->Self {
         let begin=RequestTrace.now
         let useful=rows.filter{$0.selectable && ($0.result?.count(media) ?? 0)>0}
         // One allowance for optional format probes across the entire selection.
@@ -26,7 +27,7 @@ struct BatchDownload {
         let deadline=PhotoInspector.downloadDeadline()
         let prepared:[[Transfer]]=try await WebConcurrency.ordered(useful,workers:min(3,WebConcurrency.workers)){ row in
             guard let post=row.post else{return []}
-            let choices=ShortcutMedia.select(post,kind:media.rawValue,videoLimit:videoLimit)
+            let choices=ShortcutMedia.select(post,kind:media.rawValue,videoLimit:videoLimit,photoChoice:photoChoice)
             let total=post.historyKeys.count
             let options=await RequestTrace.$current.withValue(post.id) {
                 await PhotoInspector.prepared(choices,site:post.site,preference:format,until:deadline)

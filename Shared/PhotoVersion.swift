@@ -34,19 +34,31 @@ struct PhotoVersion:Identifiable,Hashable,Sendable {
         return order.filter{$0.format==preferred}+order.filter{$0.format != preferred}
     }
     static func resolve(_ item:Resource,versions:[PhotoVersion],preference:String,manual:URL?)->Resource {
-        guard item.kind != .video,let primary=item.urls.first else{return item}
+        guard item.kind != .video, item.redLimited == nil, let primary=item.urls.first else{return item}
         var image=item
         let live=item.kind == .live || !item.motion.isEmpty
         let sorted=ranked(versions,preference:preference,live:live)
         let exact=sorted.first{$0.url==manual}
-        guard let first=exact ?? sorted.first else{return item}
+        guard var first=exact ?? sorted.first else{return item}
         image.photoSource=item.photoSource ?? primary
         if exact != nil {
             image.urls=[first.url]
+            if let count = item.redOriginalCount {
+                image.redOriginalCount = item.urls.prefix(count).contains(first.url) ? 1 : 0
+            }
+        } else if let count = item.redOriginalCount, preference == "AUTO",
+                  !live || sorted.contains(where: { $0.format == "JPEG" && item.urls.prefix(count).contains($0.url) }) {
+            image.urls = RedPhoto.ranked(item, measured: sorted.map(\.url))
+            guard let chosen = sorted.first(where: { $0.url == image.urls.first }) else { return image }
+            first = chosen
         } else {
             let known=Set(sorted.map(\.url))
             let more=item.urls.filter{!known.contains($0)}
             image.urls=sorted.map(\.url)+more
+            if let count = item.redOriginalCount {
+                let originals = Set(item.urls.prefix(count))
+                image.redOriginalCount = image.urls.prefix(while: originals.contains).count
+            }
             // A CDN can reject byte ranges but serve the full original.
             // Keep that original first if no explicit format matched.
             if !known.contains(primary),!item.key.isEmpty,

@@ -52,10 +52,13 @@ struct Resource: Codable, Identifiable, Hashable {
     var tag:String=""
     var key:String=""
     var photoSource:URL?=nil
+    // Optional so queues and snapshots from earlier builds still decode.
+    var redOriginalCount: Int?
+    var redLimited: RedPhoto.Limited?
     var origin:WebOrigin?
     var videoGroup:String?
     var stream:StreamRef?
-    var resolution:String {w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? tr("源文件") : tr(tag)}
+    var resolution:String {if let redLimited {return redLimited.label};return w>0 && h>0 ? "\(w) × \(h)" : tag.isEmpty ? tr("源文件") : tr(tag)}
     var quality:String {
         let extra=[tr(tag)==resolution ? "" : tr(tag), fpsLabel,codec ?? "",rate>0 ? String(format:"%.1f Mbps",Double(rate)/1000000):""].filter{!$0.isEmpty}.joined(separator:" · ")
         return resolution+(extra.isEmpty ? "" : " · "+extra)
@@ -180,13 +183,9 @@ enum VideoProfile {
     static func index(_ list:[Resource],limit:Int)->Int? {
         guard !list.isEmpty else{return nil}
         let known=list.indices.filter{list[$0].w>0 && list[$0].h>0}
-        // AUTO preserves the published original even without dimensions. Cast
-        // URLs may also omit sizes. Keep HD ahead of the default cast URL.
-        if limit <= 0 {
-            if let original = list.firstIndex(where: { $0.redVideoSource == .original }) { return original }
-            if let cast = list.firstIndex(where: { $0.redVideoSource == .cast }),
-               (list[cast].w == 0 || list[cast].h == 0),
-               !known.contains(where: { min(list[$0].w, list[$0].h) > 720 }) { return cast }
+        // AUTO preserves the original. Without it, compare measured qualities.
+        if limit <= 0, let original = list.firstIndex(where: { $0.redVideoSource == .original }) {
+            return original
         }
         let all=known.isEmpty ? Array(list.indices):known
         var pool=all
@@ -385,6 +384,11 @@ enum Resolver {
                     post.videos.remove(at: index)
                     if post.videos.isEmpty { post.warning = tr("原片暂时不可用，请稍后重新解析。") }
                 }
+                if post.videos.count > 1, !post.videos.contains(where: { $0.redVideoSource == .original }),
+                   let cast = post.videos.firstIndex(where: { $0.redVideoSource == .cast && ($0.w == 0 || $0.h == 0) }),
+                   let info = await WebMovieInfo.inspect(post.videos[cast], site: .red) {
+                    post.videos[cast] = info.applying(to: post.videos[cast])
+                }
                 return post
             }
         case .douyin:
@@ -479,28 +483,17 @@ enum Resolver {
         }
         for photo in photos {
             if Task.isCancelled { return nil }
-            var images = PlatformMedia.images(photo)
-            let original = images.first
-            var key = photo.firstText("fileId","file_id")
-            if key.isEmpty { key = original?.absoluteString.one(#"sns-webpic-[^/]+/[^/]+/[^/]+/([^!?]+)"#) ?? "" }
-            var item = Resource(kind:.image,urls:[],w:photo.num("width"),h:photo.num("height"))
+            guard var item = RedPhoto.collect(photo) else { continue }
             let live = photo.firstObject("livePhoto","live_photo")
-            if !note.protectedMedia, !photo.protectedMedia, !live.protectedMedia {
+            if item.redLimited == nil, !note.protectedMedia, !photo.protectedMedia, !live.protectedMedia {
                 // The still URL is not a video fallback when a stream is absent.
                 let info = photo["stream"] == nil ? live : photo
-                if info["stream"] != nil || info["media"] != nil || info["playAddr"] != nil || info["play_addr"] != nil {
+                if info["stream"] != nil || info["media"] != nil || info["playAddr"] != nil || info["play_addr"] != nil ||
+                    info["consumer"] != nil || info["originVideoKey"] != nil || info["origin_video_key"] != nil {
                     RedVideo.motion(info, to: &item)
                 }
             }
-            if key.utf8.count <= 1024, !key.one(#"^([a-zA-Z0-9_./~-]+)$"#).isEmpty,
-               !key.contains(".."), !key.hasPrefix("/"),
-               let source = ("https://sns-img-bd.xhscdn.com/" + key).address, WebLink.accepts(source, as: .image) {
-                item.key = key
-                item.preview = source
-                images.insert(source, at: 0)
-            }
-            item.urls = PlatformMedia.links(images, as: .image)
-            if !item.urls.isEmpty { post.images.append(item) }
+            post.images.append(item)
         }
         post.images = PlatformMedia.unique(post.images)
         if !note.protectedMedia { RedVideo.collect(movie, into: &post) }
@@ -833,7 +826,11 @@ enum Resolver {
         var seen=Set<URL>()
         let imageTags = ["og:image","og:image:secure_url","og:image:url","twitter:image","twitter:image:src"]
         for s in imageTags.flatMap({ tags[$0] ?? [] }).prefix(WebLimits.media) {
-            if let u=target(s),WebLink.accepts(u, as: .image),seen.insert(u).inserted {p.images.append(Resource(kind:.image,urls:[u]))}
+            guard let u=target(s), WebLink.accepts(u, as: .image), seen.insert(u).inserted else { continue }
+            if site == .red {
+                // Open Graph supplies only a sharing preview, not a gallery original.
+                if let image = RedPhoto.collect(["urlPre": u.absoluteString]) { p.images.append(image) }
+            } else if !MediaWatermark.flagged(u) { p.images.append(Resource(kind:.image,urls:[u])) }
         }
         let src=page.body.hits(#"(?i)<(?:video|source)\b[^>]*?\bsrc=["']([^"']+)["']"#)
         let videoTags = ["og:video:secure_url","og:video","og:video:url","twitter:player:stream"]
@@ -846,7 +843,7 @@ enum Resolver {
                   seen.insert(link).inserted,
                   WebLink.mediaKind(link) == .video || tags["og:video:type"]?.first == "video/mp4" ||
                     tags["twitter:player:stream:content_type"]?.first == "video/mp4" else { continue }
-            if site == .red && RedVideo.marked(link) { markedVideo = true; continue }
+            if MediaWatermark.flagged(link) || (site == .red && RedVideo.marked(link)) { markedVideo = true; continue }
             let suffix = WebLink.suffix(link)
             let label = site == .red ? RedVideo.Source.playback.rawValue :
                 (WebLink.movies.contains(suffix) ? suffix.uppercased() : "MP4")

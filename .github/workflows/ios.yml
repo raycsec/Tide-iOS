@@ -88,7 +88,7 @@ jobs:
       - name: Parser tests
         if: needs.plan.outputs.mode == 'full'
         run: |
-          swiftc -swift-version 5 Shared/Language.swift Shared/DiagnosticLog.swift Shared/RequestTrace.swift Shared/PageRequest.swift Tests/LogEnvironment.swift Shared/WebCatalog.swift Shared/WebMarkup.swift Shared/WebScan.swift Shared/WebNetwork.swift Shared/WebMovieInfo.swift Shared/StreamManifest.swift Shared/DASH.swift Shared/Sources.swift Shared/RedVideo.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/ShareLinks.swift Shared/LiveImport.swift Shared/Ranges.swift Shared/LiveJPEG.swift App/AccountCheck.swift Tests/JPEGTest.swift Tests/WebTest.swift Tests/LinksTest.swift Tests/main.swift -o /tmp/parse-test
+          swiftc -swift-version 5 Shared/Language.swift Shared/DiagnosticLog.swift Shared/RequestTrace.swift Shared/PageRequest.swift Tests/LogEnvironment.swift Shared/WebCatalog.swift Shared/WebMarkup.swift Shared/WebScan.swift Shared/WebNetwork.swift Shared/WebMovieInfo.swift Shared/StreamManifest.swift Shared/DASH.swift Shared/Sources.swift Shared/RedVideo.swift Shared/RedPhoto.swift Shared/SizeHeader.swift Shared/Resolver.swift Shared/ShareLinks.swift Shared/LiveImport.swift Shared/Ranges.swift Shared/LiveJPEG.swift App/AccountCheck.swift Tests/JPEGTest.swift Tests/WebTest.swift Tests/LinksTest.swift Tests/main.swift -o /tmp/parse-test
           /tmp/parse-test
           python3 -B Tests/test_diagnose.py
       - name: Build for iPhone

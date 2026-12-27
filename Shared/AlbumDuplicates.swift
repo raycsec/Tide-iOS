@@ -87,6 +87,9 @@ enum AlbumDuplicates {
             }
         } else {
             let original = item.photoSource ?? media
+            if site == .red, item.redOriginalCount == 0, item.tag == "预览图" || item.tag == "带水印图" {
+                fields.append(item.tag)
+            }
             if !item.key.isEmpty {
                 fields.append("id:" + item.key)
             } else {

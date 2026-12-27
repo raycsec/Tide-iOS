@@ -434,7 +434,7 @@ struct HistoryDetail:View {
         if !force,let stored,!stored.images.isEmpty || !stored.videos.isEmpty {return}
         pending=true;error=""
         defer{pending=false}
-        var refreshRedVideo = false
+        var refreshRedMedia = false
         if stored==nil {
             let existing=await record.snapshot()
             if Task.isCancelled {return}
@@ -442,16 +442,16 @@ struct HistoryDetail:View {
                 RequestTrace.action("history.snapshot",trace:post.id,values:RequestTrace.result(post))
             } else {RequestTrace.action("history.missing",values:TracePrivacy.endpoint(record.url))}
             stored=existing
-            if existing?.needsRedVideoRefresh == true {
-                refreshRedVideo = true
+            if existing?.needsRedMediaRefresh == true {
+                refreshRedMedia = true
                 // Keep local files and captions visible. Old playback URLs
                 // must not be selected before the new source check completes.
-                stored?.videos.removeAll()
+                stored?.removeUnclassifiedRedMedia()
             }
         }
         // Keep a stable viewer and selection when returning from full screen.
         // Pull to refresh when fresh source links or new renditions are needed.
-        if !force,!refreshRedVideo,let stored,!stored.images.isEmpty || !stored.videos.isEmpty {return}
+        if !force,!refreshRedMedia,let stored,!stored.images.isEmpty || !stored.videos.isEmpty {return}
         guard canLoad else{return}
         do {
             #if DEBUG && targetEnvironment(simulator)
@@ -468,7 +468,10 @@ struct HistoryDetail:View {
             let currentPage=try await Resolver.resolve(record.url,retries:Space.defaults.object(forKey:"retries") as? Int ?? 2,origin:"history")
             let result=try await ExpandedWeb.restoreGallery(currentPage,previous:stored)
             guard !Task.isCancelled else{return}
-            if !refreshRedVideo,let last=stored,(!last.images.isEmpty || !last.videos.isEmpty) &&
+            if refreshRedMedia, result.videos.isEmpty && result.images.isEmpty && result.warning == nil {
+                error=tr("无法解析此链接。");return
+            }
+            if !refreshRedMedia,let last=stored,(!last.images.isEmpty || !last.videos.isEmpty) &&
                 (result.warning != nil || (result.images.isEmpty && result.videos.isEmpty) || (!last.videos.isEmpty && result.videos.isEmpty)) {
                 error=tr("刷新失败，已保留上次结果。");return
             }

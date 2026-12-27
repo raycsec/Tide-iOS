@@ -28,6 +28,7 @@ struct BatchReview:View {
     @State private var preparingCaptions=false
     @State private var prepareTask:Task<Void,Never>?
     @State private var confirmation:BatchDownload?
+    @State private var limitedPhotos: LimitedPhotoQuestion?
     @AppStorage("album",store:Space.defaults) private var toAlbum=true
     @AppStorage("photoPreference",store:Space.defaults) private var format="AUTO"
     @AppStorage("video",store:Space.defaults) private var videoLimit=0
@@ -51,6 +52,7 @@ struct BatchReview:View {
             .toolbar {toolbar}
             .safeAreaBar(edge:.bottom,spacing:0){actions}
             .captionExporter($captionExport,message:$message)
+            .limitedPhotoAlert($limitedPhotos)
             .onAppear {session.appear()}
             #if DEBUG && MAIN_APP && targetEnvironment(simulator)
             .task {
@@ -392,9 +394,27 @@ struct BatchReview:View {
 
     private func prepare() {
         guard downloadQueueReady,!preparing,!session.running,confirmation==nil,captionExport==nil,let scope=media else{return}
-        let selection=board.chosen,batch=session.key
-        let album=toAlbum,profile=videoLimit,preference=format,limit=retries
+        let selection=board.chosen
         guard selection.contains(where:{($0.result?.count(scope) ?? 0)>0}) else{return}
+        if let prompt = RedPhoto.Prompt(selection.lazy.flatMap { $0.post?.images ?? [] }, kind: scope.rawValue) {
+            limitedPhotos = LimitedPhotoQuestion(prompt: prompt) { choice in
+                prepare(selection, scope: scope, choice: choice)
+            }
+            return
+        }
+        prepare(selection, scope: scope, choice: .skip)
+    }
+
+    private func prepare(_ selection: [BatchLink], scope: BatchMedia, choice: RedPhoto.Choice) {
+        guard downloadQueueReady,!preparing,!session.running,confirmation==nil,captionExport==nil else{return}
+        let batch=session.key
+        let album=toAlbum,profile=videoLimit,preference=format,limit=retries
+        if choice == .skip, scope == .images || scope == .all,
+           !selection.contains(where: { row in
+               guard let post = row.post else { return false }
+               return (scope == .all && !post.videos.isEmpty) ||
+                   post.images.contains { $0.redLimited == nil && (scope == .all || $0.motion.isEmpty) }
+           }) { message=tr("已跳过这些图片");return }
         #if MAIN_APP
         let handoff=DownloadHandoff()
         #endif
@@ -407,7 +427,7 @@ struct BatchReview:View {
                 let allowed=album ? await Library.prepare():false
                 try Task.checkCancellation()
                 let plan=try await BatchDownload.prepare(selection,media:scope,batch:batch,active:center.rows,
-                    album:album,allowed:allowed,videoLimit:profile,format:preference,retries:limit)
+                    album:album,allowed:allowed,videoLimit:profile,format:preference,retries:limit,photoChoice:choice)
                 try Task.checkCancellation()
                 preparing=false;prepareTask=nil
                 guard !plan.tasks.isEmpty else{message=tr("任务已在下载列表中");return}

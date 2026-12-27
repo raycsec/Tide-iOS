@@ -208,12 +208,42 @@ extension Dictionary where Key == String, Value == Any {
     }
 }
 
+/// Only explicit export markers count. A filename, caption or arbitrary
+/// tracking token containing the word "watermark" is not a sufficient signal.
+enum MediaWatermark {
+    static func flagged(_ row: Object) -> Bool {
+        for key in ["watermark", "waterMark", "hasWatermark", "hasWaterMark", "has_watermark",
+                    "isWatermark", "isWaterMark", "is_watermark", "watermarkType", "watermark_type",
+                    "withWatermark", "with_watermark", "withWaterMark"] where row[key] != nil {
+            if row.num(key) > 0 || row.str(key).lowercased() == "true" { return true }
+        }
+        return false
+    }
+
+    static func flagged(_ url: URL) -> Bool {
+        let path = url.path.lowercased()
+        if path.contains("/playwm/") || path.contains("!watermark") || path.contains("!water_mark") { return true }
+        guard let query = url.query?.lowercased(),
+              query.contains("watermark") || query.contains("water_mark") || query.contains("wm=") else { return false }
+        let decoded = query.removingPercentEncoding ?? query
+        if decoded.hasPrefix("watermark/") || decoded.contains("|watermark/") ||
+            decoded.contains("/watermark,") || decoded.contains("/watermark/") { return true }
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains {
+            let key = $0.name.lowercased()
+            let value = $0.value?.lowercased()
+            return ["watermark", "water_mark", "with_watermark", "wm"].contains(key) &&
+                (value == "1" || value == "true" || value == "yes")
+        } ?? false
+    }
+}
+
 enum PlatformMedia {
     static func links(_ candidates: [URL], as kind: Kind) -> [URL] {
         var seen = Set<URL>(), output = [URL]()
         for url in candidates {
             guard !Task.isCancelled, output.count < 32 else { break }
-            if WebLink.accepts(url, as: kind), WebLink.stream(url) == nil, seen.insert(url).inserted {
+            if WebLink.accepts(url, as: kind), WebLink.stream(url) == nil, !MediaWatermark.flagged(url),
+               seen.insert(url).inserted {
                 output.append(url)
             }
         }
@@ -221,6 +251,7 @@ enum PlatformMedia {
     }
 
     static func images(_ row: Object) -> [URL] {
+        guard !MediaWatermark.flagged(row) else { return [] }
         var source = ["urlOriginal","url_original","url","urlDefault","url_default","urlPre","url_pre","src"]
             .compactMap { row.str($0).address }
         source += row.urls("url_list") + row.urls("urlList")
@@ -260,7 +291,8 @@ enum PlatformMedia {
         }
     }
 
-    static func videoURLs(_ row: Object) -> [URL] {
+    static func videoURLs(_ row: Object, includeFlagged: Bool = false) -> [URL] {
+        guard includeFlagged || !MediaWatermark.flagged(row) else { return [] }
         let mime = row.firstText("mime_type","mimeType","contentType").lowercased()
         guard !row.protectedMedia, !mime.contains("mpegurl"), !mime.contains("dash+xml"),
               !mime.hasPrefix("image/"), !mime.hasPrefix("audio/"), !mime.contains("html"),
@@ -296,6 +328,11 @@ enum PlatformMedia {
                                fps: movie ? item.fps : nil, codec: movie ? item.codec : nil,
                                track: item.stream?.rendition)
             if let index = known[key] {
+                // A preview or marked image can never enter a normal retry list.
+                if item.redLimited != nil || output[index].redLimited != nil {
+                    if item.redLimited != nil { output[index] = item }
+                    continue
+                }
                 if output[index].motion.isEmpty && !item.motion.isEmpty {
                     output[index].motion = item.motion
                     output[index].motionMillis = item.motionMillis
