@@ -88,6 +88,7 @@ import Foundation
         precondition(r.total == Int64.max && r.cache == Int64.max)
         print("PASS estimates do not double count, reductions follow only selected categories")
 
+        try finalizedWork()
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
         try fm.createDirectory(at:root,withIntermediateDirectories:true)
@@ -106,5 +107,62 @@ import Foundation
         precondition(fm.fileExists(atPath:poster(active).path))
         precondition(fm.fileExists(atPath:poster(newlyArrived).path))
         print("PASS thumbnail cleanup only visits confirmed inactive transfer folders")
+    }
+
+    private static func finalizedWork() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        let id = UUID(), generation = UUID()
+        let folder = root.appendingPathComponent(id.uuidString,isDirectory:true)
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        defer { try? fm.removeItem(at:root) }
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        func exists(_ name: String) -> Bool { fm.fileExists(atPath:file(name).path) }
+        func create(_ names: [String]) throws {
+            for name in names {
+                try Data([1,2,3]).write(to:file(name))
+                try fm.setAttributes([.modificationDate:Date().addingTimeInterval(-20)],ofItemAtPath:file(name).path)
+            }
+        }
+        func checkpoint(_ phase: String, plan: Bool = false) throws {
+            var fields = ["id":id.uuidString,"generation":generation.uuidString,"phase":phase]
+            if plan { fields["plan"] = "not retired" }
+            try JSONEncoder().encode(fields).write(to:file("task.json"),options:.atomic)
+        }
+        func trim(_ kind: StorageMaintenance.Publication, token: UUID = generation) {
+            StorageMaintenance.trimCompleted(folder,outputs:[file("video.mp4")],generation:token,
+                finishedPhase:"finished",publication:kind)
+        }
+        let media = ["video.mp4","audio.m4a","image.jpg","motion.mp4","part-9","part-backup","unknown.tmp"]
+        let scratch = ["part-0","part-8","video.mp4.incoming","assembled.tmp","merged.mov.building.mov"]
+        try create(media + scratch)
+        try checkpoint("paused")
+        trim(.video)
+        precondition(scratch.allSatisfy(exists))
+        try checkpoint("finished",plan:true)
+        trim(.video)
+        precondition(scratch.allSatisfy(exists))
+        try checkpoint("finished")
+        trim(.video,token:UUID())
+        precondition(scratch.allSatisfy(exists))
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)],ofItemAtPath:file("part-8").path)
+        trim(.video)
+        precondition(exists("part-8") && !exists("part-0") && media.allSatisfy(exists))
+        precondition(!exists("assembled.tmp") && !exists("video.mp4.incoming") && !exists("merged.mov.building.mov"))
+        let stream = file("stream-parts")
+        try fm.createDirectory(at:stream,withIntermediateDirectories:false)
+        try create(["stream-parts/plan.json","stream-parts/s0","stream-parts/personal.txt"])
+        try checkpoint("finished")
+        trim(.stream)
+        precondition(exists("stream-parts/personal.txt"))
+        try fm.removeItem(at:file("stream-parts/personal.txt"))
+        try checkpoint("finished")
+        trim(.stream)
+        precondition(!exists("stream-parts") && media.allSatisfy(exists))
+        precondition(StorageArea.transfer("stream-parts",nested:true,active:false,unfinished:false,
+                                          disposable:true) == .cache(.fragments))
+        precondition(StorageArea.transfer("part-8",nested:false,active:true,unfinished:false,
+                                          disposable:true) == .checkpoints)
+        print("PASS immediate transfer cleanup, checkpoints, racing retries, fresh replacements, media and unknown files")
     }
 }

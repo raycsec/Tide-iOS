@@ -1,7 +1,6 @@
 import SwiftUI
 import Photos
 import PhotosUI
-import CryptoKit
 import ObjectiveC
 
 /// A PHLivePhoto can read its movie lazily after the request completes.
@@ -123,6 +122,7 @@ actor PairCache {
         } else {
             flights[key]=nil
             backlog.removeAll{$0==key}
+            removeIfIdle(key)
         }
     }
     private func complete(_ key:String,_ value:PreviewPair?) {
@@ -140,6 +140,7 @@ actor PairCache {
         }else{
             for reader in job.readers.values {reader.resume(returning:cancelled ? nil : value)}
         }
+        removeIfIdle(key)
         schedule()
         if value != nil || flights.isEmpty {prune()}
     }
@@ -163,13 +164,33 @@ actor PairCache {
         guard let entry=leases[key] else{return}
         if entry.readers>1 {leases[key]=(entry.readers-1,entry.bytes);return}
         leases[key]=nil
-        if removeWhenIdle.remove(key) != nil, flights[key]==nil, StorageMaintenance.directory(root) {
-            try? FileManager.default.removeItem(at:root.appendingPathComponent(key,isDirectory:true))
-        }
+        removeIfIdle(key)
         #if !MAIN_APP
         releaseWorkspaceIfIdle()
         #endif
     }
+    private static func key(_ still:URL, _ movie:URL) -> String {
+        HistoryItem.hexDigest(still.absoluteString + "\n" + movie.absoluteString)
+    }
+
+    // The download has its own completed pair. Retire only the temporary
+    // preview for these exact two source URLs, never another work's files.
+    func finishedDownload(_ asset: Resource) {
+        guard let still = asset.urls.first, let movie = asset.motion.first,
+              !still.isFileURL, !movie.isFileURL else { return }
+        let key = Self.key(still,movie)
+        removeWhenIdle.insert(key)
+        removeIfIdle(key)
+    }
+
+    private func removeIfIdle(_ key: String) {
+        guard flights[key] == nil, leases[key] == nil, removeWhenIdle.remove(key) != nil,
+              StorageMaintenance.digest(key), StorageMaintenance.directory(root) else { return }
+        let directory = root.appendingPathComponent(key,isDirectory:true)
+        guard StorageMaintenance.directory(directory) else { return }
+        try? FileManager.default.removeItem(at:directory)
+    }
+
     // Purge defers deleting these folders until the last reader or writer exits.
     func occupiedKeys()->Set<String> {Set(leases.keys).union(flights.keys)}
     func purge(){
@@ -188,6 +209,7 @@ actor PairCache {
     // Keep builders running and release occupied pairs when readers leave.
     func purgeUnused() {
         removeWhenIdle.formUnion(leases.keys)
+        removeWhenIdle.formUnion(flights.keys)
         prune(all:true)
     }
     func trim(){prune()}
@@ -273,7 +295,7 @@ actor PairCache {
         }
         defer {releaseWorkspaceIfIdle()}
         #endif
-        let key=SHA256.hash(data:Data((u.absoluteString+"\n"+v.absoluteString).utf8)).map{String(format:"%02x",$0)}.joined()
+        let key=Self.key(u,v)
         // Reading an existing pair does not consume a network/encoding slot.
         if flights[key]==nil,let file=cached(root.appendingPathComponent(key,isDirectory:true)){return file}
         // Grid cells can reuse a full-screen request but must not create a

@@ -68,9 +68,10 @@ enum StorageArea: Hashable, Sendable {
         if !nested && (file == "task.json" || (file.hasPrefix("interrupted.") && file.hasSuffix(".json"))) {
             return .taskRecords
         }
-        if !nested && StorageMaintenance.isWorkFile(file) {
-            return disposable && !active && !unfinished ? .cache(.fragments) : .busyFiles
-        }
+        if disposable && !active && !unfinished &&
+            ((!nested && (StorageMaintenance.isWorkFile(file) || StorageMaintenance.Publication.video.owns(file))) ||
+                (nested && StorageMaintenance.Publication.stream.owns(file))) { return .cache(.fragments) }
+        if !nested && StorageMaintenance.isWorkFile(file) { return .busyFiles }
         if file == "plan.json" || file == "stream-parts" || file.hasPrefix("part-") ||
             file.hasSuffix(".resume") || file.hasSuffix(".resumeData") { return .checkpoints }
         if unfinished { return .checkpoints }

@@ -286,24 +286,57 @@ enum StorageMaintenance {
             (0...8).contains(where: { base == "part-\($0)" })
     }
 
-    /// Reap abandoned work files only for completed transfers whose final
-    /// assets are still present. A paused or failed row is never supplied.
+    /// A committed output permits immediate removal of staging files that
+    /// predate its checkpoint. Callers without that proof keep the grace period.
+    enum Publication: Sendable {
+        case file, video, stream
+
+        func owns(_ name: String) -> Bool {
+            switch self {
+            case .file: return false
+            case .video:
+                guard name.utf8.count == 6, name.hasPrefix("part-"), let last = name.utf8.last else { return false }
+                return (48...56).contains(last)
+            case .stream: return name == "stream-parts"
+            }
+        }
+    }
+
     static func trimCompleted(_ folder: URL, outputs: [URL], generation: UUID,
-                              finishedPhase: String, now: Date = Date()) {
+                              finishedPhase: String, now: Date = Date(), publication: Publication? = nil) {
         inspectCompleted(folder, outputs: outputs, generation: generation,
-                         finishedPhase: finishedPhase, now: now) { url, stamp in
-            remove(url, ifUnchanged: stamp)
+                         finishedPhase: finishedPhase, now: now, publication: publication) { url, stamp in
+            if url.lastPathComponent == "stream-parts" {
+                guard let id = UUID(uuidString: folder.lastPathComponent),
+                      Stamp(url, type: .typeDirectory) == stamp else { return }
+                try? StreamRetirement.discard(folder, id: id)
+            } else {
+                remove(url, ifUnchanged: stamp)
+            }
         }
     }
 
     static func inspectCompleted(_ folder: URL, outputs: [URL], generation: UUID,
-                                 finishedPhase: String, now: Date = Date(),
+                                 finishedPhase: String, now: Date = Date(), publication: Publication? = nil,
                                  visit: (URL, Stamp) -> Void) {
-        struct Checkpoint: Decodable { let id: UUID; let generation: UUID; let phase: String }
-        guard let id = UUID(uuidString: folder.lastPathComponent),
+        struct Checkpoint: Decodable {
+            let id: UUID
+            let generation: UUID
+            let phase: String
+            let hasPlan: Bool
+            enum CodingKeys: String, CodingKey { case id, generation, phase, plan }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                id = try c.decode(UUID.self, forKey: .id)
+                generation = try c.decode(UUID.self, forKey: .generation)
+                phase = try c.decode(String.self, forKey: .phase)
+                hasPlan = c.contains(.plan)
+            }
+        }
+        guard !Task.isCancelled, let id = UUID(uuidString: folder.lastPathComponent),
               directory(folder), !outputs.isEmpty,
               let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return }
-        let candidates = names.filter(isWorkFile)
+        let candidates = names.filter { isWorkFile($0) || publication?.owns($0) == true }
         let root = folder.deletingLastPathComponent()
         guard !candidates.isEmpty, directory(root),
               outputs.allSatisfy({ $0.deletingLastPathComponent().path == folder.path }) else { return }
@@ -315,14 +348,19 @@ enum StorageMaintenance {
         guard let record = Stamp(metadata),
               let data = read(metadata, limit: 4 * 1024 * 1024),
               let current = try? JSONDecoder().decode(Checkpoint.self, from: data),
-              current.id == id, current.generation == generation, current.phase == finishedPhase else { return }
+              current.id == id, current.generation == generation, current.phase == finishedPhase,
+              !current.hasPlan else { return }
         let originals = outputs.compactMap { Stamp($0) }
         guard originals.count == outputs.count, originals.allSatisfy({ $0.bytes > 0 }) else { return }
         for name in candidates {
             if rollback && name.hasPrefix("paired.") { continue }
-            let candidate = folder.appendingPathComponent(name)
-            guard !outputs.contains(candidate), let stamp = Stamp(candidate),
-                  now.timeIntervalSince(stamp.modified) > 86400 else { continue }
+            let stream = name == "stream-parts"
+            let candidate = folder.appendingPathComponent(name, isDirectory: stream)
+            guard !outputs.contains(candidate),
+                  let stamp = Stamp(candidate, type: stream ? .typeDirectory : .typeRegular),
+                  stamp.modified <= record.modified,
+                  publication != nil || now.timeIntervalSince(stamp.modified) > 86400 else { continue }
+            if stream && !StreamRetirement.recognized(candidate) { continue }
             guard !Task.isCancelled, directory(root), Stamp(metadata) == record,
                   zip(outputs, originals).allSatisfy({ Stamp($0.0) == $0.1 }) else { return }
             visit(candidate, stamp)
@@ -510,6 +548,37 @@ enum StreamRetirement {
         let target = trash.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
         try fm.moveItem(at: parts, to: target)
         return target
+    }
+
+    /// Only crash recovery needs a content check. The normal assembly path
+    /// parks its own live workspace immediately after installing the output.
+    static func recognized(_ folder: URL) -> Bool {
+        var readable = true
+        guard folder.lastPathComponent == "stream-parts", StorageMaintenance.directory(folder),
+              let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil,
+                  options: [.skipsSubdirectoryDescendants], errorHandler: { _,_ in readable = false; return false })
+              else { return false }
+        for case let file as URL in entries {
+            guard !Task.isCancelled else { return false }
+            let name = file.lastPathComponent
+            if name == "assembly" {
+                let owned: Set<String> = ["primary.mp4", "remuxed.mp4", "audio.m4a", "remuxed.m4a",
+                                           "audio.aac", "merged.mov", "merged.mov.building.mov"]
+                guard StorageMaintenance.directory(file),
+                      let names = try? FileManager.default.contentsOfDirectory(atPath: file.path),
+                      names.allSatisfy({ owned.contains($0) &&
+                          StorageMaintenance.Stamp(file.appendingPathComponent($0)) != nil }) else { return false }
+                continue
+            }
+            guard StorageMaintenance.Stamp(file) != nil else { return false }
+            if name == "plan.json" { continue }
+            if name.hasPrefix("plan-"), name.hasSuffix(".tmp"),
+               let id = UUID(uuidString: String(name.dropFirst(5).dropLast(4))), name == "plan-\(id.uuidString).tmp" { continue }
+            let part = name.hasSuffix(".incoming") ? String(name.dropLast(9)) : name
+            guard part.first == "s", let n = Int(part.dropFirst()), (0..<32_768).contains(n),
+                  part == "s\(n)" else { return false }
+        }
+        return readable
     }
 
     static func owns(_ name: String) -> Bool {

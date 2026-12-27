@@ -803,7 +803,7 @@
 "使用中的缩略图" = "Thumbnails in use";
 "使用中或待回收的临时文件" = "In-use or pending temporary files";
 "应用与下载" = "App and downloads";
-"保留任务配置和续传文件，避免下载从头开始。正在使用的预览与导出文件会在释放后回收。" = "Download records and resume data are kept so you can pick up where you left off. Active preview and export files are removed after use.";
+"下载完成后自动回收废弃分片、合并临时文件和对应的实况预览。使用中的文件会等到释放后再回收。保留可续传数据与可导出的原件。" = "Discarded fragments, assembly files and matching Live Photo previews are removed after download. Files in use are reclaimed when released. Resume data and exportable originals are kept.";
 "登录与网站数据" = "Sign-in and website data";
 "设置与应用支持文件" = "Settings and app support";
 "系统管理的缓存" = "System-managed caches";

@@ -34,27 +34,16 @@ enum LocalStorage {
             maxCount:budget.count,keeping:context.protected)
     }
 
-    private struct Completed: Sendable {
-        let id: UUID
-        let generation: UUID
-        let names: Transfer.OutputNames
-
-        func outputs(in folder: URL) -> [URL] {
-            let result = folder.appendingPathComponent(names.result)
-            return names.kind == .live ? [result, folder.appendingPathComponent("paired.mov")] : [result]
-        }
-    }
-
     private struct Tasks: Sendable {
         var busy = Set<UUID>()
         var unfinished = Set<UUID>()
-        var finished = [UUID:Completed]()
+        var finished = [UUID:CompletedDownload]()
 
         init(_ rows: [Transfer]) {
             for row in rows {
                 if row.active || row.pendingAdmission { busy.insert(row.id) }
-                if row.phase == .finished {
-                    finished[row.id] = Completed(id:row.id, generation:row.generation, names:row.outputNames)
+                if row.phase == .finished && row.plan == nil {
+                    finished[row.id] = CompletedDownload(row)
                 } else { unfinished.insert(row.id) }
             }
         }
@@ -135,7 +124,7 @@ enum LocalStorage {
         // the checkpoint when a possible intermediate is actually present.
         var inspected: UUID?
         var removable = Set<String>()
-        scan(Space.root,report:&result) { url,parts in
+        scan(Space.root,report:&result) { _,parts in
             guard let first = parts.first else { return .unknown }
             if parts.count == 1 { return StorageArea.rootFile(first) }
             let rest = parts.dropFirst()
@@ -155,13 +144,15 @@ enum LocalStorage {
             let nested = rest.count > 1
             let active = queue.busy.contains(id) || (queue.finished[id] == nil && !queue.unfinished.contains(id))
             var disposable = false
-            if !nested, !active, StorageMaintenance.isWorkFile(next), let row = queue.finished[id] {
+            if !active, let row = queue.finished[id],
+               (!nested && StorageMaintenance.isWorkFile(next)) || row.publication.owns(next) {
                 if inspected != id {
                     inspected = id
                     removable.removeAll(keepingCapacity:true)
-                    let folder = url.deletingLastPathComponent()
+                    let folder = Space.root.appendingPathComponent(first,isDirectory:true)
                     StorageMaintenance.inspectCompleted(folder,outputs:row.outputs(in:folder),
-                        generation:row.generation,finishedPhase:Transfer.Phase.finished.rawValue) { item,_ in
+                        generation:row.generation,finishedPhase:Transfer.Phase.finished.rawValue,
+                        publication:row.publication) { item,_ in
                         removable.insert(item.lastPathComponent)
                     }
                 }
@@ -204,9 +195,7 @@ enum LocalStorage {
         let queue = await tasks()
         for (id,row) in queue.finished where !queue.busy.contains(id) {
             if Task.isCancelled { return }
-            let folder = root.appendingPathComponent(row.id.uuidString,isDirectory:true)
-            StorageMaintenance.trimCompleted(folder,outputs:row.outputs(in:folder),generation:row.generation,
-                finishedPhase:Transfer.Phase.finished.rawValue,now:now)
+            row.reclaim(in:root,now:now)
         }
         if !Task.isCancelled { Space.defaults.set(now,forKey:key) }
     }

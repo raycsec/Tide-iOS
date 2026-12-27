@@ -197,7 +197,7 @@ struct StorageView: View {
             if r[.busyThumbnails] > 0 { amount("使用中的缩略图","photo",r[.busyThumbnails]) }
             if r[.busyFiles] > 0 { amount("使用中或待回收的临时文件","hourglass",r[.busyFiles]) }
         } header: { Text("应用与下载") } footer: {
-            Text("保留任务配置和续传文件，避免下载从头开始。正在使用的预览与导出文件会在释放后回收。")
+            Text("下载完成后自动回收废弃分片、合并临时文件和对应的实况预览。使用中的文件会等到释放后再回收。保留可续传数据与可导出的原件。")
         }
         Section {
             amount("记录与收藏","clock",r[.history])

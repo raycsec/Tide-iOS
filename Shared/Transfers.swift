@@ -531,6 +531,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
                 if item.writeFailure(replacingOnly:replacing)==nil {
                     clearDeferred(id)
                     inventory.changed(id)
+                    if item.phase == .finished { await DownloadCleanup.shared.finished(item) }
                 } else if replacing && Self.confirmedMissing(item.folder) {
                     clearDeferred(id)
                     // The peer already removed it. Retire only the local row.
@@ -968,6 +969,16 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         cancelCompanion(item)
         var t=item;t.companion=nil;t.phase = .failed;t.diagnostic=tr(reason);t.message=tr(reason);put(t)
     }
+    private func commitFinished(_ item: Transfer) async {
+        guard transfer(item.id,generation:item.generation)?.phase == .processing else { return }
+        var result = item
+        result.phase = .finished
+        result.progress = 1
+        result.taskIDs = nil
+        result.handoffs = nil
+        guard put(result) else { return }
+        await DownloadCleanup.shared.finished(result)
+    }
     func finish(_ input:Transfer) {
         guard processing.insert(input.id).inserted else{return}
         #if MAIN_APP
@@ -1009,16 +1020,14 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
                         DiagnosticLog.record(.albumFailed,task:t.id,bytes:t.receivedBytes,trace:t.traceID,fields:RequestTrace.error(error))
                         // The final file is complete. A PhotoKit error can be
                         // retried from Downloads without rebuilding the media.
-                        t.phase = .finished;t.progress=1
                         t.message=tr("已下载，未存入相册")
-                        put(t)
+                        await commitFinished(t)
                         return
                     }
                 }
-                t.phase = .finished;t.progress=1
                 t.message=t.saved ? (t.asset.kind == .live ? tr("实况已存入相册"):tr("已存入相册")):tr("已保存在下载中")
                 if t.usedBackup {t.message += tr(" · 使用备用源")}
-                put(t)
+                await commitFinished(t)
             }catch{
                 DiagnosticLog.record(.decodingError,task:t.id,code:(error as NSError).code,trace:t.traceID,
                                      fields:RequestTrace.error(error).merging(["stage":"media.assemble","operation":operation]){$1})

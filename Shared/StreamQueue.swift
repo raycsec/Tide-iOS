@@ -434,12 +434,11 @@ extension Transfers {
                 guard !Task.isCancelled,var latest=transfer(item.id,generation:token),latest.phase == .processing else{return}
                 latest.fileExt=ext
                 guard put(latest) else{return}
-                // A large VOD can leave thousands of small files. Keep the
-                // processing hold while cleaning them off the UI thread.
-                let folder=latest.streamFolder
-                await Task.detached(priority:.utility){try? FileManager.default.removeItem(at:folder)}.value
-                guard !Task.isCancelled,let ready=transfer(item.id,generation:token),ready.phase == .processing else{return}
-                finish(ready)
+                // Detach the exact workspace with a rename. A retry owns a
+                // different path while the serial worker removes the old tree.
+                // The committed-output pass can retry a failed rename.
+                dropStream(latest,files:true)
+                finish(latest)
             }catch{
                 guard !Task.isCancelled,let latest=transfer(item.id,generation:token),latest.phase == .processing else{return}
                 streamError(latest,error)
