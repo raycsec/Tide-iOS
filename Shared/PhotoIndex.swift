@@ -62,18 +62,21 @@ enum PhotoIndex {
         item.identity=legacyIdentity(item.transfer,decoder:JSONDecoder())
         return item
     }
-    private static func save(_ item:Reference)throws {
+    private static func referenceFile(_ item:Reference) -> URL {
         // The digest prefix avoids opening every reference on each download.
         // Keep one file per PhotoKit asset, including deliberately saved copies.
         let prefix=item.identity.map{$0.key+"_"} ?? ""
         let key=SHA256.hash(data:Data(item.asset.utf8)).map{String(format:"%02x",$0)}.joined()
+        return root.appendingPathComponent(prefix+key+".json")
+    }
+    private static func save(_ item:Reference)throws {
         let bytes=try JSONEncoder().encode(item)
         guard StorageMaintenance.directory(Space.root),bytes.count<=StorageMaintenance.referenceLimit,
               item.identity.map({StorageMaintenance.digest($0.key)}) ?? true else{throw CocoaError(.fileWriteUnknown)}
         try StorageMaintenance.ensureDirectory(root)
-        try bytes.write(to:root.appendingPathComponent(prefix+key+".json"),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        try bytes.write(to:referenceFile(item),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
     }
-    static func all(matching keys:Set<String>?=nil)->[Reference]{
+    static func all(matching keys:Set<String>?=nil, migrate:Bool=true)->[Reference]{
         let fm=FileManager.default
         guard StorageMaintenance.directory(Space.root),StorageMaintenance.directory(root) else{return []}
         let started=Date()
@@ -89,7 +92,7 @@ enum PhotoIndex {
                !keys.contains(String(name[..<separator])) {continue}
             guard var ref=readReference(url) else{canPrune=false;continue}
             // Only a real legacy PhotoKit reference may consume a fallback.
-            if ref.identity==nil,let identity=legacyIdentity(ref.transfer,decoder:decoder) {
+            if migrate, ref.identity==nil,let identity=legacyIdentity(ref.transfer,decoder:decoder) {
                 ref.identity=identity
                 let stamp=StorageMaintenance.Stamp(url)
                 do {
@@ -106,7 +109,7 @@ enum PhotoIndex {
         // Only an unfiltered, successful migration can prove that no old
         // reference still depends on a fallback. A limited Photos permission
         // is never evidence that an asset can be forgotten.
-        if keys==nil && canPrune && !Task.isCancelled {
+        if migrate && keys==nil && canPrune && !Task.isCancelled {
             for url in urls where url.pathExtension=="identity" {
                 guard let id=UUID(uuidString:url.deletingPathExtension().lastPathComponent),
                       !unresolved.contains(id),let stamp=StorageMaintenance.Stamp(url),
@@ -138,7 +141,59 @@ enum PhotoIndex {
         }
         return count
     }
-    struct Totals {
+    // A missing asset under limited access says nothing about whether it
+    // still exists. Never edit Photos or delete records newly created by
+    // another process, and never guess the owner of an unfamiliar file.
+    struct UnusedReference: Sendable {
+        let file: URL
+        let asset: String
+        let stamp: StorageMaintenance.Stamp
+    }
+
+    private static var canVerify: Bool {
+        PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized &&
+            PHPhotoLibrary.shared().unavailabilityReason == nil
+    }
+
+    private static func options() -> PHFetchOptions {
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = true
+        options.includeAllBurstAssets = true
+        return options
+    }
+
+    private static func eligible(_ reference: Reference, before cutoff: Date) -> UnusedReference? {
+        let file = referenceFile(reference)
+        guard let stamp = StorageMaintenance.Stamp(file), stamp.modified < cutoff,
+              let confirmed = readReference(file), confirmed.asset == reference.asset,
+              confirmed.transfer == reference.transfer, referenceFile(confirmed) == file,
+              StorageMaintenance.Stamp(file) == stamp else { return nil }
+        return UnusedReference(file:file, asset:reference.asset, stamp:stamp)
+    }
+
+    static func clearUnused(_ candidates: [UnusedReference]) -> Bool {
+        guard !candidates.isEmpty else { return true }
+        var succeeded = true
+        for start in stride(from:0,to:candidates.count,by:150) {
+            guard !Task.isCancelled, canVerify else { return false }
+            let chunk = candidates[start..<min(start+150,candidates.count)]
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers:chunk.map(\.asset),options:options())
+            var present = Set<String>()
+            for i in 0..<assets.count { present.insert(assets.object(at:i).localIdentifier) }
+            for item in chunk where !present.contains(item.asset) {
+                guard !Task.isCancelled, canVerify else { return false }
+                guard let reference = readReference(item.file), reference.asset == item.asset,
+                      referenceFile(reference) == item.file,
+                      StorageMaintenance.remove(item.file,ifUnchanged:item.stamp) else {
+                    succeeded = false
+                    continue
+                }
+            }
+        }
+        return succeeded
+    }
+
+    struct Totals: Sendable {
         var access:PHAuthorizationStatus
         var bytes:Int64=0
         var visible=0
@@ -146,22 +201,32 @@ enum PhotoIndex {
         var uncertain=0
         var unknownSize=0
         var old=0
+        var unused = [UnusedReference]()
+        var unusedBytes: Int64 = 0
     }
     static func inspect()->Totals{
         let access=PHPhotoLibrary.authorizationStatus(for:.readWrite)
         var result=Totals(access:access)
-        let recorded=all()
+        // A storage refresh is read-only. Legacy normalization runs during
+        // housekeeping, never merely because the user selected another cache.
+        let recorded=all(migrate:false)
         let ids=Array(Set(recorded.map(\.asset)))
         guard access == .authorized || access == .limited else{result.uncertain=ids.count;return result}
         result.old=legacyCount(excluding:Set(recorded.map(\.transfer)))
+        var missing = Set<String>()
         for start in stride(from:0,to:ids.count,by:150) {
             if Task.isCancelled {break}
             let chunk=Array(ids[start..<min(start+150,ids.count)])
-            let assets=PHAsset.fetchAssets(withLocalIdentifiers:chunk,options:nil)
+            if Task.isCancelled { return result }
+            let assets=PHAsset.fetchAssets(withLocalIdentifiers:chunk,options:options())
             if access == .limited {result.uncertain += chunk.count-assets.count}
-            else {result.missing += chunk.count-assets.count}
+            else if assets.count < chunk.count {
+                result.missing += chunk.count-assets.count
+                missing.formUnion(chunk)
+            }
             for i in 0..<assets.count {
                 let a=assets.object(at:i)
+                missing.remove(a.localIdentifier)
                 let parts=PHAssetResource.assetResources(for:a).filter{[.photo,.video,.pairedVideo].contains($0.type)}
                 result.visible+=1
                 if #available(iOS 27.0,*) {
@@ -172,6 +237,19 @@ enum PhotoIndex {
                         result.bytes+=min(bytes,Int64.max-result.bytes)
                     }
                 }else {result.unknownSize+=1}
+            }
+        }
+        if !missing.isEmpty, canVerify {
+            let cutoff = Date().addingTimeInterval(-86400)
+            var seen = Set<URL>()
+            for ref in recorded where missing.contains(ref.asset) {
+                if Task.isCancelled { return result }
+                guard let candidate = eligible(ref,before:cutoff), seen.insert(candidate.file).inserted,
+                      let info = try? candidate.file.resourceValues(forKeys:[.totalFileAllocatedSizeKey,.fileAllocatedSizeKey])
+                else { continue }
+                let size = Int64(info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? Int(candidate.stamp.bytes))
+                result.unusedBytes += min(Int64.max-result.unusedBytes,max(0,size))
+                result.unused.append(candidate)
             }
         }
         return result

@@ -283,6 +283,7 @@ struct Root:View {
         }
         .task(id:phase == .active && queueReady && !queueFailed){
             guard phase == .active,queueReady,!queueFailed else{return}
+            WebCacheReclaimer.resume()
             await LocalStorage.scheduleMaintenance()
         }
         .onChange(of:phase,initial:true){_,now in

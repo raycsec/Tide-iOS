@@ -1,0 +1,110 @@
+import Foundation
+
+@main enum StorageInventoryTest {
+    static func main() throws {
+        func home(_ path: String) -> StorageArea {
+            StorageArea.home(path.split(separator:"/").map(String.init)[...])
+        }
+        precondition(home("Library/Caches/WebKit/NetworkCache/Blob") == .cache(.web))
+        precondition(home("Library/WebKit/WebsiteData/Default/CacheStorage/Blob") == .cache(.web))
+        precondition(home("Library/Caches/com.apple.WebKit.Networking/Cache.db") == .cache(.web))
+        precondition(home("Library/WebKit/WebsiteData/LocalStorage/Cache.db") == .websiteData)
+        precondition(home("Library/WebKit/WebsiteData/IndexedDB/X") == .websiteData)
+        precondition(home("Library/Cookies/Cookies.binarycookies") == .websiteData)
+        precondition(home("Library/Caches/com.apple.nsurlsessiond/Cache.db") == .systemTransfers)
+        precondition(home("Library/Preferences/settings.plist") == .settings)
+        precondition(home("Library/Caches/app/Cache.db") == .managedCaches)
+        precondition(home("tmp/Tide-Result-Previews/a.jpg") == .busyThumbnails)
+        precondition(home("tmp/CFNetworkDownload_123.tmp") == .systemTransfers)
+        precondition(home("tmp/unknown") == .temporary)
+        precondition(home("Documents/WebKit/NetworkCache/a") == .unknown)
+        precondition(StorageArea.rootFile("history.sqlite-wal") == .history)
+        precondition(StorageArea.rootFile("history.json") == .legacy)
+        precondition(StorageArea.rootFile("unknown.json") == .unknown)
+        precondition(CacheKind.scratch("TideMovies") == .previews)
+        precondition(CacheKind.scratch("TidePictures") == .previews)
+        precondition(CacheKind.scratch("TideExports") == .exports)
+        precondition(CacheKind.scratch("Documents") == nil)
+        precondition(!CacheKind.standard.contains(.stalePhotoIndex))
+        precondition(StreamRetirement.owns("stream-parts-" + UUID().uuidString))
+        precondition(!StreamRetirement.owns("stream-parts-backup"))
+        precondition(!StreamRetirement.owns("stream-parts"))
+        print("PASS storage separates WebKit caches, credentials, system transfers and unknown files")
+
+        func row(_ file: String, busy: Bool = false, partial: Bool = false,
+                 nested: Bool = false, retired: Bool = false) -> StorageArea {
+            StorageArea.transfer(file,nested:nested,active:busy,unfinished:partial,disposable:retired)
+        }
+        precondition(row("task.json") == .taskRecords)
+        precondition(row("interrupted.json",partial:true) == .taskRecords)
+        precondition(row("video.mp4") == .downloads)
+        precondition(row("video.mp4",partial:true) == .checkpoints)
+        precondition(row("thumbnail.png") == .cache(.thumbnails))
+        precondition(row("thumbnail.png",busy:true) == .busyThumbnails)
+        precondition(row("thumbnail.png",nested:true) == .downloads)
+        precondition(row("part-0",partial:true) == .checkpoints)
+        precondition(row("stream-parts",nested:true) == .checkpoints)
+        precondition(row("part-0.incoming",retired:true) == .cache(.fragments))
+        precondition(row("part-0.incoming",partial:true,retired:true) == .busyFiles)
+        precondition(row("assembled.tmp",busy:true,retired:true) == .busyFiles)
+        precondition(row("assembled.tmp",retired:false) == .busyFiles)
+        precondition(row("photo.jpg.incoming",retired:true) == .downloads)
+        print("PASS retained task records, active work, resumable downloads and disposable intermediates")
+
+        let domains = DownloadCacheSites.domains(URL(string:"https://A.Post.Example.co.uk/path?token=private")!)
+        precondition(domains.contains("example.co.uk") && domains.contains("a.post.example.co.uk"))
+        precondition(!domains.contains("notexample.co.uk") && !domains.contains("uk"))
+        precondition(!domains.contains(where: { $0.contains("private") }))
+        precondition(DownloadCacheSites.domains(URL(string:"file:///tmp/file.jpg")!).isEmpty)
+        precondition(DownloadCacheSites.domains(URL(string:"https://127.0.0.1/video")!) == ["127.0.0.1"])
+        var sites = DownloadCacheSites(["not-a-digest"])
+        let keys = Set((0...700).map { String(format:"%064x",$0) })
+        precondition(sites.keys.isEmpty && sites.include(keys))
+        precondition(sites.keys.count == DownloadCacheSites.limit && !sites.include(keys))
+        print("PASS bounded website cleanup scope, domain label boundaries and no stored URLs")
+
+        var r = DiskReport()
+        precondition(r.available == [.web])
+        r.networkInMemory = true
+        precondition(r.available == [.web,.network])
+        r.add(.managedCaches,300)
+        r.add(.websiteData,1_024)
+        r.add(.cache(.web),500)
+        r.add(.photoIndex,150)
+        r.add(.cache(.logs),10)
+        r.add(.unknown,-1)
+        let total = r.total
+        r.assign(700,from:.managedCaches,to:.network)
+        r.assign(50,from:.photoIndex,to:.stalePhotoIndex)
+        precondition(r.total == total && r[.managedCaches] == 0 && r[.photoIndex] == 100)
+        precondition(r.cache == 860 && r.bytes(in:CacheKind.standard) == 810)
+        precondition(r.bytes(in:[.logs,.web]) == 510)
+        var after = DiskReport()
+        after.add(.cache(.web),40)
+        after.add(.cache(.logs),1_000)
+        precondition(after.decrease(from:r,selected:[.web]) == 460)
+        precondition(after.decrease(from:r,selected:[.logs]) == 0)
+        r.add(.cache(.web),Int64.max)
+        precondition(r.total == Int64.max && r.cache == Int64.max)
+        print("PASS estimates do not double count, reductions follow only selected categories")
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:root,withIntermediateDirectories:true)
+        defer { try? fm.removeItem(at:root) }
+        let idle = UUID(), active = UUID(), newlyArrived = UUID()
+        func poster(_ id: UUID) -> URL {
+            root.appendingPathComponent(id.uuidString,isDirectory:true).appendingPathComponent("thumbnail.png")
+        }
+        for id in [idle,active,newlyArrived] {
+            let file = poster(id)
+            try fm.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try Data([1]).write(to:file)
+        }
+        StorageMaintenance.trimThumbnails(in:root,all:true,keeping:[active],allowing:[idle,active])
+        precondition(!fm.fileExists(atPath:poster(idle).path))
+        precondition(fm.fileExists(atPath:poster(active).path))
+        precondition(fm.fileExists(atPath:poster(newlyArrived).path))
+        print("PASS thumbnail cleanup only visits confirmed inactive transfer folders")
+    }
+}

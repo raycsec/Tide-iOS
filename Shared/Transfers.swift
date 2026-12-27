@@ -589,6 +589,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         }
         #if MAIN_APP
         liveDownloads.restore(rows)
+        WebCacheReclaimer.resume()
         let active=rows.filter(\.active)
         if !active.isEmpty, UIApplication.shared.applicationState == .active {
             if active.contains(where:{$0.session==Space.own}),callbacks[Space.own]==nil {
@@ -655,7 +656,11 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         }
         events.send(change,activeCount:store.activeCount)
         if !t.active {notices.changed(t,in:self)}
+        #if os(iOS)
+        if t.phase == .finished && before?.phase != .finished { DownloadCacheSites.record(t) }
+        #endif
         #if MAIN_APP
+        if store.activeCount == 0 && (change.active || t.phase == .finished) { WebCacheReclaimer.queueIdle() }
         liveDownloads.changed(t,rows:rows)
         #endif
         return committed
@@ -669,6 +674,7 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         notices.restore(from: self)
         #if MAIN_APP
         liveDownloads.removed(item)
+        if store.activeCount == 0 { WebCacheReclaimer.queueIdle() }
         #endif
         events.send(change, activeCount: store.activeCount)
         drain(item.session)

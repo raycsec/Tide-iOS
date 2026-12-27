@@ -264,13 +264,21 @@ enum Resolver {
         var mime:String=""
         var json: Object { PageJSON.decode(body) as? Object ?? [:] }
     }
+    // Keep connection reuse and the platform login jar. Signed landing pages
+    // and temporary API responses never need a copy in the shared URLCache.
+    private static let documents: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration:configuration)
+    }()
     static func fetch(_ u:URL,site:Site) async throws -> Page {
         guard WebLink.isPublic(u) else { throw Problem("无法解析此链接。") }
         try Task.checkCancellation()
         let req=request(u,site:site)
         let trace=PageRequest(req,stage:"resolver."+site.rawValue)
         return try await trace.perform {
-            let (stream,response)=try await URLSession.shared.bytes(for:req, delegate:WebRedirect(sameOrigin:false))
+            let (stream,response)=try await documents.bytes(for:req, delegate:WebRedirect(sameOrigin:false))
             defer {stream.task.cancel()}
             let final=response.url ?? u
             guard WebLink.isPublic(final) else { throw Problem("无法解析此链接。") }

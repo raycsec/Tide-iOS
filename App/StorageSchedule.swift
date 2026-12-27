@@ -48,17 +48,24 @@ actor StorageSchedule {
 
     func clear(_ perform: @escaping @Sendable () async -> Void) async {
         if let requested { await requested.value; return }
+        await clearSelected(perform)
+    }
+
+    // Different windows can select different categories. Serialize requests
+    // without acknowledging a choice that was never executed.
+    func clearSelected<Result: Sendable>(_ perform: @escaping @Sendable () async -> Result) async -> Result {
         let pending = automatic
+        let earlier = requested
         pending?.cancel()
         let job = Task.detached(priority: .utility) {
+            await earlier?.value
             await pending?.value
-            await perform()
+            return await perform()
         }
-        requested = job
-        await job.value
-        if requested == job {
-            lastPass = .now
-            requested = nil
-        }
+        let completion = Task { _ = await job.value }
+        requested = completion
+        let result = await job.value
+        if requested == completion { requested = nil; lastPass = .now }
+        return result
     }
 }

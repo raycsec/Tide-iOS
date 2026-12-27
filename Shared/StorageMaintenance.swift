@@ -198,7 +198,7 @@ enum StorageMaintenance {
 
     static func trimThumbnails(in root: URL, all: Bool, now: Date = Date(),
                                maxBytes: Int64 = 48 * 1024 * 1024, maxCount: Int = 1_024,
-                               keeping protected: Set<UUID> = []) {
+                               keeping protected: Set<UUID> = [], allowing eligible: Set<UUID>? = nil) {
         guard directory(root),
               maxBytes >= 0, maxCount >= 0,
               let dirs = entries(in: root) else { return }
@@ -214,7 +214,7 @@ enum StorageMaintenance {
         for case let folder as URL in dirs {
             if Task.isCancelled { return }
             guard let id = UUID(uuidString: folder.lastPathComponent), !protected.contains(id),
-                  directory(folder), let files = entries(in: folder) else { continue }
+                  eligible?.contains(id) != false, directory(folder), let files = entries(in: folder) else { continue }
             for case let file as URL in files {
                 if Task.isCancelled { return }
                 let name = file.lastPathComponent
@@ -266,14 +266,8 @@ enum StorageMaintenance {
         }
     }
 
-    /// Reap abandoned work files only for completed transfers whose final
-    /// assets are still present. A paused or failed row is never supplied.
-    static func trimCompleted(_ folder: URL, outputs: [URL], generation: UUID,
-                              finishedPhase: String, now: Date = Date()) {
-        struct Checkpoint: Decodable { let id: UUID; let generation: UUID; let phase: String }
-        guard let id = UUID(uuidString: folder.lastPathComponent),
-              directory(folder), !outputs.isEmpty,
-              let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return }
+    // The report and the sweeper must agree on exactly which names we own.
+    static func isWorkFile(_ name: String) -> Bool {
         func generated(_ name: String, prefix: String, suffix: String) -> Bool {
             guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { return false }
             let ext = name.dropFirst(prefix.count).dropLast(suffix.count).utf8
@@ -281,17 +275,35 @@ enum StorageMaintenance {
                 (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
             }
         }
-        let candidates = names.filter { name in
-            if name == "assembled.tmp" || name == "merged.mov.building.mov" || name == "paired.mov.building.mov" { return true }
-            if generated(name, prefix: "paired.", suffix: ".building.jpg") ||
-                generated(name, prefix: "paired.", suffix: ".previous.jpg") { return true }
-            guard name.hasSuffix(".incoming") else { return false }
-            let base = String(name.dropLast(9))
-            return base == "motion.mp4" || base == "audio.m4a" ||
-                generated(name, prefix: "image.", suffix: ".incoming") ||
-                generated(name, prefix: "video.", suffix: ".incoming") ||
-                (0...8).contains(where: { base == "part-\($0)" })
+        if name == "assembled.tmp" || name == "merged.mov.building.mov" || name == "paired.mov.building.mov" { return true }
+        if generated(name, prefix: "paired.", suffix: ".building.jpg") ||
+            generated(name, prefix: "paired.", suffix: ".previous.jpg") { return true }
+        guard name.hasSuffix(".incoming") else { return false }
+        let base = String(name.dropLast(9))
+        return base == "motion.mp4" || base == "audio.m4a" ||
+            generated(name, prefix: "image.", suffix: ".incoming") ||
+            generated(name, prefix: "video.", suffix: ".incoming") ||
+            (0...8).contains(where: { base == "part-\($0)" })
+    }
+
+    /// Reap abandoned work files only for completed transfers whose final
+    /// assets are still present. A paused or failed row is never supplied.
+    static func trimCompleted(_ folder: URL, outputs: [URL], generation: UUID,
+                              finishedPhase: String, now: Date = Date()) {
+        inspectCompleted(folder, outputs: outputs, generation: generation,
+                         finishedPhase: finishedPhase, now: now) { url, stamp in
+            remove(url, ifUnchanged: stamp)
         }
+    }
+
+    static func inspectCompleted(_ folder: URL, outputs: [URL], generation: UUID,
+                                 finishedPhase: String, now: Date = Date(),
+                                 visit: (URL, Stamp) -> Void) {
+        struct Checkpoint: Decodable { let id: UUID; let generation: UUID; let phase: String }
+        guard let id = UUID(uuidString: folder.lastPathComponent),
+              directory(folder), !outputs.isEmpty,
+              let names = try? fm.contentsOfDirectory(atPath: folder.path) else { return }
+        let candidates = names.filter(isWorkFile)
         let root = folder.deletingLastPathComponent()
         guard !candidates.isEmpty, directory(root),
               outputs.allSatisfy({ $0.deletingLastPathComponent().path == folder.path }) else { return }
@@ -313,7 +325,7 @@ enum StorageMaintenance {
                   now.timeIntervalSince(stamp.modified) > 86400 else { continue }
             guard !Task.isCancelled, directory(root), Stamp(metadata) == record,
                   zip(outputs, originals).allSatisfy({ Stamp($0.0) == $0.1 }) else { return }
-            remove(candidate, ifUnchanged: stamp)
+            visit(candidate, stamp)
         }
     }
 
@@ -481,7 +493,7 @@ enum StorageMaintenance {
 /// Only explicitly discarded stream fragments enter this directory. An
 /// immediate retry owns the original path, even if cleanup is still running.
 enum StreamRetirement {
-    private static let bin = ".retired-streams"
+    static let bin = ".retired-streams"
     private static let prefix = "stream-parts-"
     private static let worker = DispatchQueue(label: "app.raysec.tide.retired-streams", qos: .utility)
 
@@ -500,12 +512,15 @@ enum StreamRetirement {
         return target
     }
 
+    static func owns(_ name: String) -> Bool {
+        guard name.hasPrefix(prefix), let id = UUID(uuidString: String(name.dropFirst(prefix.count))) else { return false }
+        return name == prefix + id.uuidString
+    }
+
     private static func erase(_ target: URL) {
         let trash = target.deletingLastPathComponent()
         let name = target.lastPathComponent
-        guard trash.lastPathComponent == bin, name.hasPrefix(prefix),
-              let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
-              name == prefix + id.uuidString,
+        guard trash.lastPathComponent == bin, owns(name),
               StorageMaintenance.directory(trash.deletingLastPathComponent()),
               StorageMaintenance.directory(trash), StorageMaintenance.directory(target) else { return }
         try? FileManager.default.removeItem(at: target)

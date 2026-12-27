@@ -23,6 +23,7 @@ actor MediaSize {
         cfg.httpCookieStorage=HTTPCookieStorage.shared
         session=URLSession(configuration:cfg)
     }
+    func clearCache() { cache.removeAllObjects() }
     func purge(){
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()

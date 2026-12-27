@@ -97,9 +97,16 @@ import WebKit
 
 private struct YouTubeWebsite:UIViewRepresentable {
     let session:YouTubeWebSession
-    func makeUIView(context:Context)->WKWebView {session.start();return session.web}
+    func makeUIView(context:Context)->WKWebView {
+        WebCacheReclaimer.opened(session.web)
+        session.start()
+        return session.web
+    }
     func updateUIView(_ uiView:WKWebView,context:Context){}
-    static func dismantleUIView(_ uiView:WKWebView,coordinator:()){uiView.stopLoading()}
+    static func dismantleUIView(_ uiView:WKWebView,coordinator:()){
+        uiView.stopLoading()
+        WebCacheReclaimer.closed(uiView)
+    }
 }
 
 private struct WebAccountSheet:UIViewControllerRepresentable {

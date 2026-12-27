@@ -149,8 +149,12 @@ import Combine
         if !force,let verified,verified.duration(to:.now) < Duration.seconds(45),
            await sessions.redSynced(at:RedSite.entry){return .signedIn}
         let page=RedPage()
+        WebCacheReclaimer.opened(page.view)
         page.start()
-        defer {page.view.stopLoading()}
+        defer {
+            page.view.stopLoading()
+            WebCacheReclaimer.closed(page.view)
+        }
         var guests=0
         for _ in 0..<24 {
             guard !Task.isCancelled,sessions.mayValidate(.red) else{return .offline}
@@ -180,9 +184,15 @@ import Combine
 
 private struct RedWebView:UIViewRepresentable {
     let page:RedPage
-    func makeUIView(context:Context)->WKWebView {page.view}
+    func makeUIView(context:Context)->WKWebView {
+        WebCacheReclaimer.opened(page.view)
+        return page.view
+    }
     func updateUIView(_ view:WKWebView,context:Context){}
-    static func dismantleUIView(_ view:WKWebView,coordinator:()){view.stopLoading()}
+    static func dismantleUIView(_ view:WKWebView,coordinator:()){
+        view.stopLoading()
+        WebCacheReclaimer.closed(view)
+    }
 }
 
 struct RedLoginView:View {

@@ -30,6 +30,8 @@ swiftc -parse-as-library -swift-version 5 Shared/CaptionExport.swift Tests/Capti
 check_model build/check-caption
 swiftc -parse-as-library -swift-version 5 Shared/StorageMaintenance.swift Shared/DiagnosticLog.swift Tests/StorageMaintenanceTest.swift -o build/check-storage
 check_model build/check-storage
+swiftc -parse-as-library -swift-version 5 Shared/StorageMaintenance.swift Shared/DownloadWebCache.swift App/StorageInventory.swift Tests/StorageInventoryTest.swift -o build/check-storage-inventory
+check_model build/check-storage-inventory
 swiftc -parse-as-library -swift-version 5 Shared/HistoryArchive.swift Tests/HistoryArchiveTest.swift -o build/check-history-archive
 check_model build/check-history-archive
 swiftc -parse-as-library -swift-version 5 Shared/HistorySQLite.swift Tests/HistoryAliasTest.swift -o build/check-history-alias

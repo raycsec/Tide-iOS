@@ -184,6 +184,12 @@ actor PairCache {
         removeWhenIdle.formUnion(leases.keys)
         prune(all:true)
     }
+    // A storage cleanup may run while another scene is playing a Live Photo.
+    // Keep builders running and release occupied pairs when readers leave.
+    func purgeUnused() {
+        removeWhenIdle.formUnion(leases.keys)
+        prune(all:true)
+    }
     func trim(){prune()}
     private func prune(all:Bool=false) {
         guard StorageMaintenance.directory(root) else{return}

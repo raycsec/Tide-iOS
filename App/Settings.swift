@@ -245,6 +245,7 @@ struct Browser:View {
         func makeCoordinator()->Coordinator{Coordinator(self)}
         func makeUIView(context:Context)->WKWebView {
             let v=WKWebView()
+            WebCacheReclaimer.opened(v)
             v.navigationDelegate=context.coordinator
             v.allowsBackForwardNavigationGestures=true
             let links:[Site:String]=[.bili:"https://passport.bilibili.com/h5-app/passport/login",.weibo:"https://passport.weibo.cn/signin/login",.douyin:"https://www.douyin.com/"]
@@ -253,5 +254,9 @@ struct Browser:View {
             return v
         }
         func updateUIView(_ v:WKWebView,context:Context){}
+        static func dismantleUIView(_ view:WKWebView,coordinator:Coordinator) {
+            view.stopLoading()
+            WebCacheReclaimer.closed(view)
+        }
     }
 }

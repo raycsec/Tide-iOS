@@ -175,6 +175,22 @@ private actor Gate {
         }
         earlyExit.cancel()
         await earlyExit.value
+        let web = Gate()
+        let webJob = Task { await scheduler.clearSelected { await web.hold(); return "web" } }
+        await web.started()
+        let logsJob = Task {
+            await scheduler.clearSelected {
+                let released = await web.open
+                precondition(released, "different selections must be serialized")
+                return "logs"
+            }
+        }
+        await Task.yield()
+        await web.release()
+        let a = await webJob.value
+        let b = await logsJob.value
+        precondition(a == "web" && b == "logs")
         print("PASS deferred maintenance, manual clear waits for cancellation, leaving foreground stops speculation")
+        print("PASS independent cleanup selections return their own results")
     }
 }

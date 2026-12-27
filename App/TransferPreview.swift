@@ -58,6 +58,12 @@ actor RecordCoverStore {
     private var lowSpace=false
     private var pressureTrim=false
     init(){memory.totalCostLimit=18*1024*1024;memory.countLimit=128}
+    // Invalidate earlier disk commits without interrupting visible readers.
+    func clearCachedFrames() {
+        epoch = UUID()
+        memory.removeAllObjects()
+    }
+
     func purge() async {
         epoch=UUID()
         memory.removeAllObjects()

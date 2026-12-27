@@ -1,299 +1,290 @@
-import Foundation
 import SwiftUI
 import Photos
 
-struct DiskReport:Sendable {
-    var bundle:Int64=0
-    var downloads:Int64=0
-    var previews:Int64=0
-    var network:Int64=0
-    var logs:Int64=0
-    var index:Int64=0
-    var details:Int64=0
-    var legacy:Int64=0
-    var other:Int64=0
-    var cache:Int64 {previews+network+logs}
-    var total:Int64 {bundle+downloads+cache+index+details+legacy+other}
-    var deviceFree:Int64=0
-    static func bytes(_ value:Int64)->String {
-        if value==0 {return "0 KB"}
-        return ByteCountFormatter.string(fromByteCount:value,countStyle:.file)
-    }
-}
-enum LocalStorage {
-    private static let fm=FileManager.default
-    private static let scratch=StorageMaintenance.scratchRoots
-    private static let keys:Set<URLResourceKey>=[.isRegularFileKey,.isDirectoryKey,.isSymbolicLinkKey,
-                                                .totalFileAllocatedSizeKey,.fileAllocatedSizeKey,.fileSizeKey]
-    private static func scan(_ dir:URL,skipping:Set<String>=[],each:(URL,Int64)->Void) {
-        guard !Task.isCancelled,StorageMaintenance.directory(dir),
-              let files=fm.enumerator(at:dir,includingPropertiesForKeys:Array(keys)) else{return}
-        for case let url as URL in files {
-            if Task.isCancelled {break}
-            guard let info=try? url.resourceValues(forKeys:keys) else{files.skipDescendants();continue}
-            if info.isSymbolicLink==true || (info.isDirectory==true && skipping.contains(url.standardizedFileURL.path)) {
-                files.skipDescendants()
-                continue
-            }
-            guard info.isRegularFile==true else{continue}
-            each(url,max(0,Int64(info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0)))
-        }
-    }
-    struct ThumbnailContext:Sendable {
-        var protected=Set<UUID>()
-        var promised:Int64=0
-    }
-    // Capture just the IDs, never pin an entire queue during disk enumeration.
-    @MainActor static func thumbnailContext()->ThumbnailContext {
-        let center=Transfers.shared
-        var result=ThumbnailContext(promised:center.monitor.reserved)
-        guard center.activeCount>0 else{return result}
-        result.protected.reserveCapacity(center.activeCount)
-        let rows=center.rows
-        for i in rows.indices where rows[i].active {result.protected.insert(rows[i].id)}
-        return result
-    }
-    static func thumbnailBudget(promised:Int64)->StorageMaintenance.ThumbnailBudget {
-        StorageMaintenance.ThumbnailBudget(available:DownloadBudget.freeBytes(at:Space.root),
-            reserve:DownloadBudget.reserve,promised:promised)
-    }
-    static func trimThumbnails(all:Bool,context:ThumbnailContext) {
-        let budget=thumbnailBudget(promised:context.promised)
-        StorageMaintenance.trimThumbnails(in:Space.root,all:all,maxBytes:budget.bytes,
-            maxCount:budget.count,keeping:context.protected)
-    }
-    static func report(keeping protected:Set<UUID>=[]) async->DiskReport {
-        var r=DiskReport()
-        // Enumerate each physical tree once even without an App Group. iOS
-        // exposes the same home through /var and /private/var aliases.
-        let home=URL(fileURLWithPath:NSHomeDirectory(),isDirectory:true).resolvingSymlinksInPath()
-        let pairs=URL.cachesDirectory.appendingPathComponent("TidePaired",isDirectory:true)
-        let temp=scratch.map{URL.temporaryDirectory.appendingPathComponent($0,isDirectory:true)}
-        let skip=Set(([Space.root,DiagnosticLog.directory,pairs]+temp)
-            .filter(StorageMaintenance.directory).map{$0.resolvingSymlinksInPath().path})
-        scan(Bundle.main.bundleURL){_,n in r.bundle+=n}
-        scan(home,skipping:skip){_,n in r.other+=n}
-        // URLCache's files are part of the home scan. Never subtract this
-        // estimate from history or account files in a separate container.
-        r.network=max(0,Int64(URLCache.shared.currentDiskUsage))
-        r.other=max(0,r.other-r.network)
-        scan(DiagnosticLog.directory){url,n in
-            if url.deletingLastPathComponent().path==DiagnosticLog.directory.path {r.logs+=n}
-            else {r.other+=n}
-        }
-        let occupied=await PairCache.shared.occupiedKeys()
-        scan(pairs){url,n in
-            let parts=url.pathComponents
-            let depth=pairs.pathComponents.count
-            if parts.count>depth+1 && StorageMaintenance.digest(parts[depth]) && !occupied.contains(parts[depth]) {r.previews+=n}
-            else {r.other+=n}
-        }
-        for root in temp {
-            let depth=root.pathComponents.count
-            let exports=root.lastPathComponent=="TideExports"
-            scan(root){url,n in
-                let parts=url.pathComponents
-                guard parts.count>depth+1,UUID(uuidString:parts[depth]) != nil else{r.other+=n;return}
-                let owner=root.appendingPathComponent(parts[depth],isDirectory:true)
-                let active=exports ? StorageMaintenance.ExportLease.active(owner):MovieFolders.active(owner)
-                if active {r.other+=n} else {r.previews+=n}
-            }
-        }
-        let depth=Space.root.pathComponents.count
-        let indexFiles:Set<String>=["history.sqlite","history.sqlite-wal","history.sqlite-shm",
-                                    "history.sqlite-journal","history.ready"]
-        scan(Space.root){url,n in
-            let parts=url.pathComponents
-            if parts.count==depth+1 {
-                if indexFiles.contains(url.lastPathComponent) {r.index+=n}
-                else if url.lastPathComponent=="history.json" {r.legacy+=n}
-                else {r.other+=n}
-                return
-            }
-            if parts.count>depth+1 && parts[depth]=="Details" {r.details+=n;return}
-            guard parts.count>depth+1,let id=UUID(uuidString:parts[depth]) else{r.other+=n;return}
-            if parts.count==depth+2 && StorageMaintenance.Thumbnail.owns(url.lastPathComponent) {
-                if protected.contains(id) {r.other+=n} else {r.previews+=n}
-            }
-            else if url.lastPathComponent=="task.json" || url.lastPathComponent=="plan.json" {r.other+=n}
-            else {r.downloads+=n}
-        }
-        r.deviceFree=(try? home.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? 0
-        return r
-    }
-    static func trim(all:Bool,context:ThumbnailContext=ThumbnailContext()) {
-        guard !Task.isCancelled else{return}
-        StreamRetirement.sweep(in:Space.root)
-        trimThumbnails(all:all,context:context)
-        for name in scratch {
-            guard !Task.isCancelled else{return}
-            let root=URL.temporaryDirectory.appendingPathComponent(name,isDirectory:true)
-            StorageMaintenance.trimScratch(in:root) { folder in
-                name=="TideExports" ? StorageMaintenance.ExportLease.active(folder):MovieFolders.active(folder)
-            }
-        }
-        HistoryItem.maintainSnapshots()
-        PhotoIndex.maintain()
-    }
-    private struct Completed:Sendable {
-        let id:UUID
-        let generation:UUID
-        let names:Transfer.OutputNames
-    }
-    private static func completed(_ rows:[Transfer])->[Completed] {
-        var items=[Completed]()
-        items.reserveCapacity(rows.count)
-        for i in rows.indices where rows[i].phase == .finished {
-            items.append(Completed(id:rows[i].id,generation:rows[i].generation,names:rows[i].outputNames))
-        }
-        return items
-    }
-    static func recoverScratch(force:Bool) async {
-        let key="storage.lastCompletedTransferCleanup"
-        let now=Date()
-        if !force,let last=Space.defaults.object(forKey:key) as? Date,
-           (0..<86400).contains(now.timeIntervalSince(last)){return}
-        let root=Space.root
-        guard !Task.isCancelled,StorageMaintenance.directory(root) else{return}
-        let finished=await MainActor.run {completed(Transfers.shared.rows)}
-        let worker=Task.detached(priority:.background) {
-            for item in finished {
-                if Task.isCancelled {return false}
-                let folder=root.appendingPathComponent(item.id.uuidString,isDirectory:true)
-                let result=folder.appendingPathComponent(item.names.result,isDirectory:false)
-                let results=item.names.kind == .live ? [result,folder.appendingPathComponent("paired.mov",isDirectory:false)]:[result]
-                StorageMaintenance.trimCompleted(folder,outputs:results,generation:item.generation,
-                                                finishedPhase:Transfer.Phase.finished.rawValue,now:now)
-            }
-            return !Task.isCancelled
-        }
-        let complete=await withTaskCancellationHandler {await worker.value} onCancel:{worker.cancel()}
-        if complete {Space.defaults.set(now,forKey:key)}
-    }
-    @discardableResult static func clear() async -> Bool {
-        await Transfers.shared.prepare()
-        guard await Transfers.shared.inventoryCurrent else {return false}
-        await StorageSchedule.shared.clear { await clearNow() }
-        await Transfers.shared.retryDeferredRecords()
-        return true
-    }
-
-    private static func clearNow() async {
-        _=await DiagnosticLog.clear()
-        await ImagePipeline.shared.purge()
-        AlbumPreview.purge()
-        await MainActor.run { ActivityArtwork.purge() }
-        await PreviewIndex.shared.purge()
-        await RecordCoverStore.shared.purge()
-        await HistoryCoverStore.shared.purge()
-        await PairCache.shared.purge()
-        await MediaSize.shared.purge()
-        await PhotoInspector.shared.purge()
-        await recoverScratch(force:true)
-        let context=await thumbnailContext()
-        URLCache.shared.removeAllCachedResponses()
-        trim(all:true,context:context)
-    }
-    static func scheduleMaintenance() async {
-        await StorageSchedule.shared.followForeground {
-            guard !Task.isCancelled else{return}
-            await maintain()
+private extension CacheKind {
+    var title: String {
+        switch self {
+        case .web: return tr("网页缓存")
+        case .network: return tr("网络缓存")
+        case .thumbnails: return tr("图片与视频缩略图")
+        case .livePhotos: return tr("实况照片预览")
+        case .previews: return tr("播放与预览临时文件")
+        case .exports: return tr("分享与导出临时文件")
+        case .fragments: return tr("废弃分片与任务残留")
+        case .logs: return tr("日志缓存")
+        case .stalePhotoIndex: return tr("失效相册索引")
         }
     }
 
-    private static func maintain() async {
-        await DiagnosticLog.maintain()
-        guard !Task.isCancelled else{return}
-        await PairCache.shared.trim()
-        guard !Task.isCancelled else{return}
-        let context=await thumbnailContext()
-        trim(all:false,context:context)
-        guard !Task.isCancelled else{return}
-        await recoverScratch(force:false)
+    var icon: String {
+        switch self {
+        case .web: return "safari"
+        case .network: return "network"
+        case .thumbnails: return "photo.on.rectangle"
+        case .livePhotos: return "livephoto"
+        case .previews: return "play.rectangle"
+        case .exports: return "square.and.arrow.up"
+        case .fragments: return "square.stack.3d.up"
+        case .logs: return "doc.zipper"
+        case .stalePhotoIndex: return "photo.badge.exclamationmark"
+        }
     }
 }
-struct StorageView:View {
-    @Environment(\.colorSchemeContrast) private var contrast
-    private var clearInk:Color {contrast == .increased ? .strongCacheAction:.cacheAction}
-    @State private var library:PhotoIndex.Totals?
+
+struct StorageView: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
-    @State private var snapshot:DiskReport?
-    @State private var confirm=false
-    @State private var working=false
-    @State private var result=""
-    @State private var refreshID=UUID()
-    @State private var scan:Task<(DiskReport,PhotoIndex.Totals),Never>?
-    var body:some View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var snapshot: DiskReport?
+    @State private var library: PhotoIndex.Totals?
+    @State private var chosen = Set<CacheKind>()
+    @State private var confirm = false
+    @State private var working = false
+    @State private var result = ""
+    @State private var refreshID = UUID()
+    @State private var diskScan: Task<DiskReport,Never>?
+    @State private var photoScan: Task<PhotoIndex.Totals,Never>?
+
+    var body: some View {
         List {
-            if let r=snapshot {
-                Section {
-                    VStack(alignment:.leading,spacing:10) {
-                        Text(DiskReport.bytes(r.total)).font(.largeTitle.bold()).monospacedDigit()
-                        if r.total>0 {
-                            ProgressView(value:Double(r.cache),total:Double(r.total))
-                                .accessibilityLabel("可清理缓存")
-                        }
-                        Text(fmt("设备可用空间 %@",DiskReport.bytes(r.deviceFree))).font(.footnote).foregroundStyle(.secondary)
-                    }.padding(.vertical,6)
-                    amount("应用程序","app",r.bundle)
-                    amount("本机下载文件","arrow.down.circle",r.downloads)
-                    amount("图片与视频缓存","photo.on.rectangle",r.previews)
-                    amount("网络缓存","network",r.network)
-                    amount("日志缓存","doc.zipper",r.logs)
-                    amount("其他数据","ellipsis.circle",r.other)
-                }header:{Text("应用占用")}
-                Section {
-                    amount("记录与收藏","clock",r.index)
-                    amount("离线详情与文案","doc.text",r.details)
-                    if r.legacy>0 {amount("旧版历史文件","archivebox",r.legacy)}
-                }header:{Text("历史")}footer:{
-                    if r.legacy>0 {
-                        Text("旧版文件迁移成功满 7 天后，校验通过才会自动回收。")
+            if let report = snapshot {
+                summary(report)
+                choices(report)
+                if report.available.contains(.stalePhotoIndex) {
+                    Section {
+                        option(.stalePhotoIndex,report)
+                    } header: { Text("索引维护") } footer: {
+                        Text("仅清理超过一天且复查后仍找不到原件的索引。不会删除照片，日后恢复原件时可能无法识别重复。")
                     }
                 }
+                retained(report)
                 gallery
-                Section{
-                    Button(role:.destructive){confirm=true}label:{
-                        HStack{
-                            Label {Text("清除缓存").foregroundStyle(clearInk)} icon:{
-                                Image(systemName:"trash").foregroundStyle(Color.tide)
-                            }
-                            Spacer()
-                            if working {ProgressView().tint(.tide)}
-                            else {Text(DiskReport.bytes(r.cache)).monospacedDigit().foregroundStyle(clearInk)}
-                        }.contentShape(.rect)
-                    }.tint(clearInk).disabled(working)
-                    if !result.isEmpty {Text(result).font(.footnote).foregroundStyle(.secondary)}
-                }footer:{
-                    Text("可用空间减少时，拾流会主动缩减缩略图和日志。清除缓存会保留相册、下载文件、历史、文案和账号。")
-                }
-            }else{ProgressView("正在统计…")}
-        }.navigationTitle("储存空间").navigationBarTitleDisplayMode(.inline)
-        .task{await reload()}
-        .onChange(of:phase){_,next in
-            if next == .active {
-                library=nil
-                Task{await reload()}
+            } else {
+                ProgressView("正在统计…")
             }
         }
-        .refreshable{await reload()}
-        .confirmationDialog("清除缓存？",isPresented:$confirm,titleVisibility:.visible){
-            Button("清除缓存",role:.destructive){
-                working=true
-                refreshID=UUID()
-                scan?.cancel()
-                Task {
-                    let previous=snapshot?.cache ?? 0
-                    let cleared=await LocalStorage.clear()
-                    await reload(finishingClear:true)
-                    if !cleared || snapshot == nil {result=tr("清理失败，请重试。")}
-                    else {result=fmt("已释放 %@",DiskReport.bytes(max(0,previous-(snapshot?.cache ?? 0))))}
-                    working=false
+        .navigationTitle("储存空间")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaBar(edge:.bottom,spacing:0) {
+            if let report = snapshot { actions(report) }
+        }
+        .task { await reload() }
+        .onChange(of:phase) { _,next in
+            if next == .active && !working && snapshot != nil && diskScan == nil && photoScan == nil {
+                Task { await reload() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:WebCacheReclaimer.didClear)) { _ in
+            guard !working, phase == .active, !confirm else { return }
+            Task { await reload() }
+        }
+        .onDisappear {
+            if !working { cancelScans() }
+        }
+        .refreshable { await reload() }
+        .confirmationDialog("清理所选项目？",isPresented:$confirm,titleVisibility:.visible) {
+            Button("清理所选",role:.destructive) { clearChosen() }
+            Button("取消",role:.cancel) {}
+        } message: {
+            Text(confirmation)
+        }
+    }
+
+    private func summary(_ report: DiskReport) -> some View {
+        Section {
+            VStack(alignment:.leading,spacing:10) {
+                Text("应用占用").font(.subheadline).foregroundStyle(.secondary)
+                Text(DiskReport.bytes(report.total)).font(.largeTitle.bold()).monospacedDigit()
+                if report.total > 0 {
+                    ProgressView(value:Double(report.cache),total:Double(report.total))
+                        .tint(.tide)
+                        .accessibilityLabel("可清理缓存")
+                        .accessibilityValue(DiskReport.bytes(report.cache))
                 }
+                ViewThatFits(in:.horizontal) {
+                    HStack { cleanable(report); Spacer(minLength:10); capacity(report) }
+                    VStack(alignment:.leading,spacing:4) { cleanable(report); capacity(report) }
+                }.font(.footnote)
+                if report.incomplete {
+                    Label("部分文件暂时无法统计，显示已核实的用量。",systemImage:"exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }.padding(.vertical,6)
+        }
+    }
+
+    private func cleanable(_ report: DiskReport) -> some View {
+        Text(fmt("预计可清理 %@",DiskReport.bytes(report.cache))).foregroundStyle(Color.tide)
+    }
+
+    private func capacity(_ report: DiskReport) -> some View {
+        Text(fmt("设备可用空间 %@",DiskReport.bytes(report.deviceFree))).foregroundStyle(.secondary)
+    }
+
+    private func choices(_ report: DiskReport) -> some View {
+        let available = report.available.intersection(CacheKind.standard)
+        let all = available.isSubset(of:chosen)
+        return Section {
+            ForEach(CacheKind.allCases.filter { $0 != .stalePhotoIndex }) { kind in
+                option(kind,report)
+            }
+        } header: {
+            HStack {
+                Text("可清理缓存")
+                Spacer()
+                Button {
+                    if all { chosen.subtract(available) } else { chosen.formUnion(available) }
+                    result = ""
+                } label: {
+                    Text(all ? tr("取消全选") : tr("全选"))
+                        .font(.subheadline.weight(.medium)).frame(minHeight:38)
+                }
+                .disabled(working || available.isEmpty)
+                .accessibilityIdentifier("storage.toggleAll")
+            }.textCase(nil)
+        } footer: {
+            Text("下载完成且队列空闲后，自动回收来源网站的缓存。勾选网页缓存可清理全部网站，保留登录信息与本地存储。大小为估算值，未知时仍可清理。")
+        }
+    }
+
+    private func option(_ kind: CacheKind, _ report: DiskReport) -> some View {
+        let selected = chosen.contains(kind)
+        let size = report[.cache(kind)]
+        let value = kind == .web ? (size > 0 ? "≈ " + DiskReport.bytes(size) : tr("大小未知"))
+            : (kind == .network && size == 0 && report.networkInMemory ? tr("仅内存") : DiskReport.bytes(size))
+        let enabled = report.available.contains(kind)
+        return Button {
+            if selected { chosen.remove(kind) } else { chosen.insert(kind) }
+            result = ""
+        } label: {
+            HStack(spacing:12) {
+                Image(systemName:selected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3).foregroundStyle(selected ? Color.tide : Color.secondary)
+                    .accessibilityHidden(true)
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName:kind.icon).frame(width:21).foregroundStyle(Color.tide)
+                        .accessibilityHidden(true)
+                }
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:8) {
+                        Text(kind.title).fixedSize(horizontal:true,vertical:false)
+                        Spacer(minLength:2)
+                        Text(value).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                    }
+                    VStack(alignment:.leading,spacing:3) {
+                        Text(kind.title)
+                        Text(value).monospacedDigit().font(.subheadline).foregroundStyle(.secondary)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
+            }.frame(minHeight:36).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled || working)
+        .opacity(enabled ? 1 : 0.55)
+        .accessibilityLabel(kind.title)
+        .accessibilityValue(value)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("storage.cache." + kind.rawValue)
+    }
+
+    @ViewBuilder private func retained(_ r: DiskReport) -> some View {
+        Section {
+            amount("应用程序","app",r[.bundle])
+            amount("本机下载文件","arrow.down.circle",r[.downloads])
+            amount("下载任务配置","list.bullet.rectangle",r[.taskRecords])
+            amount("续传分片与未完成文件","pause.circle",r[.checkpoints])
+            amount("相册索引与去重记录","photo.stack",r[.photoIndex])
+            if r[.busyThumbnails] > 0 { amount("使用中的缩略图","photo",r[.busyThumbnails]) }
+            if r[.busyFiles] > 0 { amount("使用中或待回收的临时文件","hourglass",r[.busyFiles]) }
+        } header: { Text("应用与下载") } footer: {
+            Text("保留任务配置和续传文件，避免下载从头开始。正在使用的预览与导出文件会在释放后回收。")
+        }
+        Section {
+            amount("记录与收藏","clock",r[.history])
+            amount("离线详情与文案","doc.text",r[.details])
+            if r[.legacy] > 0 { amount("旧版历史文件","archivebox",r[.legacy]) }
+        } header: { Text("历史") } footer: {
+            if r[.legacy] > 0 { Text("旧版文件迁移成功满 7 天后，校验通过才会自动回收。") }
+        }
+        Section {
+            amount("登录与网站数据","person.crop.circle",r[.websiteData])
+            amount("设置与应用支持文件","gearshape",r[.settings])
+            if r[.managedCaches] > 0 { amount("系统管理的缓存","rectangle.stack",r[.managedCaches]) }
+            if r[.systemTransfers] > 0 { amount("系统后台传输","arrow.down.doc",r[.systemTransfers]) }
+            if r[.temporary] > 0 { amount("其他临时文件","doc.badge.clock",r[.temporary]) }
+            if r[.unknown] > 0 { amount("未识别的文件","doc.questionmark",r[.unknown]) }
+        } header: { Text("网站与应用数据") } footer: {
+            Text("系统管理的文件和无法确认用途的文件不会被批量删除。")
+        }
+    }
+
+    private func actions(_ report: DiskReport) -> some View {
+        let bytes = report.bytes(in:chosen)
+        let detail = chosen.isEmpty ? tr("选择要清理的项目") :
+            (bytes > 0 ? fmt("已选 %ld 项，约 %@",chosen.count,DiskReport.bytes(bytes)) : fmt("已选 %ld 项",chosen.count))
+        return VStack(spacing:7) {
+            if !result.isEmpty {
+                Text(result).font(.footnote).multilineTextAlignment(.center).accessibilityIdentifier("storage.result")
+            }
+            Button {
+                confirm = true
+            } label: {
+                HStack(spacing:8) {
+                    if working { ProgressView().tint(Color.onAction) }
+                    else { Image(systemName:"trash") }
+                    Text(working ? tr("正在清理…") : chosen.isEmpty ? detail : tr("清理所选"))
+                        .fontWeight(.semibold)
+                    if !working && !chosen.isEmpty {
+                        Text(detail).font(.footnote).monospacedDigit()
+                    }
+                }.frame(maxWidth:.infinity).foregroundStyle(Color.onAction)
+            }
+            .buttonStyle(.glassProminent).tint(.action).controlSize(.large)
+            .disabled(chosen.isEmpty || working || diskScan != nil ||
+                      (chosen.contains(.stalePhotoIndex) && photoScan != nil))
+            .accessibilityIdentifier("storage.clearSelection")
+        }
+        .frame(maxWidth:600).padding(.horizontal,18).padding(.vertical,8)
+    }
+
+    private var confirmation: String {
+        let names = CacheKind.allCases.filter { chosen.contains($0) }.map(\.title)
+        let note = chosen.contains(.stalePhotoIndex)
+            ? tr("会移除复查后仍失效的索引，不删除照片。恢复原件后可能无法识别重复。")
+            : tr("不会删除下载文件、相册原件、历史或账号。")
+        return names.joined(separator:" · ") + "\n\n" + note
+    }
+
+    private func clearChosen() {
+        guard !working, let previous = snapshot else { return }
+        let selected = chosen.intersection(previous.available)
+        guard !selected.isEmpty else { return }
+        let unused = selected.contains(.stalePhotoIndex) ? (library?.unused ?? []) : []
+        working = true
+        cancelScans()
+        Task {
+            let failed = await LocalStorage.clear(selected:selected,unused:unused)
+            await reload(finishingClear:true)
+            defer { working = false }
+            guard let current = snapshot else { result = tr("清理失败，请重试。"); return }
+            chosen = failed.intersection(current.available)
+            let released = current.decrease(from:previous,selected:selected)
+            let remaining = current.bytes(in:selected)
+            if !failed.isEmpty {
+                let names = CacheKind.allCases.filter { failed.contains($0) }.map(\.title)
+                result = fmt("部分项目未能清理，请重试。%@",names.joined(separator:" · "))
+            } else if previous.incomplete || current.incomplete {
+                result = tr("已处理所选项目，部分文件暂时无法统计。")
+            } else if remaining > 0 {
+                result = fmt("所选项目减少 %@，仍占用 %@。",DiskReport.bytes(released),DiskReport.bytes(remaining))
+            } else if released > 0 {
+                result = fmt("所选项目已减少 %@",DiskReport.bytes(released))
+            } else {
+                result = tr("已清理所选缓存，未测到磁盘占用变化。")
             }
         }
     }
+
     @ViewBuilder var gallery:some View {
         Section {
             if let library=library {
@@ -326,38 +317,63 @@ struct StorageView:View {
             }
         }
     }
-    func reload(finishingClear:Bool=false)async {
-        guard !working || finishingClear else{return}
-        let id=UUID()
-        refreshID=id
-        scan?.cancel()
-        if library?.access != PHPhotoLibrary.authorizationStatus(for:.readWrite) {library=nil}
+
+    private func cancelScans() {
+        refreshID = UUID()
+        diskScan?.cancel()
+        photoScan?.cancel()
+        diskScan = nil
+        photoScan = nil
+    }
+
+    private func reload(finishingClear: Bool = false) async {
+        guard !working || finishingClear else { return }
+        cancelScans()
+        let id = refreshID
+        let cached = finishingClear && !chosen.contains(.stalePhotoIndex) ? library : nil
+        let disk = Task.detached(priority:.utility) { await LocalStorage.report() }
+        var photos = Task.detached(priority:.utility) { cached ?? PhotoIndex.inspect() }
+        diskScan = disk
+        photoScan = photos
+        let initial = photos
+        let files = await withTaskCancellationHandler {
+            await disk.value
+        } onCancel: {
+            disk.cancel()
+            initial.cancel()
+        }
+        guard id == refreshID, !Task.isCancelled else { return }
+        diskScan = nil
+        if !finishingClear {
+            snapshot = files
+            library = nil
+        }
         while !Task.isCancelled {
-            let context=await MainActor.run {LocalStorage.thumbnailContext()}
-            let worker=Task.detached(priority:.utility){
-                async let files=LocalStorage.report(keeping:context.protected)
-                async let photos=PhotoIndex.inspect()
-                return await (files,photos)
-            }
-            scan=worker
-            let (files,photos)=await withTaskCancellationHandler {
-                await worker.value
-            } onCancel: {
-                worker.cancel()
-            }
-            guard refreshID==id else{return}
-            scan=nil
-            guard !Task.isCancelled else{return}
-            guard photos.access == PHPhotoLibrary.authorizationStatus(for:.readWrite) else {
-                library=nil
+            let pending = photos
+            let data = await withTaskCancellationHandler {
+                await pending.value
+            } onCancel: { pending.cancel() }
+            guard id == refreshID, !Task.isCancelled else { return }
+            if data.access != PHPhotoLibrary.authorizationStatus(for:.readWrite) {
+                photos = Task.detached(priority:.utility) { PhotoIndex.inspect() }
+                photoScan = photos
                 continue
             }
-            snapshot=files
-            library=photos
+            photoScan = nil
+            var current = files
+            current.assign(data.unusedBytes,from:.photoIndex,to:.stalePhotoIndex)
+            library = data
+            snapshot = current
+            chosen.formIntersection(current.available)
             return
         }
     }
-    func amount(_ title:LocalizedStringKey,_ symbol:String,_ size:Int64)->some View {
-        LabeledContent{Text(DiskReport.bytes(size)).monospacedDigit()}label:{Label(title,systemImage:symbol)}
+
+    private func amount(_ title: LocalizedStringKey, _ symbol: String, _ size: Int64) -> some View {
+        LabeledContent {
+            Text(DiskReport.bytes(size)).monospacedDigit()
+        } label: {
+            Label(title,systemImage:symbol)
+        }
     }
 }
