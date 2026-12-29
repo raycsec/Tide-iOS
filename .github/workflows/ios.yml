@@ -18,7 +18,7 @@ on:
       simulator:
         description: "Run only a selected simulator check, without replacing a release"
         type: choice
-        options: [none, history, island, screens]
+        options: [none, controls, history, island, screens]
         default: none
 
 permissions:
@@ -51,7 +51,7 @@ jobs:
           set -euo pipefail
           mode=full
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PACKAGE" != true ]]; then
-            case "$REQUEST" in history|island|screens) mode="$REQUEST" ;; esac
+            case "$REQUEST" in controls|history|island|screens) mode="$REQUEST" ;; esac
           fi
           # App changes always get a full build, even if a marker was supplied.
           if [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE" && "$(git rev-parse --verify HEAD^ 2>/dev/null || true)" == "$BEFORE" ]] &&
@@ -69,7 +69,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: tide-ios-build-${{ github.ref_name }}
+      group: tide-ios-${{ needs.plan.outputs.mode == 'controls' && 'controls' || 'build' }}-${{ github.ref_name }}
       cancel-in-progress: ${{ github.event_name == 'push' && needs.plan.outputs.mode == 'full' }}
     runs-on: xcode-27
     timeout-minutes: 62
@@ -85,6 +85,24 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version | grep '^27\.'
           xcrun simctl list devices available | head -30 || true
+      - name: Verify the centered cleanup alert and native record swipes
+        if: needs.plan.outputs.mode == 'controls'
+        timeout-minutes: 20
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p Generated
+          swift Scripts/icon.swift
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate
+          bash Scripts/record-controls.sh
+      - uses: actions/upload-artifact@v6
+        if: always() && needs.plan.outputs.mode == 'controls' && hashFiles('out/controls/*') != ''
+        with:
+          name: Tide-controls
+          path: out/controls/
+          retention-days: 7
       - name: Parser tests
         if: needs.plan.outputs.mode == 'full'
         run: |
@@ -183,7 +201,7 @@ jobs:
 
   ipad:
     needs: plan
-    if: ${{ needs.plan.outputs.mode != 'island' && needs.plan.outputs.package_only != 'true' && !contains(github.event.head_commit.message, 'share-check') }}
+    if: ${{ needs.plan.outputs.mode != 'island' && needs.plan.outputs.mode != 'controls' && needs.plan.outputs.package_only != 'true' && !contains(github.event.head_commit.message, 'share-check') }}
     concurrency:
       group: tide-ipad-tests-${{ github.ref_name }}
       cancel-in-progress: true
