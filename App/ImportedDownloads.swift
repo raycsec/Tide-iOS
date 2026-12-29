@@ -11,7 +11,7 @@ struct ImportedDownloads: View {
     @State private var sharing: ShareFiles?
     @State private var more = false
     @State private var loading = true
-    @State private var error = false
+    @State private var hasError = false
     @State private var revision = 0
     @State private var removing: UUID?
 
@@ -19,14 +19,14 @@ struct ImportedDownloads: View {
         List {
             Section {
                 ForEach(rows) { item in row(item) }
-                if more && !error {
+                if more && !hasError {
                     ProgressView().frame(maxWidth: .infinity)
                         .task(id: rows.last?.id) { await read(after: rows.last) }
                 }
             } header: { Text("仅记录") } footer: {
                 Text("状态为备份时的记录，不代表原件仍在本机或相册中。删除这里只会移除这条下载记录。")
             }
-            if error {
+            if hasError {
                 Button("重试") { revision &+= 1 }
             }
         }
@@ -34,7 +34,7 @@ struct ImportedDownloads: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索标题或平台")
         .overlay {
-            if rows.isEmpty && !error {
+            if rows.isEmpty && !hasError {
                 if loading { ProgressView() }
                 else if !search.isEmpty { ContentUnavailableView.search(text: search) }
                 else { ContentUnavailableView("暂无下载", systemImage: "tray") }
@@ -104,8 +104,8 @@ struct ImportedDownloads: View {
         case .success(let page):
             rows.append(contentsOf: page)
             more = page.count == Self.batch
-            error = false
-        case .failure: error = true
+            hasError = false
+        case .failure: hasError = true
         }
     }
 
@@ -118,7 +118,7 @@ struct ImportedDownloads: View {
                 try await Task.detached(priority: .userInitiated) { try RecordStore.delete(item.id) }.value
                 withAnimation { rows.removeAll { $0.id == item.id } }
                 NotificationCenter.default.post(name: RecordStore.changed, object: nil)
-            } catch { error = true }
+            } catch { hasError = true }
         }
     }
 }
