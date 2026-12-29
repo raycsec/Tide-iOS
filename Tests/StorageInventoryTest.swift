@@ -103,6 +103,7 @@ import Foundation
         precondition(r.total == Int64.max && r.cache == Int64.max)
         print("PASS estimates do not double count, reductions follow only selected categories")
 
+        try independentFolders()
         try finalizedWork()
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
@@ -122,6 +123,30 @@ import Foundation
         precondition(fm.fileExists(atPath:poster(active).path))
         precondition(fm.fileExists(atPath:poster(newlyArrived).path))
         print("PASS thumbnail cleanup only visits confirmed inactive transfer folders")
+    }
+
+    private static func independentFolders() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory:true)
+        defer { try? fm.removeItem(at:root) }
+        let separate = ["Library/Application Support/Transfers", "Documents/缓存/TideMovies", "Documents/日志"]
+        let visible = ["Documents/记录备份/archive.tidebackup", "Documents/personal.txt", "Library/Preferences/settings.plist"]
+        let paths = visible + separate.map { $0 + "/separate.bin" }
+        for name in paths {
+            let file = root.appendingPathComponent(name)
+            try fm.createDirectory(at:file.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try Data(repeating:7,count:8192).write(to:file)
+        }
+        let skip = Set(separate.map { root.appendingPathComponent($0,isDirectory:true).resolvingSymlinksInPath().path })
+        var seen = [String]()
+        var report = DiskReport()
+        StorageWalker.scan(root,skipping:skip,report:&report) { _, parts in
+            seen.append(parts.joined(separator:"/"))
+            return StorageArea.home(parts)
+        }
+        precondition(!report.incomplete && seen.sorted() == visible.sorted())
+        precondition(report[.backups] > 0 && report[.documents] > 0 && report[.settings] > 0)
+        print("PASS independently scanned roots never hide adjacent folders or double-count files")
     }
 
     private static func finalizedWork() throws {

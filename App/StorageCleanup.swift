@@ -1,12 +1,7 @@
 import Foundation
 
 enum LocalStorage {
-    private static let fm = FileManager.default
     private static let scratch = StorageMaintenance.scratchRoots
-    private static let keys: Set<URLResourceKey> = [
-        .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey,
-        .fileAllocatedSizeKey, .fileSizeKey
-    ]
 
     struct ThumbnailContext: Sendable {
         var protected = Set<UUID>()
@@ -55,47 +50,6 @@ enum LocalStorage {
         Tasks(await MainActor.run { Transfers.shared.rows })
     }
 
-    // The owner roots are normalized once. Resolve system aliases above
-    // them, never follow links inside the trees or count a nested root twice.
-    private static func scan(_ dir: URL, skipping: Set<String> = [], report: inout DiskReport,
-                             classify: (URL, ArraySlice<String>) -> StorageArea) {
-        guard !Task.isCancelled else { return }
-        guard StorageMaintenance.directory(dir) else {
-            if fm.fileExists(atPath:dir.path) { report.incomplete = true }
-            return
-        }
-        let canonical = dir.resolvingSymlinksInPath()
-        var route = RelativeFileRoute()
-        let label = dir.lastPathComponent
-        let owner = UUID(uuidString:label) == nil ? label : ""
-        var hadError = false
-        defer { if hadError { report.incomplete = true } }
-        guard let files = fm.enumerator(at:canonical,includingPropertiesForKeys:Array(keys),
-            options:[], errorHandler:{ _,_ in hadError = true; return !Task.isCancelled }) else {
-            report.incomplete = true
-            return
-        }
-        for case let url as URL in files {
-            if Task.isCancelled { return }
-            guard let parts = route.visit(url.lastPathComponent, level:files.level),
-                  let info = try? url.resourceValues(forKeys:keys) else {
-                hadError = true
-                files.skipDescendants()
-                continue
-            }
-            if info.isSymbolicLink == true || (info.isDirectory == true && !skipping.isEmpty &&
-                skipping.contains(url.resolvingSymlinksInPath().path)) {
-                files.skipDescendants()
-                continue
-            }
-            guard info.isRegularFile == true else { continue }
-            let size = Int64(info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0)
-            let area = classify(url, parts)
-            if area == .unknown { report.noteUnknown(parts, under:owner, bytes:size) }
-            report.add(area,size)
-        }
-    }
-
     static func report() async -> DiskReport {
         var result = DiskReport()
         let home = URL(fileURLWithPath:NSHomeDirectory(),isDirectory:true).resolvingSymlinksInPath()
@@ -109,15 +63,15 @@ enum LocalStorage {
         }
         let skip = Set((privateRoots + publicRoots)
             .filter(StorageMaintenance.directory).map { $0.resolvingSymlinksInPath().path })
-        scan(Bundle.main.bundleURL,report:&result) { _,_ in .bundle }
-        scan(home,skipping:skip,report:&result) { _,parts in StorageArea.home(parts) }
+        StorageWalker.scan(Bundle.main.bundleURL,report:&result) { _,_ in .bundle }
+        StorageWalker.scan(home,skipping:skip,report:&result) { _,parts in StorageArea.home(parts) }
         let network = URLCache.shared
         result.networkInMemory = network.currentMemoryUsage > 0
         result.assign(Int64(network.currentDiskUsage),from:.managedCaches,to:.network)
-        for old in oldScratch + [oldPairs] { scan(old,report:&result) { _,_ in .legacyPreviews } }
-        scan(DiagnosticLog.sharedDirectory,report:&result) { _,_ in .legacyLogs }
+        for old in oldScratch + [oldPairs] { StorageWalker.scan(old,report:&result) { _,_ in .legacyPreviews } }
+        StorageWalker.scan(DiagnosticLog.sharedDirectory,report:&result) { _,_ in .legacyLogs }
         if LocalFiles.accessible(DiagnosticLog.directory) {
-            scan(DiagnosticLog.directory,report:&result) { url,parts in
+            StorageWalker.scan(DiagnosticLog.directory,report:&result) { url,parts in
                 let name = url.deletingPathExtension().lastPathComponent
                 guard parts.count == 1, url.pathExtension == "jsonl",
                       name.hasPrefix("app-") || name.hasPrefix("share-"),
@@ -127,7 +81,7 @@ enum LocalStorage {
         }
         let occupied = await PairCache.shared.occupiedKeys()
         if LocalFiles.accessible(pairs) {
-            scan(pairs,report:&result) { url,parts in
+            StorageWalker.scan(pairs,report:&result) { url,parts in
                 guard parts.count == 2, let id = parts.first, StorageMaintenance.digest(id),
                       LocalFiles.isPreviewFile(url.lastPathComponent, paired:true) else { return .documents }
                 return occupied.contains(id) ? .busyFiles : .cache(.livePhotos)
@@ -136,7 +90,7 @@ enum LocalStorage {
         for root in dirs {
             guard let kind = CacheKind.scratch(root.lastPathComponent),
                   kind == .exports || LocalFiles.accessible(root) else { continue }
-            scan(root,report:&result) { url,parts in
+            StorageWalker.scan(root,report:&result) { url,parts in
                 if kind == .previews {
                     let file = url.lastPathComponent
                     let dash = root.lastPathComponent == "TideMovies" && parts.count == 3 &&
@@ -155,7 +109,7 @@ enum LocalStorage {
         // the checkpoint when a possible intermediate is actually present.
         var inspected: UUID?
         var removable = Set<String>()
-        scan(Space.root,report:&result) { _,parts in
+        StorageWalker.scan(Space.root,report:&result) { _,parts in
             guard let first = parts.first else { return .unknown }
             if parts.count == 1 { return StorageArea.rootFile(first) }
             let rest = parts.dropFirst()

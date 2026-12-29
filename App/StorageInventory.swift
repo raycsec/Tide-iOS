@@ -172,3 +172,73 @@ struct DiskReport: Sendable {
         value > 0 ? ByteCountFormatter.string(fromByteCount: value, countStyle: .file) : "0 KB"
     }
 }
+
+enum StorageWalker {
+    private static let fm = FileManager.default
+    private static let keys: Set<URLResourceKey> = [
+        .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey,
+        .fileAllocatedSizeKey, .fileSizeKey
+    ]
+
+    // The owner roots are normalized once. Resolve system aliases above
+    // them, never follow links inside the trees or count a nested root twice.
+    static func scan(_ dir: URL, skipping: Set<String> = [], report: inout DiskReport,
+                             classify: (URL, ArraySlice<String>) -> StorageArea) {
+        guard !Task.isCancelled else { return }
+        guard StorageMaintenance.directory(dir) else {
+            if fm.fileExists(atPath:dir.path) { report.incomplete = true }
+            return
+        }
+        let canonical = dir.resolvingSymlinksInPath()
+        var route = RelativeFileRoute()
+        let label = dir.lastPathComponent
+        let owner = UUID(uuidString:label) == nil ? label : ""
+        var hadError = false
+        defer { if hadError { report.incomplete = true } }
+        // Don't rely on skipDescendants() advancing to a sibling. Some
+        // enumerators also skip the following directory. Walk the ancestors
+        // of separately counted roots one level at a time, then stream each
+        // independent subtree with a single recursive enumerator.
+        let ancestors = Set(skipping.flatMap { path -> [String] in
+            var parent = URL(fileURLWithPath: path, isDirectory: true)
+            var found = [String]()
+            while parent.path.hasPrefix(canonical.path + "/") && found.count < 128 {
+                parent.deleteLastPathComponent()
+                found.append(parent.path)
+            }
+            return found
+        })
+        func visit(_ root: URL, depth: Int) {
+            let shallow = ancestors.contains(root.path)
+            let options: FileManager.DirectoryEnumerationOptions = shallow ? [.skipsSubdirectoryDescendants] : []
+            guard let files = fm.enumerator(at:root,includingPropertiesForKeys:Array(keys),
+                options:options, errorHandler:{ _,_ in hadError = true; return !Task.isCancelled }) else {
+                hadError = true
+                return
+            }
+            for case let url as URL in files {
+                if Task.isCancelled { return }
+                let level = depth + (shallow ? 1 : files.level)
+                guard let parts = route.visit(url.lastPathComponent, level:level),
+                      let info = try? url.resourceValues(forKeys:keys) else {
+                    hadError = true
+                    continue
+                }
+                guard info.isSymbolicLink != true else { continue }
+                if info.isDirectory == true {
+                    if shallow {
+                        let path = url.resolvingSymlinksInPath()
+                        if !skipping.contains(path.path) { visit(path, depth:level) }
+                    }
+                    continue
+                }
+                guard info.isRegularFile == true else { continue }
+                let size = Int64(info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0)
+                let area = classify(url, parts)
+                if area == .unknown { report.noteUnknown(parts, under:owner, bytes:size) }
+                report.add(area,size)
+            }
+        }
+        visit(canonical, depth:0)
+    }
+}
