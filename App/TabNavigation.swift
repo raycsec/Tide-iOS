@@ -15,13 +15,14 @@ extension View {
 }
 
 enum SettingsPage:Hashable {
-    case guide,storage,permissions,youtube,about,license,logs,logDetail(UUID)
+    case guide,storage,records,permissions,youtube,about,license,logs,logDetail(UUID)
     @MainActor @ViewBuilder var destination:some View {
         switch self {
         case .guide: AutomationGuide()
         case .logs: DiagnosticLogView()
         case .logDetail(let id): DiagnosticDetailView(id:id)
         case .storage: StorageView()
+        case .records: RecordBackupView()
         case .permissions: PermissionsView()
         case .youtube: YouTubeAccountView()
         case .about: AboutView()

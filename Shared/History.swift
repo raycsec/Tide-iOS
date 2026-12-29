@@ -206,7 +206,7 @@ struct HistoryItem:Codable,Identifiable {
     var snapshotURL:URL {Self.details.appendingPathComponent(snapshotName+".json")}
     private var hiddenKey:String {"history.hidden.work."+HistoryFavorites.key(self)}
     var hiddenBefore: Date? { (try? Self.hiddenDates(for: [self])[HistoryFavorites.key(self)]) ?? legacyHidden }
-    private var legacyHidden:Date? {
+    var legacyHidden:Date? {
         (Space.defaults.object(forKey:hiddenKey) as? Date)
             ?? (Space.defaults.object(forKey:"history.hidden."+hashKey) as? Date)
     }
@@ -292,6 +292,13 @@ struct HistoryItem:Codable,Identifiable {
     static var legacyPath: URL { Space.root.appendingPathComponent("history.json") }
     static let historyUpdated = Notification.Name("TideBatchHistoryUpdated")
     private static let indexQueue = DispatchQueue(label: "app.raysec.tide.index", qos: .userInitiated)
+    #if MAIN_APP
+    static func waitForIndex() async {
+        await withCheckedContinuation { continuation in
+            indexQueue.async { continuation.resume() }
+        }
+    }
+    #endif
     private static let snapshotQueue = DispatchQueue(label: "app.raysec.tide.history", qos: .utility)
     private static let mutationLock = NSLock()
     private static var database: HistoryDatabase?
@@ -545,7 +552,7 @@ struct HistoryItem:Codable,Identifiable {
             try db.sql.transaction {
                 try db.verifyFile()
                 guard try !db.referenced(name) else { return }
-                StorageMaintenance.remove(file, ifUnchanged: stamp)
+                if StorageMaintenance.remove(file, ifUnchanged: stamp) { try db.forgetDetail(name) }
             }
         }
         if let store { try remove(store) }
@@ -684,6 +691,12 @@ struct HistoryItem:Codable,Identifiable {
             let raw = try JSONEncoder().encode(latest)
             guard raw.count <= StorageMaintenance.snapshotLimit else { HistoryNotice.snapshot.report(); return }
             let data = HistoryArchive.store(raw)
+            let limit = StorageMaintenance.cacheAllowance(free: DownloadBudget.freeBytes(at: Space.root),
+                                                           reserve: DownloadBudget.reserve, divisor: 16)
+            guard Int64(max(32768, data.count)) <= limit else {
+                if latest.hasCaption { HistoryNotice.snapshot.report() }
+                return
+            }
             // Encoding can race a delete or an updated version in either
             // process. Recheck before any large temporary file is written.
             guard try withDatabase({ try $0.isCurrent(key, version: version) }) else { return }
@@ -697,13 +710,18 @@ struct HistoryItem:Codable,Identifiable {
             #else
             try data.write(to: temp, options: .withoutOverwriting)
             #endif
-            try withDatabase { db in
-                try db.sql.transaction {
+            let saved = try withDatabase { db in
+                try db.write(retryWriter: true) {
                     guard try db.isCurrent(key, version: version),
-                          StorageMaintenance.directory(details) else { return }
-                    try publish(temp, to: job.item.snapshotURL)
+                          StorageMaintenance.directory(details) else { return true }
+                    let file = job.item.snapshotURL
+                    return try db.publishDetail(file, key: key, bytes: data.count,
+                                                hasCaption: latest.hasCaption, limit: limit) {
+                        try publish(temp, to: file)
+                    }
                 }
             }
+            if !saved && latest.hasCaption { HistoryNotice.snapshot.report() }
         } catch { report(error, fallback: .snapshot) }
     }
 

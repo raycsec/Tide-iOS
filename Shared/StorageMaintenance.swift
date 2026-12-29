@@ -76,6 +76,13 @@ enum StorageMaintenance {
         do { try fm.removeItem(at: url); return true } catch { return false }
     }
 
+    /// Spend only a fraction of the space that is still free after preserving
+    /// transfer headroom. Never use purgeable iCloud bytes as an allowance.
+    static func cacheAllowance(free: Int64?, reserve: Int64, divisor: Int64) -> Int64 {
+        guard let free, free > reserve, reserve >= 0, divisor > 0 else { return 0 }
+        return min(256 << 20, (free - reserve) / divisor)
+    }
+
     /// Only disposable previews may spend this much of the space left after
     /// reserving the download floor and the bytes already promised to transfers.
     struct ThumbnailBudget: Sendable {
@@ -411,6 +418,10 @@ enum StorageMaintenance {
             // relative URL. Preserve the root handed to the active check.
             let child = root.appendingPathComponent(name, isDirectory: true)
             guard !active(child), directory(child) else { continue }
+            #if MAIN_APP && os(iOS)
+            if root.deletingLastPathComponent().lastPathComponent == "缓存",
+               !LocalFiles.ownedPreview(child, paired: false) { continue }
+            #endif
             // A second process may still own the folder even when it isn't
             // registered by the local preview player or share sheet.
             do {
@@ -520,6 +531,11 @@ enum StorageMaintenance {
             guard directory(folder.deletingLastPathComponent()), directory(folder) else {
                 throw CocoaError(.fileWriteNoPermission)
             }
+            #if MAIN_APP && os(iOS)
+            if folder.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "缓存" {
+                guard LocalFiles.ownedPreview(folder, paired: false) else { throw CocoaError(.fileWriteNoPermission) }
+            }
+            #endif
             try fm.removeItem(at: folder)
         }
 

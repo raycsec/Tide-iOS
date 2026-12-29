@@ -546,6 +546,15 @@ final class Transfers:NSObject, @preconcurrency URLSessionDownloadDelegate {
         await retry.value
     }
 
+    #if MAIN_APP
+    /// Capture an index snapshot without starting or resuming a transfer.
+    func recordsForBackup() async throws -> [Transfer] {
+        await refreshInventory(requireFresh: true)
+        guard inventoryCurrent else { throw Problem("暂时无法读取下载记录，请重试。") }
+        return rows
+    }
+    #endif
+
     func reload(requireFresh: Bool = false, ifCurrent: @MainActor () -> Bool = {true}) async {
         await refreshInventory(requireFresh:requireFresh)
         guard ifCurrent() else { return }

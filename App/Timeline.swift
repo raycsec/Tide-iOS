@@ -14,6 +14,8 @@ struct Timeline:View {
     @Environment(\.verticalSizeClass) private var verticalSize
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var depth=ListDepth()
+    @State private var swipe=RecordSwipeState()
+    @State private var shareSource:ShareFiles?
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
     private var selection:HistoryEntry.ID? {
@@ -97,7 +99,8 @@ struct Timeline:View {
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.didReceiveMemoryWarningNotification)){_ in
             feed.discardPrefetch()
         }
-        .onChange(of:query){_,next in feed.update(next)}
+        .onChange(of:query){_,next in swipe.close();feed.update(next)}
+        .sheet(item:$shareSource){ SystemShare(selection:$0) }
         .onChange(of:selection){_,id in if id==nil {columns = .all}}
         #if DEBUG && targetEnvironment(simulator)
         .task(id:feed.entries.first?.id) {
@@ -193,6 +196,39 @@ struct Timeline:View {
         .toolbar{ToolbarItem(placement:.topBarTrailing){filterMenu}}
         .searchable(text:$search,isPresented:$searching,prompt:"搜索标题或平台")
     }
+    private func historyRow(_ item: HistoryListing) -> some View {
+        let record = item.entry.record
+        let marked = feed.favorites.contains(item.favoriteKey)
+        let favorite = RecordAction(tr(marked ? "取消收藏" : "收藏"), marked ? "star.slash" : "star.fill", color: .orange) {
+            feed.toggleFavorite(item)
+        }
+        let share = RecordAction(tr("分享"),"square.and.arrow.up") {
+            shareSource = ShareFiles(files: [record.url])
+        }
+        return RecordSwipeRow(key: item.id, state: $swipe, leading: favorite,
+                              secondary: record.url.isFileURL ? favorite : share,
+                              hint: tr("只删除历史记录，保留下载和相册文件。"), remove: { remove(item) }) {
+            Button {
+                selection=item.id
+            } label: {
+                HStack(spacing:8) {
+                    HistoryRow(item:item,favorite:marked)
+                    Spacer(minLength:0)
+                    Image(systemName:"chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
+                }.contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                favoriteButton(item)
+                if !record.url.isFileURL {
+                    Button("分享",systemImage:"square.and.arrow.up",action:share.perform)
+                    Button("复制链接",systemImage:"link"){ UIPasteboard.general.string=record.url.absoluteString }
+                }
+                Button("删除记录",systemImage:"trash",role:.destructive){swipe.arm(item.id)}
+            }
+        }
+        .tag(item.id)
+    }
     private func historyList(inline:Bool,notice:HistoryNotice?)->some View {
         let entries=feed.entries
         let tail=entries.last?.id
@@ -210,21 +246,8 @@ struct Timeline:View {
             }
             ForEach(entries.enumerated(),id:\.element.id){offset,item in
                 Section {
-                    NavigationLink(value:item.id) {HistoryRow(item:item,favorite:feed.favorites.contains(item.favoriteKey))}
+                    historyRow(item)
                         .observeDepth(depth,id:item.id,offset:offset)
-                        .swipeActions(edge:.leading,allowsFullSwipe:true){
-                            favoriteButton(item).tint(.orange)
-                        }
-                        .swipeActions(edge:.trailing,allowsFullSwipe:true) {
-                            Button("删除记录",systemImage:"trash",role:.destructive){remove(item)}
-                        }
-                        .contextMenu{
-                            favoriteButton(item)
-                            if !item.entry.record.url.isFileURL {
-                                Button("复制链接",systemImage:"link"){UIPasteboard.general.string=item.entry.record.url.absoluteString}
-                            }
-                            Button("删除记录",systemImage:"trash",role:.destructive){remove(item)}
-                        }
                         .disabled(feed.writing.contains(item.id))
                 }
             }
@@ -250,6 +273,7 @@ struct Timeline:View {
         .jumpToTop(depth,first:entries.first?.id,last:tail,count:entries.count)
         .listStyle(.insetGrouped).listSectionSpacing(12)
         .scrollDismissesKeyboard(.interactively)
+        .onScrollPhaseChange { _, phase in if phase == .interacting { swipe.close() } }
         .refreshable{await feed.refresh()}
     }
 }

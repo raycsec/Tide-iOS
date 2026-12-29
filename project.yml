@@ -8,8 +8,8 @@ settings:
     SDKROOT: iphoneos
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "1.8.2"
-    CURRENT_PROJECT_VERSION: "69"
+    MARKETING_VERSION: "1.9.0"
+    CURRENT_PROJECT_VERSION: "70"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -52,6 +52,12 @@ targets:
         PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: app.raysec.tide.records
+            UTTypeDescription: 拾流记录备份
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [tidebackup]
         CFBundleURLTypes:
           - CFBundleURLName: app.raysec.tide
             CFBundleURLSchemes: [tide]

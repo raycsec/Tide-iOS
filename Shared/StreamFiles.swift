@@ -144,11 +144,25 @@ enum StreamFiles {
         let fm=FileManager.default
         guard StorageMaintenance.directory(folder) else{throw StreamIssue.malformed}
         let temporary=folder.appendingPathComponent("assembly",isDirectory:true)
-        if fm.fileExists(atPath:temporary.path){try fm.removeItem(at:temporary)}
+        #if MAIN_APP && os(iOS)
+        let preview = folder.deletingLastPathComponent().lastPathComponent == "TideMovies"
+        #endif
+        if fm.fileExists(atPath:temporary.path) {
+            #if MAIN_APP && os(iOS)
+            if preview { throw StreamIssue.malformed }
+            #endif
+            try fm.removeItem(at:temporary)
+        }
         try Task.checkCancellation()
         var budget=try WritePlan(plan.validated(),folder:folder)
         try fm.createDirectory(at:temporary,withIntermediateDirectories:false)
-        defer{try? fm.removeItem(at:temporary)}
+        defer {
+            #if MAIN_APP && os(iOS)
+            if !preview || LocalFiles.ownsAssembly(temporary) { try? fm.removeItem(at:temporary) }
+            #else
+            try? fm.removeItem(at:temporary)
+            #endif
+        }
         let raw=temporary.appendingPathComponent("primary.mp4")
         try await join(plan.video,offset:0,folder:folder,out:raw,budget:&budget,key:key)
         let data=try prefix(raw)

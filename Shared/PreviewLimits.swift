@@ -354,8 +354,13 @@ final class PreviewScratch: Sendable {
         #if !MAIN_APP && os(iOS)
         _ = Self.recover
         #endif
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent(picture ? "TidePictures" : "TideMovies", isDirectory: true)
+        let name = picture ? "TidePictures" : "TideMovies"
+        #if MAIN_APP && os(iOS)
+        let root = LocalFiles.scratch(name)
+        try LocalFiles.prepare(root)
+        #else
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        #endif
         let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         MovieFolders.reserve(directory)
         do {

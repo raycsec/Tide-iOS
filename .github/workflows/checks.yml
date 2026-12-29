@@ -42,3 +42,5 @@ jobs:
           "$RUNNER_TEMP/results"
           swiftc -parse-as-library -swift-version 5 Shared/CaptionExport.swift Tests/CaptionExportTest.swift -o "$RUNNER_TEMP/caption"
           "$RUNNER_TEMP/caption"
+          swiftc -parse-as-library -swift-version 5 App/RecordSwipeState.swift Tests/RecordSwipeTest.swift -o "$RUNNER_TEMP/swipe"
+          "$RUNNER_TEMP/swipe"

@@ -1,14 +1,13 @@
+import Combine
 import SwiftUI
 import UIKit
 
 private enum QueueDecision {
-    case remove([Transfer])
     case retry([Transfer],Set<UUID>)
     case save(QueueBatch,Set<UUID>)
 
     var title:String {
         switch self {
-        case .remove(let items):return fmt("删除 %ld 项本地下载？",items.count)
         case .retry(let items,let duplicates):
             if duplicates.isEmpty {return fmt("重试 %ld 项失败的下载？",items.count)}
             return items.count==1 ? tr("相册中已有此项目"):fmt("相册中已有 %ld 项",duplicates.count)
@@ -75,6 +74,11 @@ struct QueueView:View {
     @State private var logItem:TaskLog?
     @State private var sharing:ShareFiles?
     @State private var decision:QueueDecision?
+    @State private var swipe = RecordSwipeState()
+    @State private var importedCount = 0
+    @State private var importedRevision = 0
+    @State private var batchRemoval: Set<UUID>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var notice:String?
     @State private var search=""
     @State private var searching=false
@@ -131,6 +135,13 @@ struct QueueView:View {
                 .disabled(busy)
                 .overlay {if busy {status}}
                 .task(id:Revision(records:events.recordRevision,scope:scope)){await refresh()}
+                .task(id: importedRevision) {
+                    let count = try? await Task.detached(priority: .utility) { try RecordStore.count() }.value
+                    if !Task.isCancelled, let count { importedCount = count }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: RecordStore.changed)) { _ in
+                    importedRevision &+= 1
+                }
                 .onChange(of:destination?.id,initial:true){_,target in
                     guard target != nil else{return}
                     search="";searching=false;filter = .all
@@ -146,8 +157,11 @@ struct QueueView:View {
                     }
                 }
                 #endif
-                .onChange(of:search){_,_ in pruneSelection()}
-                .onChange(of:filter){_,_ in pruneSelection()}
+                .onChange(of:search){_,_ in swipe.close();pruneSelection()}
+                .onChange(of:filter){_,_ in swipe.close();pruneSelection()}
+                .onChange(of:selection){_,_ in batchRemoval=nil}
+                .onChange(of:selecting){_,_ in swipe.close();batchRemoval=nil}
+                .onScrollPhaseChange { _, phase in if phase == .interacting { swipe.close() } }
                 .sheet(item:$current){t in
                     NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{
                         current=nil
@@ -173,8 +187,6 @@ struct QueueView:View {
                     isPresented:Binding(get:{decision != nil},set:{if !$0 {decision=nil}}),
                     titleVisibility:.visible,presenting:decision){value in
                     choices(value)
-                } message:{value in
-                    if case .remove = value {Text("保留相册和历史记录。")}
                 }
         }.tabRoot(current==nil && logItem==nil && !selecting)
     }
@@ -227,6 +239,7 @@ struct QueueView:View {
             let running=runningRows
             let paused=pausedRows
             let results=completed.filter(matches)
+            let showImported = importedCount > 0 && destination?.ids == nil && filter == .all && search.isEmpty
             List {
                 if (destination?.ids != nil || filter != .all) && (!running.isEmpty || !paused.isEmpty || !results.isEmpty) {
                     Section {
@@ -268,6 +281,16 @@ struct QueueView:View {
                         }
                     }
                 }
+                if showImported {
+                    Section {
+                        NavigationLink {
+                            ImportedDownloads()
+                        } label: {
+                            Label("导入的下载记录", systemImage: "archivebox")
+                                .badge(importedCount)
+                        }
+                    }
+                }
                 if !results.isEmpty {
                     Section {
                         ForEach(results.enumerated(),id:\.element.id){i,t in
@@ -285,7 +308,7 @@ struct QueueView:View {
                     ContentUnavailableView {
                         Label("相关下载记录已移除。",systemImage:"tray")
                     } actions:{Button("显示全部",action:showAll)}
-                } else if center.rows.isEmpty {
+                } else if center.rows.isEmpty && !showImported && search.isEmpty {
                     ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))
                 } else if running.isEmpty && paused.isEmpty && results.isEmpty {
                     if filter != .all {
@@ -350,14 +373,28 @@ struct QueueView:View {
 
     private var batchBar:some View {
         HStack(spacing:16) {
-            Button("分享",systemImage:"square.and.arrow.up"){shareBatch(QueueBatch(items:chosen))}
-                .labelStyle(.iconOnly)
-            Button {checkAlbum(QueueBatch(items:chosen))} label:{
-                Label("存入相册",systemImage:"photo.badge.plus").foregroundStyle(Color.onAction)
-            }.buttonStyle(.glassProminent).tint(.action)
-            Button("删除",systemImage:"trash",role:.destructive){decision = .remove(chosen)}
-                .labelStyle(.iconOnly)
+            if let pending = batchRemoval, pending == selection {
+                Button("取消") { batchRemoval=nil }
+                Button(role:.destructive) {
+                    guard pending == Set(chosen.map(\.id)) else { batchRemoval=nil;return }
+                    center.remove(chosen)
+                    finishSelection()
+                } label: {
+                    Label(fmt("确认删除 %ld 项",pending.count),systemImage:"trash.fill")
+                        .fontWeight(.semibold).frame(maxWidth:320)
+                }
+                .buttonStyle(.glassProminent).tint(.red).accessibilityHint(tr("保留相册和历史记录。"))
+            } else {
+                Button("分享",systemImage:"square.and.arrow.up"){shareBatch(QueueBatch(items:chosen))}
+                    .labelStyle(.iconOnly)
+                Button {checkAlbum(QueueBatch(items:chosen))} label:{
+                    Label("存入相册",systemImage:"photo.badge.plus").foregroundStyle(Color.onAction)
+                }.buttonStyle(.glassProminent).tint(.action)
+                Button("删除",systemImage:"trash",role:.destructive){batchRemoval=selection}
+                    .labelStyle(.iconOnly)
+            }
         }
+        .animation(reduceMotion ? nil : .snappy(duration:0.28),value:batchRemoval)
         .controlSize(.large).buttonStyle(.glass)
         .disabled(selection.isEmpty || busy)
         .padding(.horizontal).padding(.vertical,6)
@@ -373,11 +410,6 @@ struct QueueView:View {
 
     @ViewBuilder private func choices(_ value:QueueDecision)->some View {
         switch value {
-        case .remove(let items):
-            Button("删除",role:.destructive){
-                center.remove(items)
-                finishSelection()
-            }
         case .retry(let items,let existing):
             if existing.isEmpty {
                 Button("重试"){commitRetry(items)}
@@ -412,7 +444,37 @@ struct QueueView:View {
         }.contentShape(.rect)
     }
 
-    private func row(_ item:Transfer)->some View {
+    private func swipeKey(_ item: Transfer) -> String {
+        item.id.uuidString + item.generation.uuidString
+    }
+    private func leadingAction(_ item: Transfer) -> RecordAction {
+        if item.canResume { return RecordAction(tr("继续下载"),"play.fill") { resume([item]) } }
+        if item.phase != .finished { return RecordAction(tr("重试"),"arrow.clockwise") { retry([item]) } }
+        return RecordAction(tr("分享"),"square.and.arrow.up") { share(item) }
+    }
+    @ViewBuilder private func row(_ item:Transfer)->some View {
+        if item.active {
+            rowContent(item)
+                .swipeActions(edge:.leading,allowsFullSwipe:true) {
+                    if item.canPause {
+                        Button("暂停下载",systemImage:"pause.fill"){center.pause(item)}.tint(.orange)
+                    }
+                }
+                .swipeActions(edge:.trailing,allowsFullSwipe:false) {
+                    if item.canPause {
+                        Button("取消下载",systemImage:"xmark.circle",role:.destructive){center.cancel(item)}
+                    }
+                }
+        } else {
+            let action = item.phase != .finished ? leadingAction(item) :
+                RecordAction(tr("分享"),"square.and.arrow.up") { share(item) }
+            RecordSwipeRow(key:swipeKey(item),state:$swipe,leading:leadingAction(item),secondary:action,
+                           hint:tr("保留相册和历史记录。"),remove:{center.remove(item)}) {
+                rowContent(item)
+            }
+        }
+    }
+    private func rowContent(_ item:Transfer)->some View {
         let compact=listWidth>0 && listWidth<375
         let roomy=listWidth>=680 && !textSize.isAccessibilitySize
         let layout=textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment:.leading,spacing:10)):AnyLayout(HStackLayout(spacing:compact ? 8:12))
@@ -437,27 +499,6 @@ struct QueueView:View {
                 itemMenu(item)
             }
         }.padding(.vertical,6)
-        .swipeActions(edge:.leading,allowsFullSwipe:true){
-            if item.canPause {
-                Button("暂停下载",systemImage:"pause.fill"){center.pause(item)}.tint(.orange)
-            } else if item.canResume {
-                Button("继续下载",systemImage:"play.fill"){resume([item])}.tint(.action)
-            } else if item.phase == .failed {
-                Button("重试",systemImage:"arrow.clockwise"){retry([item])}.tint(.action)
-            } else if !item.active {
-                Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.action)
-            }
-        }
-        .swipeActions(edge:.trailing,allowsFullSwipe:false) {
-            if item.canPause {
-                Button("取消下载",systemImage:"xmark.circle",role:.destructive){center.cancel(item)}
-            } else if !item.active {
-                Button("删除",systemImage:"trash",role:.destructive){decision = .remove([item])}
-                if !item.canResume {
-                    Button("分享",systemImage:"square.and.arrow.up"){share(item)}.tint(.action)
-                }
-            }
-        }
     }
     private func itemMenu(_ item:Transfer)->some View {
         Menu {
@@ -486,7 +527,7 @@ struct QueueView:View {
                         }
                     }
                 }
-                Button("删除本地记录",systemImage:"trash",role:.destructive){decision = .remove([item])}
+                Button("删除本地记录",systemImage:"trash",role:.destructive){swipe.arm(swipeKey(item))}
             }
         } label:{Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44).contentShape(.rect)}
 
@@ -532,6 +573,7 @@ struct QueueView:View {
     }
     private func finishSelection(){
         selecting=false
+        batchRemoval=nil
         selection.removeAll()
     }
 

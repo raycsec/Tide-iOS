@@ -355,9 +355,16 @@ enum DiagnosticLog {
     // Rotate before the whole cache fills. Rewriting a 20 MB active log for
     // every few new lines would multiply disk writes during long downloads.
     private static let rotationBytes=4_000_000
-    static var directory:URL {
+    static var sharedDirectory: URL {
         let base=Space.shared?.appendingPathComponent("Library/Caches",isDirectory:true) ?? URL.cachesDirectory
         return base.appendingPathComponent("TideDiagnostics",isDirectory:true)
+    }
+    static var directory:URL {
+        #if MAIN_APP && os(iOS)
+        return LocalFiles.logs
+        #else
+        return sharedDirectory
+        #endif
     }
     private static let enabledKey="diagnostics.enabled"
     static var isEnabled:Bool {Space.defaults.object(forKey:enabledKey) as? Bool ?? true}
@@ -448,8 +455,12 @@ enum DiagnosticLog {
     }
     private static func coordinated<T>(_ fallback:T,_ body:@escaping (URL)throws->T)->T {
         var root=directory
+        #if MAIN_APP && os(iOS)
+        do { try LocalFiles.prepare(root) } catch { return fallback }
+        #else
         do {try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)}
         catch {return fallback}
+        #endif
         guard (try? FileManager.default.attributesOfItem(atPath:root.path)[.type] as? FileAttributeType) == .typeDirectory
         else{return fallback}
         var flags=URLResourceValues()
@@ -474,9 +485,32 @@ enum DiagnosticLog {
         summaries[file.id]=nil
         if current==file.id {current=nil}
     }
+    // Share extensions cannot access the host app’s Documents folder.
+    // Take closed packages under the same coordinator used by the writer.
+    #if MAIN_APP && os(iOS)
+    private static func receiveShareLogs() {
+        let source = sharedDirectory
+        guard Space.shared != nil, StorageMaintenance.directory(source),
+              (try? LocalFiles.prepare(directory)) != nil else { return }
+        var issue: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: source, options: .forMerging, error: &issue) { path in
+            guard StorageMaintenance.directory(path), LocalFiles.accessible(directory),
+                  let incoming = try? files(path) else { return }
+            for file in incoming where file.isExtension && file.cost <= maximumBytes {
+                let target = directory.appendingPathComponent(file.url.lastPathComponent)
+                guard !FileManager.default.fileExists(atPath: target.path) else { continue }
+                try? FileManager.default.moveItem(at: file.url, to: target)
+            }
+        }
+    }
+    #endif
     // A failed atomic write or an old format can leave files which are not
     // valid packages. This private cache contains no account or media files.
     private static func cleanDebris(_ root:URL,all:Bool,days:Int=retentionDays)throws {
+        #if MAIN_APP && os(iOS)
+        // The public log folder may also contain files placed there by the user.
+        if root.lastPathComponent == LocalFiles.logs.lastPathComponent { return }
+        #endif
         let fm=FileManager.default
         let packages=Set(try files(root).map{$0.url.lastPathComponent})
         let cutoff=Date(timeIntervalSinceNow:-Double(days)*86400)
@@ -613,6 +647,9 @@ enum DiagnosticLog {
         await withCheckedContinuation {continuation in
             queue.async {
                 flush()
+                #if MAIN_APP && os(iOS)
+                receiveShareLogs()
+                #endif
                 continuation.resume(returning:coordinated(fallback,body))
             }
         }

@@ -17,7 +17,22 @@ import Foundation
         precondition(home("tmp/Tide-Result-Previews/a.jpg") == .busyThumbnails)
         precondition(home("tmp/CFNetworkDownload_123.tmp") == .systemTransfers)
         precondition(home("tmp/unknown") == .temporary)
-        precondition(home("Documents/WebKit/NetworkCache/a") == .unknown)
+        precondition(home("Documents/WebKit/NetworkCache/a") == .documents)
+        precondition(home("Documents/记录备份/拾流记录.tidebackup") == .backups)
+        var relative = RelativeFileRoute()
+        precondition(relative.visit("Library", level: 1) != nil)
+        precondition(relative.visit("Preferences", level: 2) != nil)
+        let filePath = relative.visit("settings.plist", level: 3)!
+        precondition(StorageArea.home(filePath) == .settings)
+        precondition(relative.visit("Unexpected", level: 5) == nil)
+        precondition(relative.visit("..", level: 2) == nil)
+        precondition(relative.visit("history.sqlite", level: 1) == ["history.sqlite"])
+        var large = DiskReport()
+        for i in 1...50 {
+            large.noteUnknown(["file\(i)?secret=1"][...], under: "Home", bytes: Int64(i))
+        }
+        precondition(large.unknownFiles == 50 && large.largest.count == 32)
+        precondition(large.largest.first?.path == "Home/file50" && large.largest.last?.bytes == 19)
         precondition(StorageArea.rootFile("history.sqlite-wal") == .history)
         precondition(StorageArea.rootFile("history.json") == .legacy)
         precondition(StorageArea.rootFile("unknown.json") == .unknown)

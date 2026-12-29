@@ -23,12 +23,16 @@ enum StorageArea: Hashable, Sendable {
     case bundle, downloads, history, details, legacy
     case taskRecords, checkpoints, photoIndex, busyThumbnails, busyFiles
     case websiteData, settings, managedCaches, systemTransfers, temporary, unknown
+    case documents, backups, legacyLogs, legacyPreviews
 
     // WebKit's public records identify the type of data but report no byte
     // count. Attribute only recognizable cache directories, for display only.
     // Clearing never removes a WebKit file or a sandbox directory by path.
     static func home(_ components: ArraySlice<String>) -> Self {
         guard let first = components.first else { return .unknown }
+        if first == "Documents" {
+            return components.dropFirst().first == "记录备份" ? .backups : .documents
+        }
         if first == "tmp" {
             if components.dropFirst().first == "Tide-Result-Previews" { return .busyThumbnails }
             if components.last?.hasPrefix("CFNetworkDownload_") == true { return .systemTransfers }
@@ -55,7 +59,8 @@ enum StorageArea: Hashable, Sendable {
         if inCaches { return .managedCaches }
         switch parts.first {
         case "Cookies", "HTTPStorages": return .websiteData
-        case "Preferences", "Application Support", "Saved Application State": return .settings
+        case "Preferences", "Application Support", "Saved Application State", "SplashBoard",
+             "Application State", "Keyboard", "Accessibility": return .settings
         default: return .unknown
         }
     }
@@ -89,7 +94,41 @@ enum StorageArea: Hashable, Sendable {
     }
 }
 
+/// DirectoryEnumerator reports levels relative to its root. Resolving aliases
+/// such as /private/var can change an absolute component count mid-enumeration.
+struct RelativeFileRoute {
+    private var names = [String]()
+    mutating func visit(_ name: String, level: Int) -> ArraySlice<String>? {
+        guard level > 0, level <= 128, level <= names.count + 1, !name.isEmpty,
+              name != ".", name != "..", !name.contains("/") else { return nil }
+        names.removeLast(names.count - level + 1)
+        names.append(name)
+        return names[...]
+    }
+}
+
 struct DiskReport: Sendable {
+    struct Unclassified: Identifiable, Sendable {
+        let id: Int
+        let path: String
+        let bytes: Int64
+    }
+    private(set) var largest = [Unclassified]()
+    private(set) var unknownFiles = 0
+    mutating func noteUnknown(_ names: ArraySlice<String>, under parent: String, bytes: Int64) {
+        guard bytes > 0 else { return }
+        unknownFiles += 1
+        guard largest.count < 32 || bytes > (largest.last?.bytes ?? 0) else { return }
+        let parts = names.suffix(5).map { part -> String in
+            let clean = part.prefix { $0 != "?" && $0 != "#" && !$0.isNewline }
+            if clean.count > 64 { return String(clean.prefix(24)) + "…" + String(clean.suffix(24)) }
+            return String(clean)
+        }
+        let path = ([parent] + parts).filter { !$0.isEmpty }.joined(separator: "/")
+        let slot = largest.firstIndex { $0.bytes < bytes } ?? largest.count
+        largest.insert(Unclassified(id: unknownFiles, path: path, bytes: bytes), at: slot)
+        if largest.count > 32 { largest.removeLast() }
+    }
     private var amounts: [StorageArea: Int64] = [:]
     var deviceFree: Int64 = 0
     var incomplete = false

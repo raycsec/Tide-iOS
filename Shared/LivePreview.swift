@@ -65,7 +65,7 @@ extension Transfer {
 actor PairCache {
     static let shared=PairCache()
     #if MAIN_APP
-    private let root=URL.cachesDirectory.appendingPathComponent("TidePaired",isDirectory:true)
+    private let root = LocalFiles.pairs
     #else
     // Settings in the main app cannot purge a share extension's private
     // Caches container. Keep these files only while a viewer owns a pair.
@@ -145,7 +145,7 @@ actor PairCache {
         if value != nil || flights.isEmpty {prune()}
     }
     private func cached(_ directory:URL)->PreviewPair? {
-        guard StorageMaintenance.directory(root), let bytes = Self.size(directory) else {return nil}
+        guard canReadRoot(), let bytes = Self.size(directory) else {return nil}
         let key=directory.lastPathComponent
         leases[key]=((leases[key]?.readers ?? 0)+1,bytes)
         var pair=PreviewPair(still:directory.appendingPathComponent("still.jpg"),clip:directory.appendingPathComponent("paired.mov"))
@@ -183,12 +183,25 @@ actor PairCache {
         removeIfIdle(key)
     }
 
+    private func canReadRoot() -> Bool {
+        #if MAIN_APP
+        return LocalFiles.accessible(root)
+        #else
+        return StorageMaintenance.directory(root)
+        #endif
+    }
+    private func removeCache(_ directory: URL) {
+        #if MAIN_APP
+        guard LocalFiles.ownedPreview(directory, paired: true) else { return }
+        #endif
+        try? FileManager.default.removeItem(at: directory)
+    }
     private func removeIfIdle(_ key: String) {
         guard flights[key] == nil, leases[key] == nil, removeWhenIdle.remove(key) != nil,
               StorageMaintenance.digest(key), StorageMaintenance.directory(root) else { return }
         let directory = root.appendingPathComponent(key,isDirectory:true)
         guard StorageMaintenance.directory(directory) else { return }
-        try? FileManager.default.removeItem(at:directory)
+        removeCache(directory)
     }
 
     // Purge defers deleting these folders until the last reader or writer exits.
@@ -214,12 +227,15 @@ actor PairCache {
     }
     func trim(){prune()}
     private func prune(all:Bool=false) {
-        guard StorageMaintenance.directory(root) else{return}
+        guard canReadRoot() else{return}
         let fm=FileManager.default
         let urls=(try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:[.contentModificationDateKey])) ?? []
         let now=Date()
         let dirs=urls.map{($0,(try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast)}
-        var budget=Self.budget-leases.values.reduce(0){$0+$1.bytes}
+        let available = DownloadBudget.freeBytes(at: root)
+        let limit = available == nil ? Self.budget :
+            StorageMaintenance.cacheAllowance(free: available, reserve: DownloadBudget.reserve, divisor: 12)
+        var budget=limit-leases.values.reduce(0){$0+$1.bytes}
         var remaining=Self.countLimit-leases.count
         if budget<0 || remaining<0 {removeWhenIdle.formUnion(leases.keys)}
         for (u,date) in dirs.sorted(by:{$0.1>$1.1}) {
@@ -230,7 +246,7 @@ actor PairCache {
             guard !all,remaining>0,age<=24*3600,age >= -86400,
                   let size=Self.size(u),size<=budget,
                   (try? fm.contentsOfDirectory(atPath:u.path).count)==2 else{
-                try? fm.removeItem(at:u)
+                removeCache(u)
                 continue
             }
             budget-=size
@@ -258,9 +274,14 @@ actor PairCache {
         if let hit=cached(directory) {return hit}
         guard leases[directory.lastPathComponent]==nil,leases.count<Self.countLimit,
               leases.values.reduce(Int64(0),{$0+$1.bytes})<Self.budget else{return nil}
+        #if MAIN_APP
+        do { try LocalFiles.prepare(root) } catch { return nil }
+        #else
         do { try StorageMaintenance.ensureDirectory(root) } catch { return nil }
+        #endif
         do {
-            try? fm.removeItem(at:directory)
+            removeCache(directory)
+            guard !fm.fileExists(atPath: directory.path) else { return nil }
             try fm.createDirectory(at:directory,withIntermediateDirectories:false)
             defer {try? fm.removeItem(at:source);try? fm.removeItem(at:video)}
             let quota=PreviewQuota()
@@ -275,7 +296,7 @@ actor PairCache {
             guard let result=cached(directory) else{throw PreviewLimits.Issue.invalid}
             return result
         }catch{
-            try? fm.removeItem(at:directory)
+            removeCache(directory)
             return nil
         }
     }

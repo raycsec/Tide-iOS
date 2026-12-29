@@ -640,3 +640,63 @@ final class HistoryDatabase {
         }
     }
 }
+
+extension HistoryDatabase {
+    // Track only files published by this version. The writer transaction
+    // serializes the app and share extension. Old files have no ledger entry.
+    func publishDetail(_ file: URL, key: String, bytes: Int, hasCaption: Bool,
+                       limit: Int64, publish: () throws -> Void) throws -> Bool {
+        let name = file.deletingPathExtension().lastPathComponent
+        let folder = file.deletingLastPathComponent()
+        guard StorageMaintenance.digest(name), file.pathExtension == "json",
+              folder.lastPathComponent == "Details", StorageMaintenance.directory(folder),
+              bytes > 0, bytes <= StorageMaintenance.snapshotLimit else { throw Failure.invalid }
+        // Charging at least 32 KiB also caps the number of directory entries.
+        let cost = Int64(max(32768, (bytes + 16383) / 16384 * 16384))
+        guard cost <= limit else { return false }
+        try sql.execute("""
+            CREATE TABLE IF NOT EXISTS detail_cache(
+                name TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL, cost INTEGER NOT NULL,
+                stamp TEXT NOT NULL, disposable INTEGER NOT NULL, touched REAL NOT NULL
+            ) WITHOUT ROWID;
+            """)
+        var used = try sql.int("SELECT COALESCE(sum(cost),0) FROM detail_cache WHERE name<>?", [.text(name)])
+        if used > limit - cost {
+            // Never evict captions, favorites, or a replacement that another
+            // version has written since this entry was recorded.
+            var candidates = [(String, String, Int64)]()
+            try sql.rows("""
+                SELECT name,stamp,cost FROM detail_cache WHERE name<>? AND disposable=1
+                AND NOT EXISTS(SELECT 1 FROM favorites WHERE key=detail_cache.owner)
+                ORDER BY touched ASC LIMIT 32
+                """, [.text(name)]) { row in
+                candidates.append((try row.text(0), try row.text(1), try row.int(2)))
+                return true
+            }
+            for (old, fingerprint, oldCost) in candidates where used > limit - cost {
+                try Task.checkCancellation()
+                guard StorageMaintenance.digest(old), oldCost > 0, oldCost <= used else { continue }
+                let path = folder.appendingPathComponent(old + ".json")
+                if let stamp = Stamp(path) {
+                    guard fingerprint == stamp.thumbnailKey,
+                          StorageMaintenance.remove(path, ifUnchanged: stamp) else { continue }
+                } else if FileManager.default.fileExists(atPath: path.path) { continue }
+                try sql.run("DELETE FROM detail_cache WHERE name=?", [.text(old)])
+                used -= oldCost
+            }
+        }
+        guard used <= limit - cost else { return false }
+        try publish()
+        guard let stamp = Stamp(file), stamp.bytes == bytes else { throw Failure.invalid }
+        try sql.run("INSERT OR REPLACE INTO detail_cache(name,owner,cost,stamp,disposable,touched) VALUES(?,?,?,?,?,?)",
+                    [.text(name), .text(key), .number(cost), .text(stamp.thumbnailKey),
+                     .number(hasCaption ? 0 : 1), .real(Date().timeIntervalSinceReferenceDate)])
+        return true
+    }
+
+    func forgetDetail(_ name: String) throws {
+        if try sql.int("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='detail_cache')") != 0 {
+            try sql.run("DELETE FROM detail_cache WHERE name=?", [.text(name)])
+        }
+    }
+}

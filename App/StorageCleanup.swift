@@ -65,7 +65,9 @@ enum LocalStorage {
             return
         }
         let canonical = dir.resolvingSymlinksInPath()
-        let depth = canonical.pathComponents.count
+        var route = RelativeFileRoute()
+        let label = dir.lastPathComponent
+        let owner = UUID(uuidString:label) == nil ? label : ""
         var hadError = false
         defer { if hadError { report.incomplete = true } }
         guard let files = fm.enumerator(at:canonical,includingPropertiesForKeys:Array(keys),
@@ -75,44 +77,73 @@ enum LocalStorage {
         }
         for case let url as URL in files {
             if Task.isCancelled { return }
-            guard let info = try? url.resourceValues(forKeys:keys) else {
+            guard let parts = route.visit(url.lastPathComponent, level:files.level),
+                  let info = try? url.resourceValues(forKeys:keys) else {
                 hadError = true
                 files.skipDescendants()
                 continue
             }
-            if info.isSymbolicLink == true || (info.isDirectory == true && skipping.contains(url.standardizedFileURL.path)) {
+            if info.isSymbolicLink == true || (info.isDirectory == true && !skipping.isEmpty &&
+                skipping.contains(url.resolvingSymlinksInPath().path)) {
                 files.skipDescendants()
                 continue
             }
             guard info.isRegularFile == true else { continue }
             let size = Int64(info.totalFileAllocatedSize ?? info.fileAllocatedSize ?? info.fileSize ?? 0)
-            report.add(classify(url, url.pathComponents.dropFirst(depth)),size)
+            let area = classify(url, parts)
+            if area == .unknown { report.noteUnknown(parts, under:owner, bytes:size) }
+            report.add(area,size)
         }
     }
 
     static func report() async -> DiskReport {
         var result = DiskReport()
         let home = URL(fileURLWithPath:NSHomeDirectory(),isDirectory:true).resolvingSymlinksInPath()
-        let pairs = URL.cachesDirectory.appendingPathComponent("TidePaired",isDirectory:true)
-        let dirs = scratch.map { URL.temporaryDirectory.appendingPathComponent($0,isDirectory:true) }
-        let skip = Set(([Space.root,DiagnosticLog.directory,pairs]+dirs)
+        let pairs = LocalFiles.pairs
+        let oldPairs = URL.cachesDirectory.appendingPathComponent("TidePaired",isDirectory:true)
+        let dirs = scratch.map(LocalFiles.scratch)
+        let oldScratch = ["TidePictures","TideMovies"].map { URL.temporaryDirectory.appendingPathComponent($0,isDirectory:true) }
+        let privateRoots = [Space.root, DiagnosticLog.sharedDirectory, oldPairs] + oldScratch
+        let publicRoots = ([DiagnosticLog.directory, pairs] + dirs).filter {
+            $0.lastPathComponent == "TideExports" || LocalFiles.accessible($0)
+        }
+        let skip = Set((privateRoots + publicRoots)
             .filter(StorageMaintenance.directory).map { $0.resolvingSymlinksInPath().path })
         scan(Bundle.main.bundleURL,report:&result) { _,_ in .bundle }
         scan(home,skipping:skip,report:&result) { _,parts in StorageArea.home(parts) }
         let network = URLCache.shared
         result.networkInMemory = network.currentMemoryUsage > 0
         result.assign(Int64(network.currentDiskUsage),from:.managedCaches,to:.network)
-        scan(DiagnosticLog.directory,report:&result) { _,parts in
-            parts.count == 1 ? .cache(.logs) : .unknown
+        for old in oldScratch + [oldPairs] { scan(old,report:&result) { _,_ in .legacyPreviews } }
+        scan(DiagnosticLog.sharedDirectory,report:&result) { _,_ in .legacyLogs }
+        if LocalFiles.accessible(DiagnosticLog.directory) {
+            scan(DiagnosticLog.directory,report:&result) { url,parts in
+                let name = url.deletingPathExtension().lastPathComponent
+                guard parts.count == 1, url.pathExtension == "jsonl",
+                      name.hasPrefix("app-") || name.hasPrefix("share-"),
+                      UUID(uuidString:String(name.dropFirst(name.hasPrefix("app-") ? 4 : 6))) != nil else { return .documents }
+                return .cache(.logs)
+            }
         }
         let occupied = await PairCache.shared.occupiedKeys()
-        scan(pairs,report:&result) { _,parts in
-            guard parts.count > 1, let id = parts.first, StorageMaintenance.digest(id) else { return .unknown }
-            return occupied.contains(id) ? .busyFiles : .cache(.livePhotos)
+        if LocalFiles.accessible(pairs) {
+            scan(pairs,report:&result) { url,parts in
+                guard parts.count == 2, let id = parts.first, StorageMaintenance.digest(id),
+                      LocalFiles.isPreviewFile(url.lastPathComponent, paired:true) else { return .documents }
+                return occupied.contains(id) ? .busyFiles : .cache(.livePhotos)
+            }
         }
         for root in dirs {
-            guard let kind = CacheKind.scratch(root.lastPathComponent) else { continue }
-            scan(root,report:&result) { _,parts in
+            guard let kind = CacheKind.scratch(root.lastPathComponent),
+                  kind == .exports || LocalFiles.accessible(root) else { continue }
+            scan(root,report:&result) { url,parts in
+                if kind == .previews {
+                    let file = url.lastPathComponent
+                    let dash = root.lastPathComponent == "TideMovies" && parts.count == 3 &&
+                        parts.dropFirst().first == "assembly" && LocalFiles.assemblyFiles.contains(file)
+                    if !dash && (parts.count != 2 || !LocalFiles.isPreviewFile(file, paired:false)) { return .documents }
+                    guard let name = parts.first, UUID(uuidString:name) != nil else { return .documents }
+                }
                 guard parts.count > 1, let id = parts.first, UUID(uuidString:id) != nil else { return .unknown }
                 let owner = root.appendingPathComponent(id,isDirectory:true)
                 return inUse(owner) ? .busyFiles : .cache(kind)
@@ -178,8 +209,9 @@ enum LocalStorage {
         trimThumbnails(all:all,context:context)
         for name in scratch {
             guard !Task.isCancelled else { return }
-            StorageMaintenance.trimScratch(in:URL.temporaryDirectory.appendingPathComponent(name,isDirectory:true),
-                                           active:inUse)
+            let root = LocalFiles.scratch(name)
+            guard name == "TideExports" || LocalFiles.accessible(root) else { continue }
+            StorageMaintenance.trimScratch(in:root,active:inUse)
         }
         HistoryItem.maintainSnapshots()
         PhotoIndex.maintain()
@@ -226,7 +258,8 @@ enum LocalStorage {
         if selected.contains(.livePhotos) { await PairCache.shared.purgeUnused() }
         for name in scratch {
             guard let kind = CacheKind.scratch(name), selected.contains(kind) else { continue }
-            let root = URL.temporaryDirectory.appendingPathComponent(name,isDirectory:true)
+            let root = LocalFiles.scratch(name)
+            guard kind == .exports || LocalFiles.accessible(root) else { continue }
             StorageMaintenance.trimScratch(in:root,onError:{ _,_ in failed.insert(kind) },active:inUse)
         }
         if selected.contains(.stalePhotoIndex) {
@@ -267,6 +300,10 @@ enum LocalStorage {
     static func scheduleMaintenance() async {
         await StorageSchedule.shared.followForeground {
             guard !Task.isCancelled else { return }
+            // File sharing becomes discoverable after the first frame, even
+            // on a fresh install with no preview requests or diagnostic logs.
+            try? LocalFiles.prepare(LocalFiles.caches)
+            try? LocalFiles.prepare(LocalFiles.backups)
             await DiagnosticLog.maintain()
             guard !Task.isCancelled else { return }
             await PairCache.shared.trim()

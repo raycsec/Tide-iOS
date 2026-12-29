@@ -202,6 +202,7 @@ struct StorageView: View {
         Section {
             amount("记录与收藏","clock",r[.history])
             amount("离线详情与文案","doc.text",r[.details])
+            NavigationLink(value: SettingsPage.records) { Label("记录备份与恢复", systemImage: "arrow.up.arrow.down.circle") }
             if r[.legacy] > 0 { amount("旧版历史文件","archivebox",r[.legacy]) }
         } header: { Text("历史") } footer: {
             if r[.legacy] > 0 { Text("旧版文件迁移成功满 7 天后，校验通过才会自动回收。") }
@@ -212,7 +213,17 @@ struct StorageView: View {
             if r[.managedCaches] > 0 { amount("系统管理的缓存","rectangle.stack",r[.managedCaches]) }
             if r[.systemTransfers] > 0 { amount("系统后台传输","arrow.down.doc",r[.systemTransfers]) }
             if r[.temporary] > 0 { amount("其他临时文件","doc.badge.clock",r[.temporary]) }
-            if r[.unknown] > 0 { amount("未识别的文件","doc.questionmark",r[.unknown]) }
+            if r[.backups] > 0 { amount("记录备份","externaldrive",r[.backups]) }
+            if r[.documents] > 0 { amount("文件中的其他文档","folder",r[.documents]) }
+            if r[.legacyLogs] > 0 { amount("扩展与旧版日志","doc.text",r[.legacyLogs]) }
+            if r[.legacyPreviews] > 0 { amount("旧版预览文件","photo.on.rectangle",r[.legacyPreviews]) }
+            if r[.unknown] > 0 {
+                NavigationLink {
+                    UnclassifiedFiles(report:r)
+                } label: {
+                    amount("未识别的文件","doc.questionmark",r[.unknown])
+                }
+            }
         } header: { Text("网站与应用数据") } footer: {
             Text("系统管理的文件和无法确认用途的文件不会被批量删除。")
         }
@@ -375,5 +386,27 @@ struct StorageView: View {
         } label: {
             Label(title,systemImage:symbol)
         }
+    }
+}
+
+private struct UnclassifiedFiles: View {
+    let report: DiskReport
+    var body: some View {
+        List {
+            Section {
+                LabeledContent("文件数量",value:String(report.unknownFiles))
+                LabeledContent("占用空间",value:DiskReport.bytes(report[.unknown]))
+            }
+            Section {
+                ForEach(report.largest) { file in
+                    VStack(alignment:.leading,spacing:6) {
+                        Text(file.path).font(.subheadline).textSelection(.enabled)
+                        Text(DiskReport.bytes(file.bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }.padding(.vertical,4)
+                }
+            } header: { Text("占用最大的文件") } footer: {
+                Text("按大小列出最多 32 个文件。仅显示相对路径，不会自动删除。")
+            }
+        }.navigationTitle("未识别的文件").navigationBarTitleDisplayMode(.inline)
     }
 }
