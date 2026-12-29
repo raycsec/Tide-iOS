@@ -101,7 +101,7 @@ struct Timeline:View {
         }
         .onChange(of:query){_,next in swipe.close();feed.update(next)}
         .sheet(item:$shareSource){ SystemShare(selection:$0) }
-        .onChange(of:selection){_,id in if id==nil {columns = .all}}
+        .onChange(of:selection){_,id in swipe.close();if id==nil {columns = .all}}
         #if DEBUG && targetEnvironment(simulator)
         .task(id:feed.entries.first?.id) {
             let args=ProcessInfo.processInfo.arguments

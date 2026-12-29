@@ -1,6 +1,95 @@
 import XCTest
 import UIKit
 
+#if targetEnvironment(simulator)
+/// Run against the isolated simulator fixtures only. No clearing of user
+/// caches, clipboard access, or Photos writes is needed for these gestures.
+final class RecordInteractionControls: XCTestCase {
+    @MainActor private func launch(_ flag: String) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-TideUITest", flag, "-AppleLanguages", "(zh-Hans)", "-autoClip", "NO"]
+        app.launch()
+        return app
+    }
+
+    @MainActor private func capture(_ name: String) {
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    @MainActor func testCenteredCleanup() {
+        let app = launch("-StorageProbe")
+        let web = app.buttons["storage.cache.web"]
+        let clear = app.buttons["storage.clearSelection"]
+        XCTAssertTrue(web.waitForExistence(timeout: 40), app.debugDescription)
+        web.tap()
+        XCTAssertTrue(clear.isEnabled)
+        app.swipeUp()
+        clear.tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 8), app.debugDescription)
+        let cancel = alert.buttons["取消"]
+        XCTAssertTrue(cancel.isHittable && alert.buttons["清理所选"].isHittable)
+        capture("TideCleanup")
+        let frame = alert.frame, window = app.frame
+        print("TIDE-UI cleanup", frame, window)
+        XCTAssertEqual(frame.midX, window.midX, accuracy: 8)
+        XCTAssertEqual(frame.midY, window.midY, accuracy: window.height * 0.08)
+        cancel.tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(clear.isEnabled)
+    }
+
+    @MainActor private func swipe(_ app: XCUIApplication, at y: CGFloat, right: Bool) {
+        let mid = (y - app.frame.minY) / app.frame.height
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: right ? 0.11 : 0.88, dy: mid))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: right ? 0.95 : 0.12, dy: mid))
+        start.press(forDuration: 0.06, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.06)
+    }
+
+    @MainActor private func checkRemoval(fixture: String, title: String, right: Bool) {
+        let app = launch(fixture)
+        let record = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        XCTAssertTrue(record.waitForExistence(timeout: 45), app.debugDescription)
+        let y = record.frame.midY
+        swipe(app, at: y, right: false)
+        let delete = app.buttons.matching(NSPredicate(
+            format: "identifier == %@ OR label == %@", "record.delete", "删除"
+        )).firstMatch
+        XCTAssertTrue(delete.waitForExistence(timeout: 6), app.debugDescription)
+        let share = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "分享")).firstMatch
+        XCTAssertTrue(delete.isHittable && share.isHittable, app.debugDescription)
+        let name = right ? "TideHistory" : "TideDownload"
+        capture(name + "Actions")
+        delete.tap()
+        let capsule = app.buttons["record.confirmDelete"]
+        XCTAssertTrue(capsule.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertTrue(capsule.isHittable && !app.alerts.firstMatch.exists)
+        XCTAssertGreaterThan(capsule.frame.width, capsule.frame.height * 1.6)
+        capture(name + "Capsule")
+        print("TIDE-UI", name, capsule.frame)
+        if right { swipe(app, at: capsule.frame.midY, right: true) }
+        else { capsule.tap() }
+        XCTAssertTrue(capsule.waitForNonExistence(timeout: 6))
+        XCTAssertTrue(record.waitForNonExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+    }
+
+    @MainActor func testDownloadTap() {
+        checkRemoval(fixture: "-RecordSwipeProbe", title: "海边的日落", right: false)
+    }
+
+    @MainActor func testHistorySwipe() {
+        checkRemoval(fixture: "-FavoritesProbe", title: "Sunset · 01", right: true)
+    }
+}
+
+#endif
+
 final class ViewerControls: XCTestCase {
     @MainActor
     private func open(_ fixture: String) -> XCUIApplication {

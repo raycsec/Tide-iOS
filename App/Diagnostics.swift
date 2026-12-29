@@ -178,7 +178,8 @@ struct DiagnosticLogView:View {
                 Button("清空日志",systemImage:"trash"){clear=true}.disabled(packages.isEmpty || output.busy)
             }
         }
-        .confirmationDialog("清空所有日志包？",isPresented:$clear,titleVisibility:.visible){
+        .alert("清空所有日志包？",isPresented:$clear){
+            Button("取消",role:.cancel){}
             Button("清空日志",role:.destructive){
                 Task {
                     if !(await DiagnosticLog.clear()) {output.message=tr("清理失败，请重试。")}

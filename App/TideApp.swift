@@ -342,6 +342,22 @@ struct Root:View {
             tab=2
             return
         }
+        if args.contains("-RecordSwipeProbe"), let image = sample.images.first,
+           let file = image.urls.first, file.isFileURL {
+            // Exercise the real download list in a simulator without Photos
+            // access, a network request or an externally supplied file.
+            var item = Transfer(title: "海边的日落", site: .web, asset: image,
+                                album: false, retries: 0, source: sample.source)
+            item.phase = .finished
+            item.progress = 1
+            do {
+                try FileManager.default.createDirectory(at: item.folder, withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: file, to: item.primary)
+                center.put(item)
+            } catch { hint = error.localizedDescription }
+            tab = 1
+            return
+        }
         if args.contains("-GalleryProbe"){present(sample)}
         else if args.contains("-CheckVersions"){present(SimulatorProbe.photoExample())}
         else if args.contains("-CheckPaging") || args.contains("-GalleryPagesProbe"){

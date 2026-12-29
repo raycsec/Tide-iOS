@@ -567,10 +567,10 @@ struct Detail:View {
                 mediaActions(layout)
             }
         }.padding(.top,4).padding(.horizontal,16).frame(maxWidth:620)
-        .confirmationDialog(
+        .alert(
             Text(pending?.needsLocalConsent == true ? tr("没有相册写入权限") : fmt("相册中已有 %ld 项",pending?.batch.duplicateCount ?? 0)),
             isPresented:Binding(get:{pending != nil},set:{if !$0 {pending=nil}}),
-            titleVisibility:.visible,presenting:pending
+            presenting:pending
         ){ request in
             if request.batch.duplicates.isEmpty {
                 Button(ShareAccess.localAction){commit(request,keepDuplicates:true)}

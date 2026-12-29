@@ -32,13 +32,18 @@ private extension CacheKind {
 }
 
 struct StorageView: View {
+    private struct CleanupRequest {
+        let selection: Set<CacheKind>
+        let message: String
+    }
+
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var snapshot: DiskReport?
     @State private var library: PhotoIndex.Totals?
     @State private var chosen = Set<CacheKind>()
-    @State private var confirm = false
+    @State private var pendingCleanup: CleanupRequest?
     @State private var working = false
     @State private var result = ""
     @State private var refreshID = UUID()
@@ -75,18 +80,21 @@ struct StorageView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for:WebCacheReclaimer.didClear)) { _ in
-            guard !working, phase == .active, !confirm else { return }
+            guard !working, phase == .active, pendingCleanup == nil else { return }
             Task { await reload() }
         }
         .onDisappear {
             if !working { cancelScans() }
         }
         .refreshable { await reload() }
-        .confirmationDialog("清理所选项目？",isPresented:$confirm,titleVisibility:.visible) {
-            Button("清理所选",role:.destructive) { clearChosen() }
-            Button("取消",role:.cancel) {}
-        } message: {
-            Text(confirmation)
+        .alert("清理所选项目？", isPresented: Binding(
+            get: { pendingCleanup != nil },
+            set: { if !$0 { pendingCleanup = nil } }
+        ), presenting: pendingCleanup) { request in
+            Button("取消", role: .cancel) {}
+            Button("清理所选", role: .destructive) { clearChosen(request.selection) }
+        } message: { request in
+            Text(request.message)
         }
     }
 
@@ -238,7 +246,16 @@ struct StorageView: View {
                 Text(result).font(.footnote).multilineTextAlignment(.center).accessibilityIdentifier("storage.result")
             }
             Button {
-                confirm = true
+                guard !chosen.isEmpty, !working, pendingCleanup == nil else { return }
+                let names = CacheKind.allCases.filter { chosen.contains($0) }.map(\.title)
+                let note = chosen.contains(.stalePhotoIndex)
+                    ? tr("会移除复查后仍失效的索引，不删除照片。恢复原件后可能无法识别重复。")
+                    : tr("不会删除下载文件、相册原件、历史或账号。")
+                let list = names.joined(separator: " · ")
+                let summary = names.count == 1
+                    ? (bytes > 0 ? list + " · " + DiskReport.bytes(bytes) : list)
+                    : detail + "\n" + list
+                pendingCleanup = CleanupRequest(selection: chosen, message: summary + "\n\n" + note)
             } label: {
                 HStack(spacing:8) {
                     if working { ProgressView().tint(Color.onAction) }
@@ -258,17 +275,9 @@ struct StorageView: View {
         .frame(maxWidth:600).padding(.horizontal,18).padding(.vertical,8)
     }
 
-    private var confirmation: String {
-        let names = CacheKind.allCases.filter { chosen.contains($0) }.map(\.title)
-        let note = chosen.contains(.stalePhotoIndex)
-            ? tr("会移除复查后仍失效的索引，不删除照片。恢复原件后可能无法识别重复。")
-            : tr("不会删除下载文件、相册原件、历史或账号。")
-        return names.joined(separator:" · ") + "\n\n" + note
-    }
-
-    private func clearChosen() {
+    private func clearChosen(_ selection: Set<CacheKind>) {
         guard !working, let previous = snapshot else { return }
-        let selected = chosen.intersection(previous.available)
+        let selected = selection.intersection(previous.available)
         guard !selected.isEmpty else { return }
         let unused = selected.contains(.stalePhotoIndex) ? (library?.unused ?? []) : []
         working = true
@@ -338,7 +347,7 @@ struct StorageView: View {
     }
 
     private func reload(finishingClear: Bool = false) async {
-        guard !working || finishingClear else { return }
+        guard finishingClear || (!working && pendingCleanup == nil) else { return }
         cancelScans()
         let id = refreshID
         let cached = finishingClear && !chosen.contains(.stalePhotoIndex) ? library : nil

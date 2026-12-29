@@ -1,41 +1,35 @@
 import Foundation
 
-/// One open row per list. A horizontal swipe can reveal actions but can
-/// never confirm deletion. Confirmation is scoped to one stable identifier.
+/// Native list swipes manage their own open/closed state. Only an explicit
+/// Delete tap issues a confirmation, shared by the capsule and the next swipe.
 struct RecordSwipeState: Equatable {
-    enum Mode { case closed, leading, actions, confirm }
-    private(set) var owner: String?
-    private(set) var mode: Mode = .closed
-    private var armedAt: TimeInterval = 0
-
-    func mode(for key: String) -> Mode { owner == key ? mode : .closed }
-
-    mutating func close(_ key: String? = nil) {
-        if let key, key != owner { return }
-        self = Self()
+    struct Request: Equatable {
+        fileprivate let row: String
+        fileprivate let issued: TimeInterval
+        fileprivate let id = UUID()
     }
 
-    mutating func settle(_ key: String, offset: CGFloat, velocity: CGFloat,
-                         leadingWidth: CGFloat, actionsWidth: CGFloat) {
-        let distance = offset + max(-80, min(80, velocity * 0.12))
-        if actionsWidth > 0 && distance < -min(60, actionsWidth * 0.46) {
-            owner = key
-            mode = .actions
-        } else if leadingWidth > 0 && distance > leadingWidth * 0.46 {
-            owner = key
-            mode = .leading
-        } else { close() }
+    private var pending: Request?
+
+    func request(for key: String) -> Request? {
+        pending?.row == key ? pending : nil
+    }
+
+    mutating func close(_ key: String? = nil) {
+        if let key, pending?.row != key { return }
+        pending = nil
     }
 
     mutating func arm(_ key: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        owner = key
-        mode = .confirm
-        armedAt = now
+        pending = Request(row: key, issued: now)
     }
 
-    mutating func confirm(_ key: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard mode(for: key) == .confirm, now - armedAt >= 0.24 else { return false }
-        close()
+    /// A closing native action can deliver one last callback. Require the
+    /// exact presentation, even when the same row was closed and reopened.
+    mutating func confirm(_ request: Request, for key: String,
+                          now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard request.row == key, request == pending, now - request.issued >= 0.24 else { return false }
+        pending = nil
         return true
     }
 }

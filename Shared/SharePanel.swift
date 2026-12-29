@@ -51,7 +51,7 @@ struct SharePanel: View {
     @State private var live: Resource?
     @State private var confirmExit = false
     @State private var explanation = false
-    @State private var copied = false
+    @State private var didCopy = false
     @State private var error = ""
 
     private var single: Bool { items.count == 1 }
@@ -68,6 +68,12 @@ struct SharePanel: View {
                   seen.insert(url).inserted else { return nil }
             return url.absoluteString
         }
+    }
+
+    private func copy(_ text: String) {
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]],
+            options: [.localOnly: true, .expirationDate: Date(timeIntervalSinceNow: 300)])
+        didCopy.toggle()
     }
 
     var body: some View {
@@ -98,32 +104,7 @@ struct SharePanel: View {
         .navigationTitle("拾流").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button("前台下载说明", systemImage: "info.circle") { copied = false; explanation = true }
-                    .popover(isPresented: $explanation) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Label("前台下载", systemImage: "rectangle.on.rectangle").font(.headline)
-                            if Space.shared == nil {
-                                Text("分享扩展无法访问共享容器。要在后台下载，请把链接粘贴到拾流。")
-                                    .font(.subheadline).fixedSize(horizontal: false, vertical: true)
-                                let links = sourceLinks
-                                if !links.isEmpty {
-                                    Button(copied ? tr("已复制") : tr("复制原链接"),
-                                           systemImage: copied ? "checkmark" : "doc.on.doc") {
-                                        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: links.joined(separator: "\n")]],
-                                            options: [.localOnly: true, .expirationDate: Date(timeIntervalSinceNow: 300)])
-                                        copied = true
-                                    }.buttonStyle(.glass)
-                                }
-                            } else {
-                                Text("请保持窗口打开，直到下载完成。")
-                                    .font(.subheadline).fixedSize(horizontal: false, vertical: true)
-                            }
-                            Text(verbatim: Space.group).font(.footnote.monospaced()).foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                        .padding(20).frame(idealWidth: 300, maxWidth: 340)
-                        .presentationCompactAdaptation(.popover)
-                    }
+                Button("前台下载说明", systemImage: "info.circle") { explanation = true }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button(pending || localOnly ? tr("关闭") : tr("完成"),
@@ -132,16 +113,32 @@ struct SharePanel: View {
                 }
                 .accessibilityIdentifier("share.close")
                 .disabled(busy)
-                .confirmationDialog(exitTitle, isPresented: $confirmExit, titleVisibility: .visible) {
-                    Button("仍要关闭", role: .destructive) {
-                        for item in items where item.active || item.canResume { center.cancel(item) }
-                        close()
-                    }
-                    Button("取消", role: .cancel) {}
-                } message: {
-                    if localOnly { Text("未存入相册的文件请在关闭前分享或导出。") }
+            }
+        }
+        .alert("前台下载", isPresented: $explanation) {
+            if Space.shared == nil {
+                let links = sourceLinks
+                if !links.isEmpty {
+                    Button("复制原链接") { copy(links.joined(separator: "\n")) }
                 }
             }
+            Button("复制群组标识") { copy(Space.group) }
+            Button("关闭", role: .cancel) {}
+        } message: {
+            let note = Space.shared == nil
+                ? tr("分享扩展无法访问共享容器。要在后台下载，请把链接粘贴到拾流。")
+                : tr("请保持窗口打开，直到下载完成。")
+            Text(verbatim: note + "\n\n" + Space.group)
+        }
+        .sensoryFeedback(.success, trigger: didCopy)
+        .alert(exitTitle, isPresented: $confirmExit) {
+            Button("取消", role: .cancel) {}
+            Button("仍要关闭", role: .destructive) {
+                for item in items where item.active || item.canResume { center.cancel(item) }
+                close()
+            }
+        } message: {
+            if localOnly { Text("未存入相册的文件请在关闭前分享或导出。") }
         }
         .interactiveDismissDisabled(pending || localOnly || busy)
         .liveShare($live)

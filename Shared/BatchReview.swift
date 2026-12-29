@@ -99,10 +99,10 @@ struct BatchReview:View {
             .alert(message,isPresented:Binding(get:{!message.isEmpty},set:{if !$0 {message=""}})){
                 Button("完成",role:.cancel){}
             }
-            .confirmationDialog(
+            .alert(
                 Text(confirmation?.needsPermission==true ? tr("没有相册写入权限"):fmt("相册中已有 %ld 项",confirmation?.duplicates.count ?? 0)),
                 isPresented:Binding(get:{confirmation != nil},set:{if !$0 {confirmation=nil}}),
-                titleVisibility:.visible,presenting:confirmation
+                presenting:confirmation
             ){ plan in
                 if plan.duplicates.isEmpty {
                     Button(ShareAccess.localAction){commit(plan,keep:true)}

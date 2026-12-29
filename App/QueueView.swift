@@ -143,6 +143,7 @@ struct QueueView:View {
                     importedRevision &+= 1
                 }
                 .onChange(of:destination?.id,initial:true){_,target in
+                    swipe.close()
                     guard target != nil else{return}
                     search="";searching=false;filter = .all
                     current=nil;logItem=nil;decision=nil;notice=nil;sharing=nil
@@ -161,6 +162,7 @@ struct QueueView:View {
                 .onChange(of:filter){_,_ in swipe.close();pruneSelection()}
                 .onChange(of:selection){_,_ in batchRemoval=nil}
                 .onChange(of:selecting){_,_ in swipe.close();batchRemoval=nil}
+                .onChange(of:current?.id){_,_ in swipe.close()}
                 .onScrollPhaseChange { _, phase in if phase == .interacting { swipe.close() } }
                 .sheet(item:$current){t in
                     NavigationStack{HistoryDetail(entry:HistoryEntry(record:HistoryItem(t),files:[t]),center:center,onSubmit:{
@@ -183,9 +185,9 @@ struct QueueView:View {
                 .alert(notice ?? "",isPresented:Binding(get:{notice != nil},set:{if !$0 {notice=nil}})){
                     Button("完成",role:.cancel){}
                 }
-                .confirmationDialog(decision?.title ?? "",
+                .alert(decision?.title ?? "",
                     isPresented:Binding(get:{decision != nil},set:{if !$0 {decision=nil}}),
-                    titleVisibility:.visible,presenting:decision){value in
+                    presenting:decision){value in
                     choices(value)
                 }
         }.tabRoot(current==nil && logItem==nil && !selecting)
@@ -466,8 +468,7 @@ struct QueueView:View {
                     }
                 }
         } else {
-            let action = item.phase != .finished ? leadingAction(item) :
-                RecordAction(tr("分享"),"square.and.arrow.up") { share(item) }
+            let action = item.canResume ? nil : RecordAction(tr("分享"),"square.and.arrow.up") { share(item) }
             RecordSwipeRow(key:swipeKey(item),state:$swipe,leading:leadingAction(item),secondary:action,
                            hint:tr("保留相册和历史记录。"),remove:{center.remove(item)}) {
                 rowContent(item)
