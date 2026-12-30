@@ -34,6 +34,8 @@ struct RecordBackupView: View {
             } else if let result {
                 Section {
                     counts(result)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("records.result")
                     if let latest {
                         Button { sheet = .share(ShareFiles(files: [latest])) } label: {
                             Label("分享备份文件", systemImage: "square.and.arrow.up")
@@ -50,6 +52,7 @@ struct RecordBackupView: View {
                 Section {
                     Button(action: exportFile) { Label("导出记录", systemImage: "square.and.arrow.up") }
                     Button {
+                        failure = nil
                         sheet = .pick(latest?.deletingLastPathComponent() ??
                             (StorageMaintenance.directory(LocalFiles.backups) ? LocalFiles.backups : nil))
                     } label: { Label("从文件导入", systemImage: "square.and.arrow.down") }
@@ -81,7 +84,7 @@ struct RecordBackupView: View {
     }
 
     @ViewBuilder private func counts(_ totals: RecordArchive.Totals) -> some View {
-        LabeledContent("历史记录", value: totals.history.formatted())
+        LabeledContent("历史记录", value: totals.history.formatted()).accessibilityIdentifier("records.history")
         LabeledContent("收藏", value: totals.favorites.formatted())
         LabeledContent("下载记录", value: totals.downloads.formatted())
     }

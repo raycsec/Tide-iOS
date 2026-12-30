@@ -1,0 +1,30 @@
+name: Tide backup import acceptance
+on:
+  push:
+    branches: [fix/beta72-record-import]
+permissions:
+  contents: read
+concurrency:
+  group: tide-backup-import-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  picker:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Exercise Files selection through Settings with a read-only v1 archive
+        run: bash Scripts/record-import-check.sh
+      - name: Save importer test evidence
+        if: always() && hashFiles('build/record-import/Result.xcresult/**') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: Tide-record-import-${{ github.run_attempt }}
+          path: |
+            out/record-import/Test.txt
+            build/record-import/Result.xcresult
+          retention-days: 7

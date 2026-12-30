@@ -112,7 +112,7 @@ targets:
   TideViewerTests:
     type: bundle.ui-testing
     platform: iOS
-    sources: [Tests/ViewerControls.swift, Tests/IslandControls.swift]
+    sources: [Tests/ViewerControls.swift, Tests/IslandControls.swift, Tests/RecordImportControls.swift]
     dependencies:
       - target: Tide
     settings:

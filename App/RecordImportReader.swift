@@ -25,7 +25,7 @@ enum RecordImportReader {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
               info.st_size >= 0 else { throw Failure.invalid }
         guard UInt64(info.st_size) <= UInt64(limit) else { throw Failure.tooLarge }
         var data = Data()

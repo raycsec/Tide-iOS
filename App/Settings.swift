@@ -42,7 +42,7 @@ struct Settings:View {
                 Section {
                     NavigationLink(value:SettingsPage.guide){Label("Siri 与快捷指令",systemImage:"waveform")}
                     NavigationLink(value:SettingsPage.storage){Label("储存空间",systemImage:"internaldrive")}
-                    NavigationLink(value:SettingsPage.records){Label("记录备份与恢复",systemImage:"arrow.up.arrow.down.circle")}
+                    NavigationLink(value:SettingsPage.records){Label("记录备份与恢复",systemImage:"arrow.up.arrow.down.circle")}.accessibilityIdentifier("settings.records")
                     NavigationLink(value:SettingsPage.logs){Label("诊断日志",systemImage:"doc.text.magnifyingglass")}
                     NavigationLink(value:SettingsPage.permissions){Label("权限管理",systemImage:"hand.raised")}
                 }
