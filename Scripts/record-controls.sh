@@ -43,7 +43,7 @@ fi
 xcrun simctl bootstatus "$device" -b
 xcrun simctl ui "$device" appearance dark
 xcrun simctl install "$device" build/RecordSimulator/Build/Products/Debug-iphonesimulator/Tide.app
-xcrun simctl privacy "$device" deny photos app.raysec.tide
+xcrun simctl privacy "$device" revoke photos app.raysec.tide
 result="build/RecordControls-$(uuidgen).xcresult"
 status=0
 xcodebuild "${settings[@]}" -resultBundlePath "$result" test-without-building > build/record-test.log 2>&1 || status=$?
