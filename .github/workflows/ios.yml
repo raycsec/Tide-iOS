@@ -65,9 +65,9 @@ jobs:
 
   ios:
     needs: plan
-    if: github.ref == 'refs/heads/main' && needs.plan.outputs.mode != 'history'
+    if: (github.ref == 'refs/heads/main' && needs.plan.outputs.mode != 'history') || (github.ref == 'refs/heads/beta71-controls-fix' && github.event_name == 'workflow_dispatch' && inputs.package_only == false && inputs.simulator == 'controls' && needs.plan.outputs.mode == 'controls')
     permissions:
-      contents: write
+      contents: read
     concurrency:
       group: tide-ios-${{ needs.plan.outputs.mode == 'controls' && 'controls' || 'build' }}-${{ github.ref_name }}
       cancel-in-progress: ${{ github.event_name == 'push' && needs.plan.outputs.mode == 'full' }}
