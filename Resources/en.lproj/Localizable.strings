@@ -893,3 +893,5 @@
 "占用最大的文件" = "Largest files";
 "按大小列出最多 32 个文件。仅显示相对路径，不会自动删除。" = "Up to 32 files by size. Only relative paths are shown. These files are never deleted automatically.";
 "只删除历史记录，保留下载和相册文件。" = "Only remove this history entry. Keep downloads and Photos originals.";
+
+"请选择 .tidebackup 记录备份文件。" = "Choose a .tidebackup record backup file.";

@@ -1,14 +1,22 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct RecordBackupView: View {
-    @State private var importing = false
+    private enum Sheet: Identifiable {
+        case pick(URL?)
+        case share(ShareFiles)
+        var id: String {
+            switch self {
+            case .pick: return "picker"
+            case .share(let files): return files.id.uuidString
+            }
+        }
+    }
+    @State private var sheet: Sheet?
     @State private var preview: RecordArchive.Verified?
     @State private var result: RecordArchive.Totals?
     @State private var latest: URL?
     @State private var failure: String?
     @State private var progress: String?
-    @State private var sharing: ShareFiles?
 
     var body: some View {
         Form {
@@ -18,8 +26,8 @@ struct RecordBackupView: View {
                 Section {
                     counts(backup.totals)
                     LabeledContent("备份大小", value: DiskReport.bytes(Int64(backup.size)))
-                    Button("合并导入") { merge(backup) }
-                    Button("取消", role: .cancel) { preview = nil }
+                    Button("合并导入") { merge(backup) }.accessibilityIdentifier("records.merge")
+                    Button("取消", role: .cancel) { preview = nil }.accessibilityIdentifier("records.discard")
                 } header: { Text("待导入") } footer: {
                     Text("保留本机记录，合并收藏，跳过重复项。导入的下载仅供查阅，不会重启任务或写入相册。")
                 }
@@ -27,7 +35,7 @@ struct RecordBackupView: View {
                 Section {
                     counts(result)
                     if let latest {
-                        Button { sharing = ShareFiles(files: [latest]) } label: {
+                        Button { sheet = .share(ShareFiles(files: [latest])) } label: {
                             Label("分享备份文件", systemImage: "square.and.arrow.up")
                         }
                     }
@@ -36,12 +44,16 @@ struct RecordBackupView: View {
                 }
             }
             if let failure {
-                Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+                Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).accessibilityIdentifier("records.error") }
             }
             if preview == nil {
                 Section {
                     Button(action: exportFile) { Label("导出记录", systemImage: "square.and.arrow.up") }
-                    Button { importing = true } label: { Label("从文件导入", systemImage: "square.and.arrow.down") }
+                    Button {
+                        sheet = .pick(latest?.deletingLastPathComponent() ??
+                            (StorageMaintenance.directory(LocalFiles.backups) ? LocalFiles.backups : nil))
+                    } label: { Label("从文件导入", systemImage: "square.and.arrow.down") }
+                    .accessibilityIdentifier("records.import")
                 } header: { Text("历史、收藏与下载记录") } footer: {
                     Text("包含标题、来源链接、时间和下载状态。不会备份媒体文件、缩略图、离线详情、登录数据或续传分片。备份未加密，请妥善保管。")
                 }
@@ -56,12 +68,14 @@ struct RecordBackupView: View {
         .disabled(progress != nil)
         .navigationTitle("记录备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $sharing) { SystemShare(selection: $0) }
-        .fileImporter(isPresented: $importing,
-                      allowedContentTypes: [UTType("app.raysec.tide.records") ?? .data]) { value in
-            switch value {
-            case .success(let url): inspect(url)
-            case .failure(let error): report(error)
+        .sheet(item: $sheet) { route in
+            switch route {
+            case .share(let selection): SystemShare(selection: selection)
+            case .pick(let directory):
+                RecordImportPicker(suggestedDirectory: directory) { selection in
+                    sheet = nil
+                    if let selection { inspect(selection) }
+                }
             }
         }
     }
@@ -121,9 +135,11 @@ struct RecordBackupView: View {
     private func report(_ error: Error) {
         switch error {
         case is CancellationError, CocoaError.userCancelled: return
-        case RecordArchive.Failure.invalid, is DecodingError:
+        case RecordImportReader.Failure.wrongType:
+            failure = tr("请选择 .tidebackup 记录备份文件。")
+        case RecordImportReader.Failure.invalid, RecordArchive.Failure.invalid, is DecodingError:
             failure = tr("记录格式无效、版本不兼容或备份已损坏。")
-        case RecordArchive.Failure.tooLarge:
+        case RecordImportReader.Failure.tooLarge, RecordArchive.Failure.tooLarge:
             failure = tr("备份超出安全上限，未写入任何记录。")
         case RecordArchive.Failure.empty:
             failure = tr("没有可备份或导入的记录。")

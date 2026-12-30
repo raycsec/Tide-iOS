@@ -8,7 +8,7 @@ enum RecordFiles {
     // Retain an immutable verified copy for the preview and the subsequent
     // merge, so replacement in Files cannot change what the user approved.
     static func load(_ url: URL) throws -> RecordArchive.Verified {
-        guard url.isFileURL else { throw Failure.invalid }
+        guard RecordImportReader.accepts(url) else { throw RecordImportReader.Failure.wrongType }
         #if os(iOS)
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -16,13 +16,13 @@ enum RecordFiles {
         var result: Result<RecordArchive.Verified, Error>?
         NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: .withoutChanges,
                                                         error: &coordinationError) { source in
-            result = Result { try read(source) }
+            result = Result { try RecordArchive.Verified(RecordImportReader.bytes(at: source, limit: RecordArchive.limit)) }
         }
         if let coordinationError { throw coordinationError }
         guard let result else { throw Failure.invalid }
         return try result.get()
         #else
-        return try read(url)
+        return try RecordArchive.Verified(RecordImportReader.bytes(at: url, limit: RecordArchive.limit))
         #endif
     }
 
