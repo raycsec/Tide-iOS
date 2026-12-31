@@ -2,10 +2,11 @@
 
 ## 下载测试版
 
-**1.9.1 Beta 72（构建 72，预发布）**：[下载未签名 IPA](https://github.com/raycsec/Tide-iOS/releases/download/v1.9.1-beta.72/Tide-1.9.1-72-Unsigned.ipa) · [发布说明及 SHA256SUMS](https://github.com/raycsec/Tide-iOS/releases/tag/v1.9.1-beta.72) · [对应源码 `95ca8cc`](https://github.com/raycsec/Tide-iOS/tree/95ca8ccd456f78956010853f21bd051bb868937f)。
+**1.9.1 Beta 73（构建 73，预发布）**：[下载重签用 IPA](https://github.com/raycsec/Tide-iOS/releases/download/v1.9.1-beta.73/Tide-1.9.1-73-Resign.ipa) · [下载未签名 IPA](https://github.com/raycsec/Tide-iOS/releases/download/v1.9.1-beta.73/Tide-1.9.1-73-Unsigned.ipa) · [发布说明及 SHA256SUMS](https://github.com/raycsec/Tide-iOS/releases/tag/v1.9.1-beta.73) · [对应源码 `2df5acb`](https://github.com/raycsec/Tide-iOS/tree/2df5acb96a0cb28d2d2e42666cac6c42113cf0b4)。
 
-- 未签名 IPA：9,331,948 字节；SHA-256：`d204c4af71adea070780eaf7744b7d76a133259b39f7fa69d8dd09e4269139ca`。需要用匹配的开发证书和描述文件签名后，才能在获授权设备上安装。
-- [设备构建与发布检查](https://github.com/raycsec/Tide-iOS/actions/runs/52812787491)和[文件选择器导入回归](https://github.com/raycsec/Tide-iOS/actions/runs/52809927973)已通过。导入回归使用模拟器测试备份，不代表已验证用户的真机、iCloud 文件或签名安装。
+- 未签名 IPA：9,376,056 字节；SHA-256：`948832f2ead6e7ae5eb923f3b6034b20fdd8ad253d4538d2945473ec17bb84f2`。重签用 IPA：9,445,056 字节；SHA-256：`44003b34856ff8963531d3d1195f871b8c9a5be8bb3861eda4170ffea5707613`。两份均需使用匹配的开发证书和描述文件重签才能安装。
+- [真实原生导入回归（CircleCI #2）](https://app.circleci.com/pipelines/circleci/LxowmHyvxiZso9zzH6uLiE/ef50bff7-e2a7-4797-81b4-265e6a457d8f/2/details?useNewPipelines=true&workflowId=7ce84d41-1e5e-4f6c-bbe7-3d65e4a5bd16) 5/5 通过：实际 App 导出、系统 Files 点选与副本模式、取消、损坏、重复合并和重启。使用 Xcode 27.3 / iOS 27.3 模拟器，不代表已验证真机或 iCloud。
+- [正式构建 #119](https://github.com/raycsec/Tide-iOS/actions/runs/53035219078) 的解析测试、iPhone 构建、权限验证、发布、后台传输及 iPad 作业通过；[Quick #15](https://github.com/raycsec/Tide-iOS/actions/runs/53035218887) 成功。整轮 #119 因最后 iPhone/Duo 屏幕验证退出码 1 而失败；此前截图、灵动岛真实更新、Duo gallery 状态及首次相册权限等检查有独立成功记录，最后失败尚需定位，不冒称全量回归通过。
 
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
@@ -20,7 +21,7 @@ iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iO
 
 所有入口均先检查 v1 格式、大小、记录数与完整性摘要，再显示预览；只有点「合并导入」才写入，取消不会修改历史。导入不会删除、替换原始备份。系统和第三方文件提供者能否及时提供文件仍取决于设备、下载状态及访问权限。
 
-本次修订依据：上一候选的真实模拟器能点击导出文件，但选择器关闭后没有预览；本机列表导入同一文件成功。此次将原生文件选择与 SwiftUI 弹窗关闭完全分开。正式 Apple CI 需要重跑真实导出、原生点选、取消/重复/无效文件、本机列表和副本入口；这里的改动不等于已经通过真机验收。
+本次修订依据：上一候选的真实模拟器能点击导出文件，但选择器关闭后没有预览；本机列表导入同一文件成功。此次将原生文件选择与 SwiftUI 弹窗关闭完全分开。上述真实 Apple 原生导入专项五项已通过；真机及 iCloud 文件提供者仍需实际安装后验证。
 
 ## 1.9.1 Beta 72 · 记录备份导入
 
