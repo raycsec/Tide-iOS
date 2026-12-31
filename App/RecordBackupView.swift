@@ -2,13 +2,11 @@ import SwiftUI
 
 struct RecordBackupView: View {
     private enum Sheet: Identifiable {
-        case pick(URL?)
         case pickFolder
         case shelf(RecordShelfView.Source)
         case share(ShareFiles)
         var id: String {
             switch self {
-            case .pick: return "picker"
             case .pickFolder: return "folderPicker"
             case .shelf: return "shelf"
             case .share(let files): return files.id.uuidString
@@ -16,10 +14,10 @@ struct RecordBackupView: View {
         }
     }
     private enum Pending {
-        case picked(URL)
         case folder(URL)
         case shelf(RecordShelfView.Source, RecordBackupShelf.Row)
     }
+    @StateObject private var filePicker = RecordFilePickerPresenter()
     @State private var sheet: Sheet?
     @State private var pending: Pending?
     @State private var preview: RecordArchive.Verified?
@@ -68,12 +66,14 @@ struct RecordBackupView: View {
                         sheet = .shelf(.local)
                     } label: { Label("从本机备份导入", systemImage: "internaldrive") }
                     .accessibilityIdentifier("records.localBrowse")
-                    Button {
-                        failure = nil
-                        sheet = .pick(latest?.deletingLastPathComponent() ??
-                            (StorageMaintenance.directory(LocalFiles.backups) ? LocalFiles.backups : nil))
-                    } label: { Label("从文件导入", systemImage: "square.and.arrow.down") }
+                    Button { showFiles(asCopy: false) } label: {
+                        Label("从文件导入", systemImage: "square.and.arrow.down")
+                    }
                     .accessibilityIdentifier("records.import")
+                    Button { showFiles(asCopy: true) } label: {
+                        Label("以副本方式导入", systemImage: "doc.on.doc")
+                    }
+                    .accessibilityIdentifier("records.importCopy")
                     Button {
                         failure = nil
                         sheet = .pickFolder
@@ -90,19 +90,15 @@ struct RecordBackupView: View {
                 }
             }
         }
+        .background(RecordFilePickerAnchor(presenter: filePicker).allowsHitTesting(false).accessibilityHidden(true))
         .disabled(progress != nil)
         .navigationTitle("记录备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $sheet, onDismiss: finishSelection) { route in
             switch route {
             case .share(let selection): SystemShare(selection: selection)
-            case .pick(let directory):
-                RecordImportPicker(suggestedDirectory: directory) { selection in
-                    pending = selection.map(Pending.picked)
-                    sheet = nil
-                }
             case .pickFolder:
-                RecordImportPicker(selection: .folder, suggestedDirectory: nil) { selection in
+                RecordImportFolderPicker { selection in
                     pending = selection.map(Pending.folder)
                     sheet = nil
                 }
@@ -121,8 +117,6 @@ struct RecordBackupView: View {
         let selection = pending
         pending = nil
         switch selection {
-        case .picked(let url):
-            inspect(url)
         case .folder(let url):
             sheet = .shelf(.selectedFolder(url))
         case .shelf(let source, let row):
@@ -173,11 +167,36 @@ struct RecordBackupView: View {
         }
     }
 
-    private func inspect(_ url: URL) {
+    private func showFiles(asCopy: Bool) {
+        failure = nil
+        filePicker.show(in: latest?.deletingLastPathComponent() ??
+            (StorageMaintenance.directory(LocalFiles.backups) ? LocalFiles.backups : nil), asCopy: asCopy) { event in
+            switch event {
+            case .picked(let file): inspect(file)
+            case .failed(let error):
+                RecordImportTrace.mark("selection-failed", code: (error as NSError).code)
+                report(error)
+            case .cancelled: break
+            }
+        }
+    }
+
+    private func inspect(_ selection: RecordFiles.Selection) {
         perform("正在检查备份…") {
-            preview = try await Task.detached(priority: .userInitiated) {
-                try RecordFiles.load(url)
-            }.value
+            do {
+                preview = try await Task.detached(priority: .userInitiated) {
+                    try selection.verified()
+                }.value
+                RecordImportTrace.mark("preview-ready")
+            } catch {
+                RecordImportTrace.mark("read-failed", code: (error as NSError).code)
+                // A read interrupted AFTER didPick is not a user cancelling
+                // the original chooser. Show how to retry instead of silence.
+                if error is CancellationError || (error as NSError).domain == NSCocoaErrorDomain &&
+                    (error as NSError).code == NSUserCancelledError {
+                    failure = tr("文件提供者中断了读取。请重新选择，或改用另一种导入方式。")
+                } else { throw error }
+            }
         }
     }
 
@@ -197,6 +216,10 @@ struct RecordBackupView: View {
     private func report(_ error: Error) {
         switch error {
         case is CancellationError, CocoaError.userCancelled: return
+        case RecordFilePickerPresenter.Failure.unavailable:
+            failure = tr("暂时无法打开文件选择器，请稍后重试。")
+        case RecordFilePickerPresenter.Failure.noSelection:
+            failure = tr("文件提供者没有返回可读取的文件，请重新选择。")
         case RecordBackupShelf.Failure.fileChanged, RecordBackupShelf.Failure.unavailable:
             failure = tr("备份已移动或不可读，请重新选择。")
         case RecordImportReader.Failure.wrongType:

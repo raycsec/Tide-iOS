@@ -15,8 +15,8 @@ final class RecordImportControls: XCTestCase {
 
     // A real UIDocumentPicker selects a real file from the clean simulator's
     // Files-exposed Documents. The test never calls Tide's delegate or loader.
-    @MainActor private func showPicker(_ app: XCUIApplication) {
-        let button = app.buttons["records.import"]
+    @MainActor private func showPicker(_ app: XCUIApplication, buttonID: String = "records.import") {
+        let button = app.buttons[buttonID]
         XCTAssertTrue(button.waitForExistence(timeout: 10), app.debugDescription)
         if !button.isHittable { app.swipeUp() }
         button.tap()
@@ -27,8 +27,8 @@ final class RecordImportControls: XCTestCase {
         XCTAssertTrue(close.waitForExistence(timeout: 20), "No system Files picker\n" + app.debugDescription)
     }
 
-    @MainActor private func select(_ stem: String, app: XCUIApplication) {
-        showPicker(app)
+    @MainActor private func select(_ stem: String, app: XCUIApplication, buttonID: String = "records.import") {
+        showPicker(app, buttonID: buttonID)
         let predicate = NSPredicate(format: "label BEGINSWITH[c] %@ OR identifier BEGINSWITH[c] %@", stem, stem)
         let files = app.descendants(matching: .any).matching(predicate)
         let item = files.firstMatch
@@ -186,6 +186,29 @@ final class RecordImportControls: XCTestCase {
         merge.tap()
         XCTAssertTrue(result.waitForExistence(timeout: 15))
         XCTAssertTrue(hasCount("0"), "Duplicate import must not overwrite existing history")
+    }
+
+    // A different public UIKit mode: real Files, real copy URL, same
+    // verifier, and discarding this preview may not insert any records.
+    @MainActor func testCopyPickerDiscardsPreviewWithoutWriting() {
+        let app = openSettings()
+        select("TidePickerValid", app: app, buttonID: "records.importCopy")
+        let merge = app.buttons["records.merge"]
+        XCTAssertTrue(merge.waitForExistence(timeout: 15), app.debugDescription)
+        assertHistory(2, app: app)
+        app.buttons["records.discard"].tap()
+        XCTAssertFalse(merge.exists)
+        XCTAssertFalse(app.descendants(matching: .any)["records.result"].firstMatch.exists)
+        app.terminate()
+        // This group started with no app records. If choosing or discarding
+        // the COPY wrote anything, merging it now would add fewer than two.
+        let restarted = openSettings()
+        select("TidePickerValid", app: restarted, buttonID: "records.importCopy")
+        let actualMerge = restarted.buttons["records.merge"]
+        XCTAssertTrue(actualMerge.waitForExistence(timeout: 15), restarted.debugDescription)
+        actualMerge.tap()
+        XCTAssertTrue(restarted.descendants(matching: .any)["records.result"].firstMatch.waitForExistence(timeout: 15))
+        assertHistory(2, app: restarted)
     }
 
     @MainActor func testPickerCancelAndRejectInvalidFiles() {

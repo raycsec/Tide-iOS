@@ -52,6 +52,8 @@ for target in APP SHARE; do
 done
 swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift Tests/RecordImportReaderTest.swift -o build/check-record-import
 check_model build/check-record-import
+swiftc -parse-as-library -swift-version 5 App/RecordPickerOnce.swift Tests/RecordPickerOnceTest.swift -o build/check-record-handoff
+check_model build/check-record-handoff
 swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift App/RecordBackupShelf.swift Tests/RecordBackupShelfTest.swift -o build/check-record-shelf
 check_model build/check-record-shelf
 cat build/activity-result.txt

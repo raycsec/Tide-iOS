@@ -7,23 +7,49 @@ enum RecordFiles {
     // A file provider may vend a different URL during coordinated reading.
     // Retain an immutable verified copy for the preview and the subsequent
     // merge, so replacement in Files cannot change what the user approved.
-    static func load(_ url: URL) throws -> RecordArchive.Verified {
-        guard RecordImportReader.accepts(url) else { throw RecordImportReader.Failure.wrongType }
+    final class Selection: Sendable {
+        private let url: URL
         #if os(iOS)
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        var coordinationError: NSError?
-        var result: Result<RecordArchive.Verified, Error>?
-        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: .withoutChanges,
-                                                        error: &coordinationError) { source in
-            result = Result { try RecordArchive.Verified(RecordImportReader.bytes(at: source, limit: RecordArchive.limit)) }
-        }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw Failure.invalid }
-        return try result.get()
-        #else
-        return try RecordArchive.Verified(RecordImportReader.bytes(at: url, limit: RecordArchive.limit))
+        private let scoped: Bool
         #endif
+
+        init(_ url: URL) throws {
+            guard RecordImportReader.accepts(url) else { throw RecordImportReader.Failure.wrongType }
+            self.url = url
+            #if os(iOS)
+            scoped = url.startAccessingSecurityScopedResource()
+            // A local Documents URL or an imported copy may not require scope.
+            // In either case actual coordinated access must still succeed.
+            if scoped { RecordImportTrace.mark("scope-acquired") }
+            else { RecordImportTrace.mark("scope-not-issued") }
+            #endif
+        }
+        deinit {
+            #if os(iOS)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            #endif
+        }
+        func verified() throws -> RecordArchive.Verified {
+            defer { withExtendedLifetime(self) {} }
+            #if os(iOS)
+            var coordinationError: NSError?
+            var result: Result<RecordArchive.Verified, Error>?
+            NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: .withoutChanges,
+                                                            error: &coordinationError) { source in
+                RecordImportTrace.mark("provider-accessor")
+                result = Result { try RecordArchive.Verified(RecordImportReader.bytes(at: source, limit: RecordArchive.limit)) }
+            }
+            if let coordinationError { throw coordinationError }
+            guard let result else { throw Failure.invalid }
+            return try result.get()
+            #else
+            return try RecordArchive.Verified(RecordImportReader.bytes(at: url, limit: RecordArchive.limit))
+            #endif
+        }
+    }
+
+    static func load(_ url: URL) throws -> RecordArchive.Verified {
+        try Selection(url).verified()
     }
 
     // The Files view may refuse to select an item in Tide's own Documents.

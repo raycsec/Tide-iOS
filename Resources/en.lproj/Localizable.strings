@@ -902,3 +902,7 @@
 "文件夹项目过多，请直接选择备份文件。" = "This folder contains too many items. Select the backup file directly.";
 "无法打开此文件夹，请重新选择。" = "The folder could not be opened. Choose it again.";
 "备份已移动或不可读，请重新选择。" = "This backup moved or can’t be read. Select it again.";
+"以副本方式导入" = "Import a Copy";
+"文件提供者中断了读取。请重新选择，或改用另一种导入方式。" = "The file provider interrupted the read. Select the file again or try the other import method.";
+"暂时无法打开文件选择器，请稍后重试。" = "The file picker could not open. Please try again.";
+"文件提供者没有返回可读取的文件，请重新选择。" = "The file provider did not return a readable file. Select the file again.";

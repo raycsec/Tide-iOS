@@ -8,6 +8,8 @@ work="$PWD/build/record-import"
 out="$PWD/out/record-import"
 swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift Tests/RecordImportReaderTest.swift -o "$work/reader"
 "$work/reader"
+swiftc -parse-as-library -swift-version 5 App/RecordPickerOnce.swift Tests/RecordPickerOnceTest.swift -o "$work/handoff"
+"$work/handoff"
 swift Scripts/icon.swift
 command -v xcodegen >/dev/null || brew install xcodegen
 xcrun simctl list devices available --json > "$work/devices.json"
@@ -42,7 +44,7 @@ args=(-project Tide.xcodeproj -scheme Tide -configuration Debug -destination "pl
 xcodebuild "${args[@]}" build-for-testing > "$work/compile.log" 2>&1 || { grep -E 'error:|BUILD FAILED' "$work/compile.log" | head -40; exit 1; }
 # Run each export path from an independently installed app on this job's
 # private simulator. Never uninstall from a user-provided device. One build,
-# three xcresults: failure in a provider must not hide the app-local result.
+# four xcresults: failure in a provider must not hide the app-local result.
 app_bundle="$work/DD/Build/Products/Debug-iphonesimulator/Tide.app"
 status=0
 : > "$out/Test.txt"
@@ -61,6 +63,11 @@ run_group() {
     test ! -e "$container/Documents/记录备份/拾流记录.tidebackup"
     xcrun simctl privacy "$device" revoke photos app.raysec.tide
     xcodebuild "${args[@]}" "${filters[@]}" -resultBundlePath "$work/$label.xcresult" test-without-building > "$work/$label.log" 2>&1 || rc=$?
+    # Only our own static stage names/numeric codes from this disposable
+    # simulator. Do not collect general unified logs or File Provider URLs.
+    xcrun simctl spawn "$device" log show --style compact --last 10m --predicate \
+        'subsystem == "app.raysec.tide" AND category == "RecordImport"' \
+        > "$work/$label-stages.log" 2>/dev/null || true
     grep -E 'Test Case |error:|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)' "$work/$label.log" > "$out/$label.txt" || true
     cat "$out/$label.txt" | tee -a "$out/Test.txt"
     if [[ "$rc" -ne 0 ]]; then tail -75 "$work/$label.log"; status=1; fi
@@ -68,7 +75,7 @@ run_group() {
         if ! grep -E "Test Case .*RecordImportControls[. ].*${method}.*passed" "$out/$label.txt" >/dev/null; then status=1; fi
     done
     if ! grep -E "Executed ${expected} tests?, with 0 failures" "$out/$label.txt" >/dev/null; then status=1; fi
-    if [[ "$label" != Legacy ]]; then
+    if [[ "$label" == ExportFiles || "$label" == ExportShelf ]]; then
         # Re-resolve the application container after its real relaunch. Never
         # copy any IPA/user backup into the name being verified.
         container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
@@ -78,5 +85,6 @@ run_group() {
 run_group Legacy testPickerCancelAndRejectInvalidFiles testSelectValidatePreviewCancelMergeAndRepeat
 run_group ExportFiles testActualExportThenSystemFilesSelectionAndMerge
 run_group ExportShelf testActualExportThenLocalShelfCancelAndRelaunch
+run_group CopyFiles testCopyPickerDiscardsPreviewWithoutWriting
 if [[ "$status" -ne 0 ]]; then exit 1; fi
 printf 'Verified original negative/duplicate gates and both independently exported files on iOS %s.\n' "$version"
