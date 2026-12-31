@@ -9,7 +9,7 @@ settings:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     MARKETING_VERSION: "1.9.1"
-    CURRENT_PROJECT_VERSION: "72"
+    CURRENT_PROJECT_VERSION: "73"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -55,7 +55,7 @@ targets:
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: app.raysec.tide.records
             UTTypeDescription: 拾流记录备份
-            UTTypeConformsTo: [public.data]
+            UTTypeConformsTo: [public.data, public.content]
             UTTypeTagSpecification:
               public.filename-extension: [tidebackup]
         CFBundleURLTypes:

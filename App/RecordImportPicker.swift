@@ -7,13 +7,24 @@ import UIKit
 /// extension on the user's selection and the archive itself are checked
 /// after selection; a guessed/reported UTI never authenticates a backup.
 struct RecordImportPicker: UIViewControllerRepresentable {
+    enum Selection { case file, folder }
+    var selection: Selection = .file
     var suggestedDirectory: URL?
     var didPick: (URL?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(didPick) }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: false)
+        // A provider may expose the visible filename as public.item, and may
+        // vend only a read-only copy. The type filter is not a trust boundary.
+        // A folder is always opened in place; never import a copy of a tree.
+        let picker: UIDocumentPickerViewController
+        switch selection {
+        case .file:
+            picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        case .folder:
+            picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        }
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
         picker.directoryURL = suggestedDirectory

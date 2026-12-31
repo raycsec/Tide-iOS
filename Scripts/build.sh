@@ -52,6 +52,8 @@ for target in APP SHARE; do
 done
 swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift Tests/RecordImportReaderTest.swift -o build/check-record-import
 check_model build/check-record-import
+swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift App/RecordBackupShelf.swift Tests/RecordBackupShelfTest.swift -o build/check-record-shelf
+check_model build/check-record-shelf
 cat build/activity-result.txt
 swift Scripts/icon.swift
 command -v xcodegen || brew install xcodegen
@@ -88,7 +90,7 @@ for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'Pl
   assert p['CFBundleURLTypes'][0]['CFBundleURLName']==identity
   # Check the built Info.plist, not just the XcodeGen spec.
   backup=next(t for t in p.get('UTExportedTypeDeclarations',[]) if t['UTTypeIdentifier']==identity+'.records')
-  assert 'public.data' in backup['UTTypeConformsTo']
+  assert {'public.data','public.content'} <= set(backup['UTTypeConformsTo'])
   assert 'tidebackup' in backup['UTTypeTagSpecification']['public.filename-extension']
  assert p['MinimumOSVersion']=='27.3' and p['DTSDKName'].startswith('iphoneos27.3') and (target/p['CFBundleExecutable']).stat().st_size>10000
  manifest=target/'PrivacyInfo.xcprivacy'

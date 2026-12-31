@@ -22,8 +22,13 @@ enum RecordImportReader {
             return open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         }
         guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+        return try checkedBytes(owning: fd, limit: limit)
+    }
+
+    static func checkedBytes(owning fd: Int32, limit: Int) throws -> Data {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        guard limit > 0, limit < Int.max else { throw Failure.invalid }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
               info.st_size >= 0 else { throw Failure.invalid }
@@ -37,7 +42,9 @@ enum RecordImportReader {
             guard next.count <= limit - data.count else { throw Failure.tooLarge }
             data.append(next)
         }
-        guard !data.isEmpty else { throw Failure.invalid }
+        var end = stat()
+        guard fstat(fd, &end) == 0, end.st_size == info.st_size,
+              data.count == Int(end.st_size), !data.isEmpty else { throw Failure.invalid }
         return data
     }
 }

@@ -3,15 +3,25 @@ import SwiftUI
 struct RecordBackupView: View {
     private enum Sheet: Identifiable {
         case pick(URL?)
+        case pickFolder
+        case shelf(RecordShelfView.Source)
         case share(ShareFiles)
         var id: String {
             switch self {
             case .pick: return "picker"
+            case .pickFolder: return "folderPicker"
+            case .shelf: return "shelf"
             case .share(let files): return files.id.uuidString
             }
         }
     }
+    private enum Pending {
+        case picked(URL)
+        case folder(URL)
+        case shelf(RecordShelfView.Source, RecordBackupShelf.Row)
+    }
     @State private var sheet: Sheet?
+    @State private var pending: Pending?
     @State private var preview: RecordArchive.Verified?
     @State private var result: RecordArchive.Totals?
     @State private var latest: URL?
@@ -40,6 +50,7 @@ struct RecordBackupView: View {
                         Button { sheet = .share(ShareFiles(files: [latest])) } label: {
                             Label("分享备份文件", systemImage: "square.and.arrow.up")
                         }
+                        .accessibilityIdentifier("records.exportShare")
                     }
                 } header: { Text(latest == nil ? tr("本次新增") : tr("已导出")) } footer: {
                     if latest == nil { Text("可在「下载」中查看导入的下载记录。已存在的记录不会重复添加。") }
@@ -51,12 +62,23 @@ struct RecordBackupView: View {
             if preview == nil {
                 Section {
                     Button(action: exportFile) { Label("导出记录", systemImage: "square.and.arrow.up") }
+                        .accessibilityIdentifier("records.export")
+                    Button {
+                        failure = nil
+                        sheet = .shelf(.local)
+                    } label: { Label("从本机备份导入", systemImage: "internaldrive") }
+                    .accessibilityIdentifier("records.localBrowse")
                     Button {
                         failure = nil
                         sheet = .pick(latest?.deletingLastPathComponent() ??
                             (StorageMaintenance.directory(LocalFiles.backups) ? LocalFiles.backups : nil))
                     } label: { Label("从文件导入", systemImage: "square.and.arrow.down") }
                     .accessibilityIdentifier("records.import")
+                    Button {
+                        failure = nil
+                        sheet = .pickFolder
+                    } label: { Label("选择备份所在文件夹", systemImage: "folder") }
+                    .accessibilityIdentifier("records.pickFolder")
                 } header: { Text("历史、收藏与下载记录") } footer: {
                     Text("包含标题、来源链接、时间和下载状态。不会备份媒体文件、缩略图、离线详情、登录数据或续传分片。备份未加密，请妥善保管。")
                 }
@@ -71,15 +93,52 @@ struct RecordBackupView: View {
         .disabled(progress != nil)
         .navigationTitle("记录备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $sheet) { route in
+        .sheet(item: $sheet, onDismiss: finishSelection) { route in
             switch route {
             case .share(let selection): SystemShare(selection: selection)
             case .pick(let directory):
                 RecordImportPicker(suggestedDirectory: directory) { selection in
+                    pending = selection.map(Pending.picked)
                     sheet = nil
-                    if let selection { inspect(selection) }
+                }
+            case .pickFolder:
+                RecordImportPicker(selection: .folder, suggestedDirectory: nil) { selection in
+                    pending = selection.map(Pending.folder)
+                    sheet = nil
+                }
+            case .shelf(let source):
+                RecordShelfView(source: source) { row in
+                    pending = .shelf(source, row)
+                    sheet = nil
                 }
             }
+        }
+    }
+
+    // Finish only after UIKit has dismissed its picker. In particular, don't
+    // present a second sheet (folder contents) over a disappearing first one.
+    private func finishSelection() {
+        let selection = pending
+        pending = nil
+        switch selection {
+        case .picked(let url):
+            inspect(url)
+        case .folder(let url):
+            sheet = .shelf(.selectedFolder(url))
+        case .shelf(let source, let row):
+            perform("正在检查备份…") {
+                preview = try await Task.detached(priority: .userInitiated) {
+                    try source.access {
+                        switch source {
+                        case .local:
+                            return try RecordFiles.loadLocal(row)
+                        case .selectedFolder(let directory):
+                            return try RecordFiles.load(directory.appendingPathComponent(row.name, isDirectory: false))
+                        }
+                    }
+                }.value
+            }
+        case nil: break
         }
     }
 
@@ -138,6 +197,8 @@ struct RecordBackupView: View {
     private func report(_ error: Error) {
         switch error {
         case is CancellationError, CocoaError.userCancelled: return
+        case RecordBackupShelf.Failure.fileChanged, RecordBackupShelf.Failure.unavailable:
+            failure = tr("备份已移动或不可读，请重新选择。")
         case RecordImportReader.Failure.wrongType:
             failure = tr("请选择 .tidebackup 记录备份文件。")
         case RecordImportReader.Failure.invalid, RecordArchive.Failure.invalid, is DecodingError:

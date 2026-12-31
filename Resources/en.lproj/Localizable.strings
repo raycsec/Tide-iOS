@@ -895,3 +895,10 @@
 "只删除历史记录，保留下载和相册文件。" = "Only remove this history entry. Keep downloads and Photos originals.";
 
 "请选择 .tidebackup 记录备份文件。" = "Choose a .tidebackup record backup file.";
+"从本机备份导入" = "Import a local Tide backup";
+"选择备份所在文件夹" = "Choose the backup’s folder";
+"此文件夹中没有记录备份。" = "No record backups in this folder.";
+"选择记录备份" = "Choose a record backup";
+"文件夹项目过多，请直接选择备份文件。" = "This folder contains too many items. Select the backup file directly.";
+"无法打开此文件夹，请重新选择。" = "The folder could not be opened. Choose it again.";
+"备份已移动或不可读，请重新选择。" = "This backup moved or can’t be read. Select it again.";

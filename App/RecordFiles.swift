@@ -26,6 +26,18 @@ enum RecordFiles {
         #endif
     }
 
+    // The Files view may refuse to select an item in Tide's own Documents.
+    // Open only the selected immediate child through a pinned directory; the
+    // same archive verifier and immutable preview remain mandatory.
+    static func loadLocal(_ row: RecordBackupShelf.Row) throws -> RecordArchive.Verified {
+        guard LocalFiles.accessible(LocalFiles.backups) else { throw RecordBackupShelf.Failure.unavailable }
+        // No picker, NSFileProvider, or security-scoped handle is needed for
+        // our own container. A rename cannot redirect the pinned descriptor.
+        let data = try RecordBackupShelf.localBytes(named: row.name, in: LocalFiles.backups,
+                                                   limit: RecordArchive.limit)
+        return try RecordArchive.Verified(data)
+    }
+
     private static func read(_ url: URL) throws -> RecordArchive.Verified {
         guard let stamp = StorageMaintenance.Stamp(url), stamp.bytes > 0 else { throw Failure.invalid }
         guard stamp.bytes <= RecordArchive.limit else { throw Failure.tooLarge }

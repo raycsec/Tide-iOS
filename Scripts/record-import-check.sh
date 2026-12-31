@@ -38,21 +38,45 @@ trap 'xcrun simctl shutdown "$device" >/dev/null 2>&1 || true; xcrun simctl dele
 xcrun simctl boot "$device"
 xcrun simctl bootstatus "$device" -b
 args=(-project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$device"
-      -derivedDataPath "$work/DD" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -parallel-testing-enabled NO
-      -only-testing:TideViewerTests/RecordImportControls)
+      -derivedDataPath "$work/DD" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -parallel-testing-enabled NO)
 xcodebuild "${args[@]}" build-for-testing > "$work/compile.log" 2>&1 || { grep -E 'error:|BUILD FAILED' "$work/compile.log" | head -40; exit 1; }
-xcrun simctl install "$device" "$work/DD/Build/Products/Debug-iphonesimulator/Tide.app"
-container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
-mkdir -p "$container/Documents"
-python3 -B Tests/RecordImport/make_fixtures.py "$container/Documents"
-xcrun simctl privacy "$device" revoke photos app.raysec.tide
-rc=0
-xcodebuild "${args[@]}" -resultBundlePath "$work/Result.xcresult" test-without-building > "$work/test.log" 2>&1 || rc=$?
-grep -E 'Test Case |error:|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)' "$work/test.log" | tee "$out/Test.txt" || true
-if [[ "$rc" -ne 0 ]]; then tail -75 "$work/test.log"; exit "$rc"; fi
-# Passing the runner alone (e.g. no tests found) isn't passing the importer.
-for method in testPickerCancelAndRejectInvalidFiles testSelectValidatePreviewCancelMergeAndRepeat; do
-    grep -E "Test Case .*RecordImportControls[. ].*${method}.*passed" "$out/Test.txt" >/dev/null
-done
-grep -F 'Executed 2 tests, with 0 failures' "$out/Test.txt" >/dev/null
-printf 'Verified real document picker preview, explicit import, duplicate handling, cancel/reopen and invalid files on %s.\n' "$version"
+# Run each export path from an independently installed app on this job's
+# private simulator. Never uninstall from a user-provided device. One build,
+# three xcresults: failure in a provider must not hide the app-local result.
+app_bundle="$work/DD/Build/Products/Debug-iphonesimulator/Tide.app"
+status=0
+: > "$out/Test.txt"
+run_group() {
+    local label="$1"
+    shift
+    local container rc=0 method expected="$#" filters=()
+    for method in "$@"; do filters+=("-only-testing:TideViewerTests/RecordImportControls/$method"); done
+    if [[ "$label" != Legacy ]]; then
+        xcrun simctl uninstall "$device" app.raysec.tide
+    fi
+    xcrun simctl install "$device" "$app_bundle"
+    container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
+    mkdir -p "$container/Documents"
+    python3 -B Tests/RecordImport/make_fixtures.py "$container/Documents"
+    test ! -e "$container/Documents/记录备份/拾流记录.tidebackup"
+    xcrun simctl privacy "$device" revoke photos app.raysec.tide
+    xcodebuild "${args[@]}" "${filters[@]}" -resultBundlePath "$work/$label.xcresult" test-without-building > "$work/$label.log" 2>&1 || rc=$?
+    grep -E 'Test Case |error:|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)' "$work/$label.log" > "$out/$label.txt" || true
+    cat "$out/$label.txt" | tee -a "$out/Test.txt"
+    if [[ "$rc" -ne 0 ]]; then tail -75 "$work/$label.log"; status=1; fi
+    for method in "$@"; do
+        if ! grep -E "Test Case .*RecordImportControls[. ].*${method}.*passed" "$out/$label.txt" >/dev/null; then status=1; fi
+    done
+    if ! grep -E "Executed ${expected} tests?, with 0 failures" "$out/$label.txt" >/dev/null; then status=1; fi
+    if [[ "$label" != Legacy ]]; then
+        # Re-resolve the application container after its real relaunch. Never
+        # copy any IPA/user backup into the name being verified.
+        container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
+        if ! python3 -B Scripts/record-import-verify.py "$container/Documents/记录备份/拾流记录.tidebackup" "$out/$label-export.json"; then status=1; fi
+    fi
+}
+run_group Legacy testPickerCancelAndRejectInvalidFiles testSelectValidatePreviewCancelMergeAndRepeat
+run_group ExportFiles testActualExportThenSystemFilesSelectionAndMerge
+run_group ExportShelf testActualExportThenLocalShelfCancelAndRelaunch
+if [[ "$status" -ne 0 ]]; then exit 1; fi
+printf 'Verified original negative/duplicate gates and both independently exported files on iOS %s.\n' "$version"
