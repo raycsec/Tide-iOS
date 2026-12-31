@@ -1,5 +1,12 @@
 # 拾流 · Tide
 
+## 下载测试版
+
+**1.9.1 Beta 72（构建 72，预发布）**：[下载未签名 IPA](https://github.com/raycsec/Tide-iOS/releases/download/v1.9.1-beta.72/Tide-1.9.1-72-Unsigned.ipa) · [发布说明及 SHA256SUMS](https://github.com/raycsec/Tide-iOS/releases/tag/v1.9.1-beta.72) · [对应源码 `95ca8cc`](https://github.com/raycsec/Tide-iOS/tree/95ca8ccd456f78956010853f21bd051bb868937f)。
+
+- 未签名 IPA：9,331,948 字节；SHA-256：`d204c4af71adea070780eaf7744b7d76a133259b39f7fa69d8dd09e4269139ca`。需要用匹配的开发证书和描述文件签名后，才能在获授权设备上安装。
+- [设备构建与发布检查](https://github.com/raycsec/Tide-iOS/actions/runs/52812787491)和[文件选择器导入回归](https://github.com/raycsec/Tide-iOS/actions/runs/52809927973)已通过。导入回归使用模拟器测试备份，不代表已验证用户的真机、iCloud 文件或签名安装。
+
 iPhone 与 iPad 原生下载工具。SwiftUI 和 Liquid Glass 界面，使用 iOS 27.3 SDK 编译，支持 iOS 和 iPadOS 27.3 或更新系统。解析、选择、媒体合并和相册写入均在本机执行，无解析服务器。
 
 ## 1.9.1 Beta 72 · 记录备份导入
