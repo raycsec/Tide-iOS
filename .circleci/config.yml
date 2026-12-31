@@ -1,0 +1,125 @@
+# A push, including project setup, must not allocate a Mac. From the dedicated
+# CI branch, manually select tide_import_once=true only after checking Free credits.
+version: 2.1
+parameters:
+  tide_import_once:
+    type: boolean
+    default: false
+  expected_config_commit:
+    type: string
+    default: ""
+workflows:
+  accept-tide-73:
+    when:
+      and:
+        - << pipeline.parameters.tide_import_once >>
+        - equal: [ci/tide73-circleci-once, << pipeline.git.branch >>]
+    jobs: [import-ui]
+jobs:
+  import-ui:
+    macos:
+      xcode: "27.3"
+    resource_class: m4pro.medium
+    parallelism: 1
+    working_directory: ~/tide-ui
+    environment:
+      CONFIG_SHA: << pipeline.config.sha >>
+      CHECKOUT_SHA: << pipeline.git.revision >>
+      EXPECTED_SHA: << pipeline.parameters.expected_config_commit >>
+      TIDE_SOURCE: 2df5acb96a0cb28d2d2e42666cac6c42113cf0b4
+      TIDE_TREE: 7731a76d1e581e4e93eaf4198d0a91f17ef4e826
+      DEVELOPER_DIR: /Applications/Xcode-27.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - run:
+          name: Fetch only the public candidate and run its unmodified acceptance suite
+          no_output_timeout: 40m
+          command: |
+            set -euo pipefail
+            [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test "$CHECKOUT_SHA" = "$EXPECTED_SHA"
+            test "$CONFIG_SHA" = "$EXPECTED_SHA"
+            mkdir -p evidence
+            # One absolute 38-minute budget for fetch, tool setup, build and test;
+            # no no-output timer is relied on for bounding active test time.
+            python3 -c '
+            import os, signal, subprocess as sp, sys, time
+            from pathlib import Path
+            cutoff = time.monotonic() + 38 * 60
+            source, tree = os.environ["TIDE_SOURCE"], os.environ["TIDE_TREE"]
+            root = Path.cwd()
+            src = root / "candidate"
+            env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+                       GIT_CONFIG_GLOBAL="/dev/null", GIT_ASKPASS="/usr/bin/false")
+            def run(args, cwd=root, capture=False):
+                p = sp.Popen(args, cwd=cwd, env=env, start_new_session=True,
+                             stdout=sp.PIPE if capture else None, text=True)
+                try:
+                    out, _ = p.communicate(timeout=max(0, cutoff-time.monotonic()))
+                except sp.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                    sys.exit("Timed out: 38-minute hard test budget")
+                if p.returncode: sys.exit(p.returncode if p.returncode > 0 else 1)
+                return out.strip() if capture else None
+            def require(check, message):
+                if not check: sys.exit(message)
+            require(sys.platform == "darwin", "Not macOS")
+            require(Path(env["DEVELOPER_DIR"]).is_dir(), "Missing expected CircleCI Xcode path")
+            version = run(["xcodebuild","-version"], capture=True)
+            require(version.splitlines() == ["Xcode 27.3","Build version 27C47"], version)
+            run(["git","init","--quiet",str(src)])
+            run(["git","-c","credential.helper=","fetch","--depth=2","--no-tags",
+                 "https://github.com/raycsec/Tide-iOS.git",env["CHECKOUT_SHA"]], src)
+            require(run(["git","rev-parse","FETCH_HEAD^1"],src,True) == source,"Wrong first parent")
+            require(run(["git","rev-parse","FETCH_HEAD^2"],src,True) == "982a2bb578a2b3ecae19a92fac24655d19471aa5","Wrong CI lineage")
+            require(run(["git","diff","--no-renames","--name-only","FETCH_HEAD^1","FETCH_HEAD"],src,True)
+                    == ".circleci/config.yml","CI-only diff expected")
+            run(["git","checkout","--quiet","--detach",source], src)
+            require(run(["git","rev-parse","HEAD"],src,True) == source, "Wrong source")
+            require(run(["git","rev-parse","HEAD^{tree}"],src,True) == tree, "Wrong tree")
+            require(not run(["git","status","--porcelain"],src,True), "Dirty checkout")
+            provenance = "\n".join([source, tree, env["CONFIG_SHA"], env["CHECKOUT_SHA"], env["DEVELOPER_DIR"], version,
+                run(["xcrun","--find","xcodebuild"],capture=True),
+                run(["xcrun","simctl","list","runtimes","available"],capture=True)])
+            print(provenance, flush=True)
+            (root/"evidence"/"provenance.txt").write_text(provenance+"\n")
+            import json, re
+            devices=json.loads(run(["xcrun","simctl","list","devices","available","--json"],capture=True))["devices"]
+            versions=[tuple(map(int,m.groups())) for k,v in devices.items()
+                      if (m:=re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-(\d+)-(\d+)(?:-\d+)?",k))
+                      and any(d.get("deviceTypeIdentifier","").startswith("com.apple.CoreSimulator.SimDeviceType.iPhone-")
+                              and "Duo" not in d["deviceTypeIdentifier"] for d in v)]
+            require(bool(versions) and max(versions) in [(27,2),(27,3)], "No approved simulator selected by suite")
+            run(["bash","Scripts/record-import-check.sh"],src)
+            ' 2>&1 | tee evidence/run.log
+      - run:
+          name: Preserve simulator-only evidence, including on failure
+          when: always
+          no_output_timeout: 4m
+          command: |
+            set -euo pipefail
+            mkdir -p evidence
+            shopt -s nullglob
+            for log in candidate/build/record-import/{*.log,devices.json} candidate/out/record-import/{*.txt,*-export.json}; do
+              if [[ -f "$log" ]]; then cp "$log" evidence/; fi
+            done
+            python3 -c '
+            from pathlib import Path
+            import subprocess as sp, time
+            cutoff=time.monotonic()+180
+            for result in sorted(Path("candidate/build/record-import").glob("*.xcresult")):
+                sp.run(["/usr/bin/ditto","-c","-k","--keepParent",str(result),
+                        str(Path("evidence")/(result.name+".zip"))],check=True,
+                       timeout=max(0,cutoff-time.monotonic()))
+            '
+      - store_artifacts:
+          path: evidence
+          destination: tide-73-import
+      - run:
+          name: Fail closed if an expected evidence file is missing
+          command: |
+            set -euo pipefail
+            for file in provenance.txt Legacy.xcresult.zip ExportFiles.xcresult.zip ExportShelf.xcresult.zip CopyFiles.xcresult.zip ExportFiles-export.json ExportShelf-export.json; do
+              test -s "evidence/$file"
+            done
