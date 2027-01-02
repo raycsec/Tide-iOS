@@ -1,7 +1,7 @@
-name: Tide exact iOS 27.3 Files acceptance (XCResult destination)
+name: Tide exact iOS 27.3 Files acceptance (literal destination ID)
 on:
   push:
-    branches: [verify/tide74-ios273-xcresult]
+    branches: [verify/tide74-ios273-raw-destination]
 permissions:
   contents: read
 concurrency:
@@ -24,7 +24,7 @@ jobs:
       - name: Confirm immutable source, host-independent admission tests and fixture SDK
         timeout-minutes: 8
         run: |
-          test "$(git rev-parse HEAD^)" = 97b5f3a4bb932d95bec2db537659d6eb670d844c
+          test "$(git rev-parse HEAD^)" = 1349f40e1cb7b1b7cd34a6d6f0991bd35a50126c
           test "$RUNNER_ARCH" = ARM64
           python3 -B -m unittest discover -s Tests/RecordImport -p 'test_*runtime*.py'
           bash Scripts/record-import-check.sh fixture-typecheck

@@ -63,6 +63,14 @@ def write_record(path, value, *, exclusive=False):
         out.write("\n")
 
 
+def canonical_id(raw):
+    # Use UUID equality for evidence, never serialize this value into tool argv.
+    require(isinstance(raw, str) and re.fullmatch(
+        r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", raw),
+        "Expected one canonical-form UUID from CoreSimulator")
+    return str(UUID(raw))
+
+
 def create_device(root, group, *, call=simctl):
     require(group in GROUPS, "Unknown group")
     ctx = context()
@@ -70,21 +78,24 @@ def create_device(root, group, *, call=simctl):
     path = root / (group + "-created.json")
     require(not path.exists(), "This group already has a created device")
     name = f"TideImport-{ctx['runID']}-{ctx['attempt']}-{group}"
-    uid = str(UUID(call(["create", name, PHONE, runtime], timeout=90, stage="create")))
+    raw = call(["create", name, PHONE, runtime], timeout=90, stage="create")
+    uid = canonical_id(raw)
     write_record(path, {**ctx, "group": group, "simulatorUDID": uid, "name": name,
-                        "requestedType": PHONE, "requestedRuntime": runtime}, exclusive=True)
-    return uid
+                        "requestedType": PHONE, "requestedRuntime": runtime, "commandUDID": raw}, exclusive=True)
+    return raw
 
 
 def created_device(root, group, device):
     require(group in GROUPS, "Unknown group")
     ctx = context()
     registration = admitted(root, ctx)
-    uid = str(UUID(device))
+    uid = canonical_id(device)
     created = json.loads((root / (group + "-created.json")).read_text())
+    raw = created.get("commandUDID")
+    require(canonical_id(raw) == uid, "Original simulator destination differs from created identity")
     require(created == {**ctx, "group": group, "simulatorUDID": uid,
                         "name": f"TideImport-{ctx['runID']}-{ctx['attempt']}-{group}",
-                        "requestedType": PHONE, "requestedRuntime": registration["identifier"]},
+                        "requestedType": PHONE, "requestedRuntime": registration["identifier"], "commandUDID": raw},
             "Creation identity, run or destination mismatch")
     return created
 
@@ -98,6 +109,7 @@ def boot_record(created):
 def prove_boot(root, group, device, *, call=simctl):
     created = created_device(root, group, device)
     uid = created["simulatorUDID"]
+    require(device == created["commandUDID"], "Simulator destination spelling changed after creation")
     receipt_file = root / (group + "-boot.json")
     progress_file = root / (group + "-boot-stage.json")
     require(not receipt_file.exists() and not progress_file.exists(), "Previous launch for this group")
@@ -105,7 +117,7 @@ def prove_boot(root, group, device, *, call=simctl):
                 "bootstatusCompleted": False, "destinationVerification": "pending-xcresult"}
     write_record(progress_file, progress, exclusive=True)
     try:
-        call(["bootstatus", uid, "-b"], timeout=240, stage="bootstatus", stream=True)
+        call(["bootstatus", device, "-b"], timeout=240, stage="bootstatus", stream=True)
         progress.update(stage="bootstatus-complete", bootstatusCompleted=True)
         receipt = boot_record(created)
         write_record(receipt_file, receipt, exclusive=True)

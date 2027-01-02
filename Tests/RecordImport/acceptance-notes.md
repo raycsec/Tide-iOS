@@ -211,3 +211,32 @@ pass** this candidate's gate. The Linux inspection of stored metadata is not
 a substitute for Apple's result reader: acceptance uses only the real
 `xcresulttool` on the Mac. Native execution of this new candidate is pending;
 do not publish based on portable tests, old results, boot, or registration.
+
+### Literal simulator ID at the tool boundary (after 53275367245)
+
+The [preceding run](https://github.com/raycsec/Tide-iOS/actions/runs/53275367245)
+completed registration and boot. The actual compiler invocation in artifact
+18457465343 requested `platform=iOS Simulator,id=3a40b40e-8c56-41ff-b93a-225a381786a7`.
+Xcode exited 70 after 193.527 s, *not* the 1,440 s operation timeout.
+Its own **compatible** destinations contained exactly the same logical UUID,
+spelled `3A40B40E-8C56-41FF-B93A-225A381786A7`, iOS 27.3, arm64, with
+the exact created group's name. The simulator also printed that spelling at
+boot; scoped shutdown/delete both succeeded. No product method ran. This
+does not prove casing is the only possible host issue.
+
+The [older 27.2 run](https://github.com/raycsec/Tide-iOS/actions/runs/53263085535)
+passed `simctl create` output straight to Xcode. In its actual retained
+ExternalFiles, ExportShelf and OriginalFiles XCResults (artifact 18452054194),
+the command-line destination selectors are uppercase UUIDs, including
+`9B7AA816-FD56-492B-85B6-37A0C726104F` for the successful ExportShelf case.
+The 27.3 proof helper instead serialized `str(UUID(output))` into the shell,
+which changed that tool-facing string to lowercase. [Apple's TN2339](https://developer.apple.com/library/archive/technotes/tn2339/_index.html)
+documents selection by identifier; it does not promise case-insensitive
+matching. Preserve the validated, hyphenated UUID string from the tool
+unchanged for all destination arguments (do not force uppercase either).
+Keep a separate normalized UUID for exact identity comparison against the
+actual XCResult. Test the real Bash destination-builder and captured argv
+with upper-, lower- and mixed-case synthetic tool outputs. No alternate
+device, query, retry, timing change, change to products, or relaxed checks.
+Only a subsequent successful native invocation can establish this repaired
+destination selection on the actual 27.3 host.

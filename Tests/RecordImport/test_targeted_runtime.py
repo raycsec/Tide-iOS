@@ -41,7 +41,7 @@ if a == ['xcresulttool','get','test-results','summary','--path','build/record-im
 if os.getenv('SIMCTL_CHILD_SIMULATOR_UDID') or os.getenv('SIMULATOR_RUNTIME_BUILD_VERSION'):sys.exit(2)
 if a == ['simctl','create','TideImport-42-1-ExternalFiles','com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro',
          'com.apple.CoreSimulator.SimRuntime.iOS-27-3']:print(d['created']);sys.exit(0)
-if a == ['simctl','bootstatus',d['created'].lower(),'-b']:
+if len(a)==4 and a[:2]==['simctl','bootstatus'] and a[2].lower()==d['created'].lower() and a[3]=='-b':
     if d.get('bootDelay'):time.sleep(d['bootDelay'])
     sys.exit(d.get('bootExit',0))
 sys.exit(99)
@@ -61,8 +61,8 @@ sys.exit(99)
         if ok:self.assertEqual(r.returncode,0,r.stderr)
         else:self.assertNotEqual(r.returncode,0)
         return r
-    def create(self): self.assertEqual(self.cmd('create',self.group).stdout.strip(),self.uid)
-    def launch(self): self.create();self.cmd('boot',self.group,self.uid)
+    def create(self): self.assertEqual(self.cmd('create',self.group).stdout.strip(),self.uid.upper())
+    def launch(self): self.create();self.cmd('boot',self.group,self.uid.upper())
     def receipt(self,suffix): return self.out/(self.group+suffix+'.json')
     def trace(self):return [json.loads(s) for s in (self.work/'trace').read_text().splitlines()]
     def result(self,ok=True):self.cmd('result',self.group,self.group,ok=ok)
@@ -72,7 +72,7 @@ sys.exit(99)
         self.assertEqual(r['destinationVerification'],'pending-xcresult')
         self.assertNotIn('osBuild',r);self.assertFalse(self.receipt('-proof').exists())
         self.assertEqual([x[1] for x in self.trace()],['create','bootstatus'])
-        self.assertEqual(self.trace()[1],['simctl','bootstatus',self.uid,'-b'])
+        self.assertEqual(self.trace()[1],['simctl','bootstatus',self.uid.upper(),'-b'])
         self.cmd('aggregate',ok=False)
 
     def test_actual_result_command_and_accepted_exact_schema(self):
@@ -117,14 +117,14 @@ sys.exit(99)
         self.assertFalse(self.receipt('-proof').exists())
 
     def test_failed_boot_never_admits_result(self):
-        self.create();self.outputs(bootExit=9);self.cmd('boot',self.group,self.uid,ok=False)
+        self.create();self.outputs(bootExit=9);self.cmd('boot',self.group,self.uid.upper(),ok=False)
         self.assertFalse(self.receipt('-boot').exists());self.result(ok=False)
         self.assertFalse(self.receipt('-proof').exists())
 
     def test_wrong_created_or_duplicate_device(self):
         self.create();self.cmd('create',self.group,ok=False);self.cmd('boot',self.group,str(uuid4()),ok=False)
         self.assertEqual(len(self.trace()),1)
-        self.cmd('boot',self.group,self.uid);self.cmd('boot',self.group,self.uid,ok=False)
+        self.cmd('boot',self.group,self.uid.upper());self.cmd('boot',self.group,self.uid.upper(),ok=False)
         self.assertEqual(len(self.trace()),2)
 
     def test_stale_or_unobserved_registration(self):
@@ -137,7 +137,7 @@ sys.exit(99)
         self.create();self.outputs(bootDelay=5)
         def short(args,*,timeout,stage,stream=False):
             return p.simctl(args,timeout=.2,stage=stage,stream=stream)
-        with self.assertRaisesRegex(ValueError,'timed out'):p.prove_boot(self.out,self.group,self.uid,call=short)
+        with self.assertRaisesRegex(ValueError,'timed out'):p.prove_boot(self.out,self.group,self.uid.upper(),call=short)
         self.assertFalse(self.receipt('-boot').exists());self.assertEqual(len(self.trace()),2)
 
     def test_stale_or_forged_partial_aggregate_rejected(self):
@@ -164,7 +164,7 @@ sys.exit(99)
         # Apple XCResult in CI. The real verifier calls Apple's tool directly.
         for group in p.GROUPS:
             uid=str(uuid4());created={**p.context(),'group':group,'simulatorUDID':uid,
-                'name':f'TideImport-42-1-{group}','requestedType':p.PHONE,'requestedRuntime':p.RUNTIME}
+                'name':f'TideImport-42-1-{group}','requestedType':p.PHONE,'requestedRuntime':p.RUNTIME,'commandUDID':uid.upper()}
             for suffix,rec in [('-created',created),('-boot',p.boot_record(created))]:
                 (self.out/(group+suffix+'.json')).write_text(json.dumps(rec))
             for label,n in (p.GROUPS|p.SETUP).items():
@@ -179,3 +179,48 @@ sys.exit(99)
         f=self.out/'DocumentOpen-Publish-proof.json';swapped=json.loads(f.read_text())
         swapped['simulatorUDID']=uid;f.write_text(json.dumps(swapped));self.cmd('aggregate',ok=False)
         self.assertFalse((self.out/'exact-acceptance.json').exists())
+
+    def test_literal_destination_through_actual_shell_to_xcodebuild_argv(self):
+        # Exercise the actual production Bash function, not a Python recreation
+        # of -destination. The subprocess fixture records argv; no Mac test is implied.
+        src=(ROOT/'Scripts/record-import-check.sh').read_text()
+        fn=src[src.index('new_device() {'):src.index('\nclean_device() {')]
+        scripts=self.work/'Scripts';scripts.mkdir();(scripts/SCRIPT.name).symlink_to(SCRIPT)
+        tool=self.work/'xcodebuild'
+        tool.write_text('#!'+sys.executable+'\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+        tool.chmod(0o700)
+        raw='3A40B40E-8C56-41FF-B93A-225A381786A7'  # public disposable run 53275367245
+        for spelling in (raw,raw.lower(),raw[:8].lower()+raw[8:]):
+            with self.subTest(spelling=spelling):
+                (self.work/'args.json').write_text(json.dumps({'created':spelling}))
+                r=subprocess.run(['bash','-eu','-o','pipefail','-c',fn+'''
+exact=1; work="$PWD/build"; device=""
+new_device ExternalFiles
+xcodebuild "${args[@]}" build-for-testing
+'''],cwd=self.work,text=True,capture_output=True,timeout=8)
+                self.assertEqual(r.returncode,0,r.stderr)
+                argv=json.loads(r.stdout.splitlines()[-1])
+                self.assertEqual(argv[argv.index('-destination')+1],f'platform=iOS Simulator,id={spelling}')
+                self.assertEqual(self.trace()[-1],['simctl','bootstatus',spelling,'-b'])
+                rec=json.loads(self.receipt('-boot').read_text())
+                self.assertEqual((rec['commandUDID'],rec['simulatorUDID']),(spelling,raw.lower()))
+                for suffix in ('-created','-boot','-boot-stage'):self.receipt(suffix).unlink()
+
+    def test_spelling_rewritten_in_transit_rejected(self):
+        self.create()
+        self.cmd('boot',self.group,self.uid.lower(),ok=False)
+        self.assertEqual(len(self.trace()),1)
+        self.assertFalse(self.receipt('-boot').exists())
+
+    def test_reject_nonliteral_uuid_spellings_including_parseable_aliases(self):
+        for raw in (self.uid.replace('-',''),'{'+self.uid+'}','urn:uuid:'+self.uid,'booted',self.uid+' extra',
+                    self.uid+'\n'+self.uid):
+            (self.work/'args.json').write_text(json.dumps({'created':raw}))
+            self.cmd('create',self.group,ok=False)
+            self.assertFalse(self.receipt('-created').exists())
+
+    def test_raw_receipt_mismatch_never_binds_native_result(self):
+        self.launch()
+        c=json.loads(self.receipt('-created').read_text());c['commandUDID']=str(uuid4()).upper()
+        self.receipt('-created').write_text(json.dumps(c));self.result(ok=False)
+        self.assertFalse(self.receipt('-proof').exists())
