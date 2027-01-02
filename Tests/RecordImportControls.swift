@@ -188,11 +188,11 @@ final class RecordImportControls: XCTestCase {
         XCTAssertTrue(hasCount("0"), "Duplicate import must not overwrite existing history")
     }
 
-    // A different public UIKit mode: real Files, real copy URL, same
+    // A different public UIKit mode: real Files, real open-in-place URL, same
     // verifier, and discarding this preview may not insert any records.
-    @MainActor func testCopyPickerDiscardsPreviewWithoutWriting() {
+    @MainActor func testOriginalPickerDiscardsPreviewWithoutWriting() {
         let app = openSettings()
-        select("TidePickerValid", app: app, buttonID: "records.importCopy")
+        select("TidePickerValid", app: app, buttonID: "records.importOriginal")
         let merge = app.buttons["records.merge"]
         XCTAssertTrue(merge.waitForExistence(timeout: 15), app.debugDescription)
         assertHistory(2, app: app)
@@ -201,14 +201,65 @@ final class RecordImportControls: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["records.result"].firstMatch.exists)
         app.terminate()
         // This group started with no app records. If choosing or discarding
-        // the COPY wrote anything, merging it now would add fewer than two.
+        // the ORIGINAL wrote anything, merging it now would add fewer than two.
         let restarted = openSettings()
-        select("TidePickerValid", app: restarted, buttonID: "records.importCopy")
+        select("TidePickerValid", app: restarted, buttonID: "records.importOriginal")
         let actualMerge = restarted.buttons["records.merge"]
         XCTAssertTrue(actualMerge.waitForExistence(timeout: 15), restarted.debugDescription)
         actualMerge.tap()
         XCTAssertTrue(restarted.descendants(matching: .any)["records.result"].firstMatch.waitForExistence(timeout: 15))
         assertHistory(2, app: restarted)
+    }
+
+    // The two files exist ONLY in a second app's Files-exposed Documents.
+    // No delegate injection, delivered URL, app-local shelf or symlink.
+    @MainActor func testCrossContainerCopyAndOpenInPlace() {
+        let app = openSettings()
+        let sourceName = "Tide Import Source"
+        for (button, stem) in [("records.import", "TideExternalCopy"),
+                               ("records.importOriginal", "TideExternalOriginal")] {
+            showPicker(app, buttonID: button)
+            func node(_ labels: [String]) -> XCUIElement? {
+                let group = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", labels))
+                return group.allElementsBoundByIndex.first { $0.exists && $0.isEnabled && $0.isHittable }
+            }
+            func file() -> XCUIElement? {
+                let match = NSPredicate(format: "label BEGINSWITH[c] %@", stem)
+                for group in [app.cells.matching(match), app.icons.matching(match), app.buttons.matching(match)] {
+                    if let hit = group.allElementsBoundByIndex.first(where: { $0.exists && $0.isEnabled && $0.isHittable }) { return hit }
+                }
+                return node([stem + ".tidebackup", stem])
+            }
+            // Providers can restore Recents, a folder, or the previous location.
+            for _ in 0..<8 {
+                if file() != nil { break }
+                if let source = node([sourceName]) { source.tap(); continue }
+                if let local = node(["On My iPhone", "我的 iPhone", "在我的 iPhone 上", "我的 iPhone 上"]) { local.tap(); continue }
+                let back = app.navigationBars.buttons.matching(NSPredicate(format: "identifier == 'BackButton' OR label IN %@",
+                    ["Back", "返回", "Browse", "浏览", "瀏覽", "Locations", "位置", "拾流", "Tide"])).firstMatch
+                if back.exists && back.isHittable { back.tap(); continue }
+                if let browse = node(["Browse", "浏览", "瀏覽"]) { browse.tap(); continue }
+                break
+            }
+            guard let hit = file() else {
+                XCTFail("External fixture was not selectable in system Files: " + app.debugDescription)
+                return
+            }
+            hit.tap()
+            let confirm = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "開啟"])).firstMatch
+            if confirm.waitForExistence(timeout: 2), confirm.isHittable { confirm.tap() }
+            let merge = app.buttons["records.merge"]
+            XCTAssertTrue(merge.waitForExistence(timeout: 20), app.debugDescription)
+            assertHistory(2, app: app)
+            if button == "records.import" {
+                app.buttons["records.discard"].tap()
+                XCTAssertFalse(merge.exists)
+            } else {
+                merge.tap()
+                XCTAssertTrue(app.descendants(matching: .any)["records.result"].firstMatch.waitForExistence(timeout: 15))
+                assertHistory(2, app: app)
+            }
+        }
     }
 
     @MainActor func testPickerCancelAndRejectInvalidFiles() {

@@ -906,3 +906,6 @@
 "文件提供者中断了读取。请重新选择，或改用另一种导入方式。" = "The file provider interrupted the read. Select the file again or try the other import method.";
 "暂时无法打开文件选择器，请稍后重试。" = "The file picker could not open. Please try again.";
 "文件提供者没有返回可读取的文件，请重新选择。" = "The file provider did not return a readable file. Select the file again.";
+
+"只读打开原件" = "Open Original Read-Only";
+"尚未收到所选文件。如果刚返回且没有预览，可改用另一种打开方式。" = "No file has been returned. If you just left Files without a preview, try the other open method.";

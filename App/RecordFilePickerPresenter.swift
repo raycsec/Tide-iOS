@@ -26,7 +26,7 @@ enum RecordImportTrace {
     private var active: UIDocumentPickerViewController?
     private var once = RecordPickerOnce<ObjectIdentifier>()
 
-    func show(in directory: URL?, asCopy: Bool, onResult: @escaping Completion) {
+    func show(asCopy: Bool, onResult: @escaping Completion) {
         guard let host = anchor, host.viewIfLoaded?.window != nil else {
             onResult(.failed(Failure.unavailable))
             return
@@ -48,12 +48,14 @@ enum RecordImportTrace {
             }
             ancestor = parent.parent
         }
-        // public.item covers concrete, generic and provider-inferred types.
-        // The source suffix and the verified envelope, not this UI filter,
-        // decide whether a chosen item can ever reach the preview.
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: asCopy)
+        // Request files, not folders/packages as selectable documents. Some
+        // providers publish our UTI, others identify the same file as data.
+        let backup = UTType(exportedAs: "app.raysec.tide.records", conformingTo: .data)
+        // Keep a maximally permissive fallback for providers that only report
+        // public.item. No selected document bypasses the archive verifier.
+        let types: [UTType] = asCopy ? [backup, .data] : [.item]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: asCopy)
         picker.modalPresentationStyle = .formSheet
-        picker.directoryURL = directory
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
         picker.delegate = self
@@ -96,11 +98,10 @@ enum RecordImportTrace {
 
     fileprivate func detach(_ host: UIViewController) {
         guard anchor === host else { return }
-        once.clear()
-        active?.delegate = nil
-        active = nil
+        // SwiftUI can replace an anchor without ending the native selection.
+        // The StateObject still owns the active picker and its one-shot
+        // callback. A new tap retires it if UIKit dismissed it silently.
         anchor = nil
-        completion = nil
     }
 }
 

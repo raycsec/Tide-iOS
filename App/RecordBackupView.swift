@@ -17,6 +17,10 @@ struct RecordBackupView: View {
         case folder(URL)
         case shelf(RecordShelfView.Source, RecordBackupShelf.Row)
     }
+    let externalSelection: RecordFiles.Selection?
+    init(externalSelection: RecordFiles.Selection? = nil) { self.externalSelection = externalSelection }
+    @State private var waitingForPicker = false
+    @State private var consumedExternal = false
     @StateObject private var filePicker = RecordFilePickerPresenter()
     @State private var sheet: Sheet?
     @State private var pending: Pending?
@@ -54,6 +58,11 @@ struct RecordBackupView: View {
                     if latest == nil { Text("可在「下载」中查看导入的下载记录。已存在的记录不会重复添加。") }
                 }
             }
+            if waitingForPicker && progress == nil && failure == nil {
+                Section {
+                    Label("尚未收到所选文件。如果刚返回且没有预览，可改用另一种打开方式。", systemImage: "doc.badge.clock")
+                }
+            }
             if let failure {
                 Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).accessibilityIdentifier("records.error") }
             }
@@ -66,14 +75,14 @@ struct RecordBackupView: View {
                         sheet = .shelf(.local)
                     } label: { Label("从本机备份导入", systemImage: "internaldrive") }
                     .accessibilityIdentifier("records.localBrowse")
-                    Button { showFiles(asCopy: false) } label: {
+                    Button { showFiles(asCopy: true) } label: {
                         Label("从文件导入", systemImage: "square.and.arrow.down")
                     }
                     .accessibilityIdentifier("records.import")
-                    Button { showFiles(asCopy: true) } label: {
-                        Label("以副本方式导入", systemImage: "doc.on.doc")
+                    Button { showFiles(asCopy: false) } label: {
+                        Label("只读打开原件", systemImage: "doc")
                     }
-                    .accessibilityIdentifier("records.importCopy")
+                    .accessibilityIdentifier("records.importOriginal")
                     Button {
                         failure = nil
                         sheet = .pickFolder
@@ -92,6 +101,11 @@ struct RecordBackupView: View {
         }
         .background(RecordFilePickerAnchor(presenter: filePicker).allowsHitTesting(false).accessibilityHidden(true))
         .disabled(progress != nil)
+        .onAppear {
+            guard !consumedExternal, let externalSelection else { return }
+            consumedExternal = true
+            inspect(externalSelection)
+        }
         .navigationTitle("记录备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $sheet, onDismiss: finishSelection) { route in
@@ -169,8 +183,11 @@ struct RecordBackupView: View {
 
     private func showFiles(asCopy: Bool) {
         failure = nil
-        filePicker.show(in: latest?.deletingLastPathComponent() ??
-            (StorageMaintenance.directory(LocalFiles.backups) ? LocalFiles.backups : nil), asCopy: asCopy) { event in
+        // Respect Files' remembered provider. Do not reset an external
+        // import to Tide's own Documents every time a backup exists there.
+        waitingForPicker = true
+        filePicker.show(asCopy: asCopy) { event in
+            waitingForPicker = false
             switch event {
             case .picked(let file): inspect(file)
             case .failed(let error):
@@ -235,7 +252,10 @@ struct RecordBackupView: View {
         case RecordArchive.Failure.space, HistorySQLite.Failure.space, CocoaError.fileWriteOutOfSpace:
             failure = tr("设备空间不足，请清理后重试。")
         case let problem as Problem: failure = problem.localizedDescription
-        default: failure = tr("无法读写记录。请检查文件和可用空间后重试。")
+        default:
+            let detail = error as NSError
+            failure = tr("无法读写记录。请检查文件和可用空间后重试。") + " (" + detail.domain + " " + String(detail.code) + ")"
+
         }
     }
 }

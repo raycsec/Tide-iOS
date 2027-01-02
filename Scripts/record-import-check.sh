@@ -46,6 +46,29 @@ xcodebuild "${args[@]}" build-for-testing > "$work/compile.log" 2>&1 || { grep -
 # private simulator. Never uninstall from a user-provided device. One build,
 # four xcresults: failure in a provider must not hide the app-local result.
 app_bundle="$work/DD/Build/Products/Debug-iphonesimulator/Tide.app"
+# Materialize a SOURCE outside Tide's own sandbox. An installed second
+# simulator app exposes its Documents directory through Apple's Files.
+xcodebuild -project Tide.xcodeproj -scheme TideImportTestSource -configuration Debug \
+  -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$work/DDSource" \
+  ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO build > "$work/source-build.log" 2>&1 || {
+  tail -40 "$work/source-build.log"; exit 1;
+}
+xcrun simctl install "$device" "$work/DDSource/Build/Products/Debug-iphonesimulator/TideImportTestSource.app"
+xcrun simctl launch "$device" app.raysec.tide.test-import-source
+source_container=$(xcrun simctl get_app_container "$device" app.raysec.tide.test-import-source data)
+mkdir -p "$source_container/Documents"
+python3 -B - "$source_container/Documents" <<'FIXTURES'
+import sys
+from pathlib import Path
+sys.path.insert(0, "Tests/RecordImport")
+from make_fixtures import archive
+folder = Path(sys.argv[1])
+data = archive()
+assert folder.name == "Documents"
+for name in ("TideExternalCopy", "TideExternalOriginal"):
+    (folder / (name + ".tidebackup")).write_bytes(data)
+FIXTURES
+xcrun simctl terminate "$device" app.raysec.tide.test-import-source
 status=0
 : > "$out/Test.txt"
 run_group() {
@@ -85,6 +108,7 @@ run_group() {
 run_group Legacy testPickerCancelAndRejectInvalidFiles testSelectValidatePreviewCancelMergeAndRepeat
 run_group ExportFiles testActualExportThenSystemFilesSelectionAndMerge
 run_group ExportShelf testActualExportThenLocalShelfCancelAndRelaunch
-run_group CopyFiles testCopyPickerDiscardsPreviewWithoutWriting
+run_group OriginalFiles testOriginalPickerDiscardsPreviewWithoutWriting
+run_group ExternalFiles testCrossContainerCopyAndOpenInPlace
 if [[ "$status" -ne 0 ]]; then exit 1; fi
 printf 'Verified original negative/duplicate gates and both independently exported files on iOS %s.\n' "$version"

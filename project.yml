@@ -9,7 +9,7 @@ settings:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     MARKETING_VERSION: "1.9.1"
-    CURRENT_PROJECT_VERSION: "73"
+    CURRENT_PROJECT_VERSION: "74"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
@@ -52,6 +52,11 @@ targets:
         PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Tide Record Backup
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes: [app.raysec.tide.records]
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: app.raysec.tide.records
             UTTypeDescription: 拾流记录备份
@@ -109,6 +114,22 @@ targets:
             NSExtensionActivationRule:
               NSExtensionActivationSupportsText: true
               NSExtensionActivationSupportsWebURLWithMaxCount: 2147483647
+  TideImportTestSource:
+    type: application
+    platform: iOS
+    sources: [Tests/RecordImportSource]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.raysec.tide.test-import-source
+        SKIP_INSTALL: YES
+        SUPPORTED_PLATFORMS: iphonesimulator
+    info:
+      path: Generated/TideImportTestSourceInfo.plist
+      properties:
+        CFBundleDisplayName: Tide Import Source
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
   TideViewerTests:
     type: bundle.ui-testing
     platform: iOS
@@ -121,6 +142,10 @@ targets:
         TEST_TARGET_NAME: Tide
         SKIP_INSTALL: YES
 schemes:
+  TideImportTestSource:
+    build:
+      targets:
+        TideImportTestSource: all
   Tide:
     build:
       targets:

@@ -148,6 +148,7 @@ private struct RootPreview:Identifiable {
     enum Content {
         case post(Post,URL?)
         case batch(LinkBatchSession)
+        case records(RecordFiles.Selection)
     }
     let id=UUID()
     let content:Content
@@ -254,6 +255,13 @@ struct Root:View {
         .sheet(item:$preview,onDismiss:{historyRevision &+= 1}){shown in
             NavigationStack {
                 switch shown.content {
+                case .records(let selection):
+                    RecordBackupView(externalSelection: selection)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { close(shown) }
+                            }
+                        }
                 case .post(let post,let input):
                     Detail(post:post,center:center,input:input){_ in close(shown,submitted:true)}
                 case .batch(let batch):
@@ -269,7 +277,17 @@ struct Root:View {
         .onReceive(NotificationCenter.default.publisher(for:LinkBatchSession.historyUpdated)){_ in
             historyRevision &+= 1
         }
-        .onOpenURL {incoming.receive($0)}
+        .onOpenURL { url in
+            guard url.isFileURL else { incoming.receive(url); return }
+            // A file URL is a document, never remote text for the link extractor.
+            // Take its short-lived security scope before returning to UIKit.
+            guard let picked = try? RecordFiles.Selection(url) else { return }
+            lookup?.cancel()
+            busy = false
+            incoming.takeControl()
+            closePreview()
+            preview = RootPreview(content: .records(picked))
+        }
         .onChange(of:incoming.change){_,change in
             guard change.automatic else{return}
             if incoming.pending != nil {lookup?.cancel();busy=false}

@@ -1,7 +1,7 @@
 name: Tide backup import acceptance
 on:
   push:
-    branches: [fix/beta72-record-import, fix/beta73-record-import]
+    branches: [fix/beta72-record-import, fix/beta73-record-import, fix/beta74-record-import]
 permissions:
   contents: read
 concurrency:
