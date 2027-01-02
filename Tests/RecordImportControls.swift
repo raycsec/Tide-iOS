@@ -196,6 +196,14 @@ import XCTest
         let alreadyAtTarget = own && wait(4, for: {
             self.titleMatches(["记录备份"]) && self.grid.exists && file.exists
         })
+        if own {
+            // Distinguish a provider that opened the hinted/remembered folder
+            // from one showing the verified local root. Don't cancel/reopen,
+            // search another location or inject a URL to make a first pick pass.
+            if alreadyAtTarget { evidence("local-start-verified-backup-folder") }
+            else if isLocalProviderRoot { evidence("local-start-provider-root") }
+            else { evidence("local-start-other-system-location") }
+        }
         if !alreadyAtTarget {
             guard openFolder(path, finalChildren: names) else { return nil }
         }

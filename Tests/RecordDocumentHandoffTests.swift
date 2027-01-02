@@ -49,7 +49,11 @@ final class RecordDocumentHandoffTests: XCTestCase {
         XCTAssertTrue(row.exists && row.isHittable && row.isEnabled)
         navigator.touchPoint(in: row).press(forDuration: 1)
         guard tapChoice(files, labels: ["打开方式", "打開方式", "開啟方式", "Open With", "Open With…"], stage: stage + "-OpenWith") else { return }
-        guard tapChoice(files, labels: ["拾流", "Tide", "拾流（默认）", "拾流（預設）", "Tide (Default)", "在拾流中打开", "在“拾流”中打开", "Open in Tide", "Open in “Tide”"], stage: stage + "-TideHandler") else { return }
+        // On iOS 27.2 Files shows the app name over a "Default" subtitle.
+        // VoiceOver combines them as exactly "Tide, Default" (A/B run 7).
+        // Keep exact title matches and still require a genuine OS handoff,
+        // verified preview, and both cold/warm paths; don't pick Quick Look.
+        guard tapChoice(files, labels: ["拾流", "Tide", "拾流（默认）", "拾流（預設）", "Tide (Default)", "Tide, Default", "在拾流中打开", "在“拾流”中打开", "Open in Tide", "Open in “Tide”"], stage: stage + "-TideHandler") else { return }
         // Do NOT manually launch or activate Tide here. Only the OS's chosen
         // document handler can bring the product to the foreground.
         guard tide.wait(for: .runningForeground, timeout: 20) else {

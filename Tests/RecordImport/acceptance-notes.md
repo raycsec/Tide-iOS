@@ -50,3 +50,45 @@ backup or count toward the eight UI cases. A compiler failure retains both
 a short diagnostic summary and the full public CI build transcript (gzip).
 An unchanged fixture reproduces the previous compile defect independently
 of picker navigation or product import behavior.
+
+### Run 53263085535 (exact aaac0f1): what the 4/8 result proves
+
+Both original acceptance shards ran all four cases. In Legacy, the initial
+copy picker was explicitly **cancelled** by its cancellation test. At its
+next presentation the system navigated directly to the verified backup
+folder and selectable file. The helper didn't tap the Tide container icon
+on that route. Three invalid inputs reached the product error UI, and three
+valid picks reached preview, discard, merge and duplicate handling. Both the
+open-in-place control and actual-export test, each on its own fresh device,
+were the first system file selection on that device; the initial folder was
+not witnessed. Tapping the Tide container from the provider root did not
+expose the expected child. Content filters were not reached. Reopening is a
+useful diagnostic comparison, not a substitute for a passing cold first pick.
+
+Standalone Files really did expose a registered **Tide / Default** handler
+after tapping Open With. Its AX button's exact label was `Tide, Default`; the
+previous list only included `Tide (Default)`. The same menu contained
+`Preview with Quick Look`, which is not an acceptable alternative. The file
+was not delivered to Tide in that run. Keep distinct assertions for foreground
+activation, actual interactive verified preview, unchanged source and the
+cold/warm merge. The app-local export itself was real: 135388 bytes and two
+records, independently verified. A strict rerun on the shipping deployment
+floor (iOS 27.3) is still needed; a 27.3 SDK is not a 27.3 runtime.
+
+The GitHub xcode-27 ARM image used here (20261216.0451.1) documents both the
+27.3 SDK and only 27.2 or older *installed simulator devices*. Apple's public
+runtime catalog lists the final ARM64 iOS 27.3 runtime 24C64 (8,992,677,376
+download bytes); SDK availability is not evidence of a booted runtime. Use
+`xcrun simctl list runtimes -j` and verify availability plus actual runtime
+build/phone boot on an authorized standard, free runner before running the
+eight tests. If a separately approved disposable runner has adequate free
+space, Apple's supported component installation path is version-pinned
+`xcodebuild -downloadPlatform iOS -buildVersion 27.3 -architectureVariant arm64
+-exportPath <empty-private-directory>` followed by `xcodebuild -importPlatform
+<downloaded-simruntime.dmg>`. Do not select a beta, silently use 27.2 for a
+27.3 validation, or publish automatically based on installing the runtime.
+No package was downloaded or installed by this investigation.
+
+Sources: [GitHub's exact image inventory](https://github.com/actions/runner-images/blob/xcode-27-arm64/20261216.0451/images/macos/xcode-27-arm64-Readme.md),
+[Apple's public runtime catalog](https://devimages-cdn.apple.com/downloads/xcode/simulators/index2.dvtdownloadableindex),
+[Apple's component installation instructions](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components).
