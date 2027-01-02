@@ -25,6 +25,8 @@ swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift Tests/Rec
 "$work/reader"
 swiftc -parse-as-library -swift-version 5 App/RecordPickerOnce.swift Tests/RecordPickerOnceTest.swift -o "$work/handoff"
 "$work/handoff"
+swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift App/RecordBackupShelf.swift Tests/RecordBackupShelfTest.swift -o "$work/folder-shelf"
+"$work/folder-shelf"
 swiftc -parse-as-library -swift-version 5 App/RecordPickerStart.swift Tests/RecordPickerStartTest.swift -o "$work/picker-start"
 "$work/picker-start"
 python3 -B -m unittest discover -s Tests/RecordImport -p test_published_source.py

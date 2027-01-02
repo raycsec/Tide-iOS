@@ -501,6 +501,11 @@ final class RecordImportControls: XCTestCase {
                           "No enabled folder grant at the verified source: " + app.debugDescription)
             grant.tap()
         }
+        // Do not mistake the document picker's file cell for Tide's own child.
+        // The inline Cancel exists only after the directory grant was delivered.
+        let inlineCancel = app.buttons["records.folder.cancel"]
+        XCTAssertTrue(inlineCancel.waitForExistence(timeout: 20) && inlineCancel.isHittable,
+                      "Grant did not enter Tide's inline folder browser: " + app.debugDescription)
         XCTAssertTrue(row.waitForExistence(timeout: 20), "No actual external child: " + app.debugDescription)
         XCTAssertTrue(row.isEnabled && row.isHittable, row.debugDescription)
         row.tap()

@@ -2,20 +2,14 @@ import SwiftUI
 
 struct RecordBackupView: View {
     private enum Sheet: Identifiable {
-        case pickFolder
-        case shelf(RecordShelfView.Source)
+        case localShelf
         case share(ShareFiles)
         var id: String {
             switch self {
-            case .pickFolder: return "folderPicker"
-            case .shelf: return "shelf"
+            case .localShelf: return "shelf"
             case .share(let files): return files.id.uuidString
             }
         }
-    }
-    private enum Pending {
-        case folder(RecordImportFolder)
-        case shelf(RecordShelfView.Source, RecordBackupShelf.Row)
     }
     let externalSelection: RecordFiles.Selection?
     init(externalSelection: RecordFiles.Selection? = nil) { self.externalSelection = externalSelection }
@@ -23,7 +17,8 @@ struct RecordBackupView: View {
     @State private var consumedExternal = false
     @StateObject private var filePicker = RecordFilePickerPresenter()
     @State private var sheet: Sheet?
-    @State private var pending: Pending?
+    @State private var pendingLocalRow: RecordBackupShelf.Row?
+    @State private var selectedFolder: RecordImportFolder?
     @State private var preview: RecordArchive.Verified?
     @State private var result: RecordArchive.Totals?
     @State private var latest: URL?
@@ -32,72 +27,18 @@ struct RecordBackupView: View {
 
     var body: some View {
         Form {
-            if let pending = progress {
-                Section { ProgressView { Text(pending) } }
-            } else if let backup = preview {
+            if let folder = selectedFolder {
                 Section {
-                    counts(backup.totals)
-                    LabeledContent("备份大小", value: DiskReport.bytes(Int64(backup.size)))
-                    Button("合并导入") { merge(backup) }.accessibilityIdentifier("records.merge")
-                    Button("取消", role: .cancel) { preview = nil }.accessibilityIdentifier("records.discard")
-                } header: { Text("待导入") } footer: {
-                    Text("保留本机记录，合并收藏，跳过重复项。导入的下载仅供查阅，不会重启任务或写入相册。")
-                }
-            } else if let result {
-                Section {
-                    counts(result)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("records.result")
-                    if let latest {
-                        Button { sheet = .share(ShareFiles(files: [latest])) } label: {
-                            Label("分享备份文件", systemImage: "square.and.arrow.up")
-                        }
-                        .accessibilityIdentifier("records.exportShare")
+                    RecordShelfRows(source: .selectedFolder(folder)) { row in
+                        selectedFolder = nil
+                        inspectRow(.selectedFolder(folder), row)
                     }
-                } header: { Text(latest == nil ? tr("本次新增") : tr("已导出")) } footer: {
-                    if latest == nil { Text("可在「下载」中查看导入的下载记录。已存在的记录不会重复添加。") }
-                }
-            }
-            if waitingForPicker && progress == nil && failure == nil {
-                Section {
-                    Label("尚未收到所选文件。如果刚返回且没有预览，可改用另一种打开方式。", systemImage: "doc.badge.clock")
-                }
-            }
-            if let failure {
-                Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).accessibilityIdentifier("records.error") }
-            }
-            if preview == nil {
-                Section {
-                    Button(action: exportFile) { Label("导出记录", systemImage: "square.and.arrow.up") }
-                        .accessibilityIdentifier("records.export")
-                    Button {
-                        failure = nil
-                        sheet = .shelf(.local)
-                    } label: { Label("从本机备份导入", systemImage: "internaldrive") }
-                    .accessibilityIdentifier("records.localBrowse")
-                    Button { showFiles(asCopy: true) } label: {
-                        Label("从文件导入", systemImage: "square.and.arrow.down")
-                    }
-                    .accessibilityIdentifier("records.import")
-                    Button { showFiles(asCopy: false) } label: {
-                        Label("只读打开原件", systemImage: "doc")
-                    }
-                    .accessibilityIdentifier("records.importOriginal")
-                    Button {
-                        failure = nil
-                        sheet = .pickFolder
-                    } label: { Label("选择备份所在文件夹", systemImage: "folder") }
-                    .accessibilityIdentifier("records.pickFolder")
-                } header: { Text("历史、收藏与下载记录") } footer: {
-                    Text("包含标题、来源链接、时间和下载状态。不会备份媒体文件、缩略图、离线详情、登录数据或续传分片。备份未加密，请妥善保管。")
-                }
-                Section {
-                    Text("从文件导入：点「浏览」，进入保存备份的位置，然后点 .tidebackup 文件。若文件变灰，请用「选择备份所在文件夹」，在系统界面选中父文件夹，返回后再点文件。")
-                    Label("我的 iPhone 或 iPad › 拾流 › 记录备份", systemImage: "folder")
-                    Text("拾流记录.tidebackup").font(.callout.monospaced()).foregroundStyle(.secondary)
-                } header: { Text("在「文件」中查看") } footer: {
-                    Text("再次导出会更新同名备份。卸载前请把备份复制到 iCloud 云盘或其他位置。缓存和日志可在同级文件夹查看。")
-                }
+                    .id(ObjectIdentifier(folder))
+                    Button("取消", role: .cancel) { selectedFolder = nil }
+                        .accessibilityIdentifier("records.folder.cancel")
+                } header: { Text("选择记录备份") }
+            } else {
+                backupSections
             }
         }
         .background(RecordFilePickerAnchor(presenter: filePicker).allowsHitTesting(false).accessibilityHidden(true))
@@ -109,38 +50,113 @@ struct RecordBackupView: View {
         }
         .navigationTitle("记录备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $sheet, onDismiss: finishSelection) { route in
+        .sheet(item: $sheet, onDismiss: finishLocalSelection) { route in
             switch route {
             case .share(let selection): SystemShare(selection: selection)
-            case .pickFolder:
-                RecordImportFolderPicker { selection in
-                    pending = selection.map(Pending.folder)
-                    sheet = nil
-                }
-            case .shelf(let source):
-                RecordShelfView(source: source) { row in
-                    pending = .shelf(source, row)
+            case .localShelf:
+                RecordShelfView(source: .local) { row in
+                    pendingLocalRow = row
                     sheet = nil
                 }
             }
         }
     }
 
-    // Finish only after UIKit has dismissed its picker. In particular, don't
-    // present a second sheet (folder contents) over a disappearing first one.
-    private func finishSelection() {
-        let selection = pending
-        pending = nil
-        switch selection {
-        case .folder(let folder):
-            sheet = .shelf(.selectedFolder(folder))
-        case .shelf(let source, let row):
-            perform("正在检查备份…") {
-                preview = try await Task.detached(priority: .userInitiated) {
-                    try source.verified(row)
-                }.value
+    @ViewBuilder private var backupSections: some View {
+        if let pending = progress {
+            Section { ProgressView { Text(pending) } }
+        } else if let backup = preview {
+            Section {
+                counts(backup.totals)
+                LabeledContent("备份大小", value: DiskReport.bytes(Int64(backup.size)))
+                Button("合并导入") { merge(backup) }.accessibilityIdentifier("records.merge")
+                Button("取消", role: .cancel) { preview = nil }.accessibilityIdentifier("records.discard")
+            } header: { Text("待导入") } footer: {
+                Text("保留本机记录，合并收藏，跳过重复项。导入的下载仅供查阅，不会重启任务或写入相册。")
             }
-        case nil: break
+        } else if let result {
+            Section {
+                counts(result)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("records.result")
+                if let latest {
+                    Button { sheet = .share(ShareFiles(files: [latest])) } label: {
+                        Label("分享备份文件", systemImage: "square.and.arrow.up")
+                    }
+                    .accessibilityIdentifier("records.exportShare")
+                }
+            } header: { Text(latest == nil ? tr("本次新增") : tr("已导出")) } footer: {
+                if latest == nil { Text("可在「下载」中查看导入的下载记录。已存在的记录不会重复添加。") }
+            }
+        }
+        if waitingForPicker && progress == nil && failure == nil {
+            Section {
+                Label("尚未收到所选文件。如果刚返回且没有预览，可改用另一种打开方式。", systemImage: "doc.badge.clock")
+            }
+        }
+        if let failure {
+            Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).accessibilityIdentifier("records.error") }
+        }
+        if preview == nil {
+            Section {
+                Button(action: exportFile) { Label("导出记录", systemImage: "square.and.arrow.up") }
+                    .accessibilityIdentifier("records.export")
+                Button {
+                    failure = nil
+                    sheet = .localShelf
+                } label: { Label("从本机备份导入", systemImage: "internaldrive") }
+                .accessibilityIdentifier("records.localBrowse")
+                Button { showFiles(asCopy: true) } label: {
+                    Label("从文件导入", systemImage: "square.and.arrow.down")
+                }
+                .accessibilityIdentifier("records.import")
+                Button { showFiles(asCopy: false) } label: {
+                    Label("只读打开原件", systemImage: "doc")
+                }
+                .accessibilityIdentifier("records.importOriginal")
+                Button {
+                    showFolder()
+                } label: { Label("选择备份所在文件夹", systemImage: "folder") }
+                .accessibilityIdentifier("records.pickFolder")
+            } header: { Text("历史、收藏与下载记录") } footer: {
+                Text("包含标题、来源链接、时间和下载状态。不会备份媒体文件、缩略图、离线详情、登录数据或续传分片。备份未加密，请妥善保管。")
+            }
+            Section {
+                Text("从文件导入：点「浏览」，进入保存备份的位置，然后点 .tidebackup 文件。若文件变灰，请用「选择备份所在文件夹」，在系统界面选中父文件夹，返回后再点文件。")
+                Label("我的 iPhone 或 iPad › 拾流 › 记录备份", systemImage: "folder")
+                Text("拾流记录.tidebackup").font(.callout.monospaced()).foregroundStyle(.secondary)
+            } header: { Text("在「文件」中查看") } footer: {
+                Text("再次导出会更新同名备份。卸载前请把备份复制到 iCloud 云盘或其他位置。缓存和日志可在同级文件夹查看。")
+            }
+        }
+    }
+
+    // The local-only shelf is a SwiftUI sheet. The directory picker is not:
+    // its delegate delivers directly, and the folder rows have no modal dependency.
+    private func finishLocalSelection() {
+        guard let row = pendingLocalRow else { return }
+        pendingLocalRow = nil
+        inspectRow(.local, row)
+    }
+
+    private func inspectRow(_ source: RecordShelfView.Source, _ row: RecordBackupShelf.Row) {
+        perform("正在检查备份…") {
+            preview = try await Task.detached(priority: .userInitiated) { try source.verified(row) }.value
+        }
+    }
+
+    private func showFolder() {
+        failure = nil
+        waitingForPicker = true
+        filePicker.showDirectory { event in
+            waitingForPicker = false
+            switch event {
+            case .picked(let folder):
+                RecordImportTrace.mark("folder-delivered")
+                selectedFolder = folder
+            case .failed(let error): report(error)
+            case .cancelled: break
+            }
         }
     }
 

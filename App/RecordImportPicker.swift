@@ -1,8 +1,6 @@
-import SwiftUI
-import UniformTypeIdentifiers
-import UIKit
+import Foundation
 
-/// Hold the directory grant continuously from UIKit delivery until the sheet,
+/// Hold the directory grant continuously from UIKit delivery until the inline browser,
 /// coordinated enumeration and selected-child read have all released it.
 /// No bookmark is saved and no sibling contents are read.
 final class RecordImportFolder: Sendable {
@@ -11,6 +9,8 @@ final class RecordImportFolder: Sendable {
     init(_ url: URL) {
         self.url = url
         scoped = url.startAccessingSecurityScopedResource()
+        if scoped { RecordImportTrace.mark("folder-scope-acquired") }
+        else { RecordImportTrace.mark("folder-scope-not-issued") }
     }
     deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
 
@@ -32,36 +32,5 @@ final class RecordImportFolder: Sendable {
         // Source rows contain only regular, direct children of the folder.
         // Re-use the normal coordinated, bounded, no-follow archive reader.
         return try RecordFiles.load(url.appendingPathComponent(row.name, isDirectory: false))
-    }
-}
-
-/// Folder selection only; individual documents are never selectable here.
-struct RecordImportFolderPicker: UIViewControllerRepresentable {
-    var didPick: (RecordImportFolder?) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(didPick) }
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.shouldShowFileExtensions = true
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {}
-
-    @MainActor final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        private var completion: ((RecordImportFolder?) -> Void)?
-        init(_ completion: @escaping (RecordImportFolder?) -> Void) { self.completion = completion }
-        private func finish(_ folder: RecordImportFolder?) {
-            let callback = completion
-            completion = nil
-            callback?(folder)
-        }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            finish(urls.first.map(RecordImportFolder.init))
-        }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(nil) }
     }
 }

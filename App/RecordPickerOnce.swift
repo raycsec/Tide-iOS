@@ -1,17 +1,17 @@
-// A delegate may finish after UIKit starts dismissing its UI. Accept each
-// request once, and never let an old controller complete a newer request.
-// No SwiftUI onDismiss/animation or timer participates in data delivery.
-struct RecordPickerOnce<ID: Equatable> {
-    private var current: ID?
-    mutating func begin(_ id: ID) -> Bool {
+// A delegate can finish after its controller starts disappearing. Keep its
+// identity and terminal callback together; an older controller must not
+// consume or redirect a newer file or directory selection.
+struct RecordPickerOnce<ID: Equatable, Completion> {
+    private var current: (id: ID, completion: Completion)?
+    mutating func begin(_ id: ID, completion: Completion) -> Bool {
         guard current == nil else { return false }
-        current = id
+        current = (id, completion)
         return true
     }
-    mutating func consume(_ id: ID) -> Bool {
-        guard current == id else { return false }
+    mutating func take(_ id: ID) -> Completion? {
+        guard let active = current, active.id == id else { return nil }
         current = nil
-        return true
+        return active.completion
     }
     mutating func clear() { current = nil }
 }

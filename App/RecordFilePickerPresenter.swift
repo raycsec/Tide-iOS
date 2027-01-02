@@ -18,15 +18,42 @@ enum RecordImportTrace {
 // Its owning StateObject, rather than a transient SwiftUI sheet coordinator,
 // is the document picker's delegate. A presentation change carries no payload.
 @MainActor final class RecordFilePickerPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate {
-    enum Event { case picked(RecordFiles.Selection), failed(Error), cancelled }
+    enum Event<Selection> { case picked(Selection), failed(Error), cancelled }
+    private enum Mode { case document(asCopy: Bool), directory }
     enum Failure: Error { case unavailable, noSelection }
-    typealias Completion = @MainActor (Event) -> Void
-    private var completion: Completion?
+    private typealias Delivery = @MainActor (Event<URL>) -> Void
     fileprivate weak var anchor: UIViewController?
     private var active: UIDocumentPickerViewController?
-    private var once = RecordPickerOnce<ObjectIdentifier>()
+    private var once = RecordPickerOnce<ObjectIdentifier, Delivery>()
 
-    func show(asCopy: Bool, onResult: @escaping Completion) {
+    func show(asCopy: Bool, onResult: @escaping @MainActor (Event<RecordFiles.Selection>) -> Void) {
+        present(.document(asCopy: asCopy)) { event in
+            switch event {
+            case .picked(let url):
+                UserDefaults.standard.set(true, forKey: RecordPickerStart.didChoose)
+                do { onResult(.picked(try RecordFiles.Selection(url))) }
+                catch { onResult(.failed(error)) }
+            case .failed(let error): onResult(.failed(error))
+            case .cancelled: onResult(.cancelled)
+            }
+        }
+    }
+
+    func showDirectory(onResult: @escaping @MainActor (Event<RecordImportFolder>) -> Void) {
+        present(.directory) { event in
+            switch event {
+            case .picked(let url):
+                // Take the lease before the same UIKit callback returns. The inline
+                // browser owns it until cancellation or completion of a verified read.
+                guard url.isFileURL else { onResult(.failed(Failure.noSelection)); return }
+                onResult(.picked(RecordImportFolder(url)))
+            case .failed(let error): onResult(.failed(error))
+            case .cancelled: onResult(.cancelled)
+            }
+        }
+    }
+
+    private func present(_ mode: Mode, onResult: @escaping Delivery) {
         guard let host = anchor, host.viewIfLoaded?.window != nil else {
             onResult(.failed(Failure.unavailable))
             return
@@ -37,7 +64,6 @@ enum RecordImportTrace {
             guard active.presentingViewController == nil && !active.isBeingPresented else { return }
             once.clear()
             self.active = nil
-            completion = nil
             RecordImportTrace.mark("retired-without-selection")
         }
         var ancestor: UIViewController? = host
@@ -54,23 +80,30 @@ enum RecordImportTrace {
         // re-declare a second, runtime version of our exported document type.
         // RecordFiles.Selection still rejects a directory or wrong extension;
         // RecordArchive.Verified still checks the envelope before preview.
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: asCopy)
-        // On first use, if our real backup directory already exists, offer
-        // the documents themselves instead of an app-container tile. Users
-        // can still browse all providers. After any completed file choice,
-        // leave directoryURL nil and respect Files’ remembered location.
-        picker.directoryURL = RecordPickerStart.initialDirectory(
-            hasDelivered: UserDefaults.standard.bool(forKey: RecordPickerStart.didChoose),
-            ownBackups: LocalFiles.backups, accessible: LocalFiles.accessible)
+        let picker: UIDocumentPickerViewController
+        switch mode {
+        case .document(let asCopy):
+            picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: asCopy)
+            let hint = RecordPickerStart.initialDirectory(
+                hasDelivered: UserDefaults.standard.bool(forKey: RecordPickerStart.didChoose),
+                ownBackups: LocalFiles.backups, accessible: LocalFiles.accessible)
+            picker.directoryURL = hint
+            if hint != nil { RecordImportTrace.mark("directory-hint-own") }
+            else { RecordImportTrace.mark("directory-hint-system") }
+        case .directory:
+            picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        }
         picker.modalPresentationStyle = .formSheet
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
         picker.delegate = self
-        guard once.begin(ObjectIdentifier(picker)) else { return }
+        guard once.begin(ObjectIdentifier(picker), completion: onResult) else { return }
         active = picker
-        completion = onResult
-        if asCopy { RecordImportTrace.mark("present-copy") }
-        else { RecordImportTrace.mark("present-original") }
+        switch mode {
+        case .document(asCopy: true): RecordImportTrace.mark("present-copy")
+        case .document(asCopy: false): RecordImportTrace.mark("present-original")
+        case .directory: RecordImportTrace.mark("present-folder")
+        }
         host.present(picker, animated: true)
     }
 
@@ -81,13 +114,7 @@ enum RecordImportTrace {
             deliver(.failed(Failure.noSelection))
             return
         }
-        UserDefaults.standard.set(true, forKey: RecordPickerStart.didChoose)
-        do {
-            // Acquire the URL lease synchronously, while the provider grant
-            // is delivered. Only the coordinated read/verification runs off-main.
-            let file = try RecordFiles.Selection(url)
-            deliver(.picked(file))
-        } catch { deliver(.failed(error)) }
+        deliver(.picked(url))
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -96,11 +123,9 @@ enum RecordImportTrace {
         deliver(.cancelled)
     }
 
-    private func take(_ controller: UIDocumentPickerViewController) -> Completion? {
-        guard once.consume(ObjectIdentifier(controller)) else { return nil }
-        let deliver = completion
+    private func take(_ controller: UIDocumentPickerViewController) -> Delivery? {
+        guard let deliver = once.take(ObjectIdentifier(controller)) else { return nil }
         active = nil
-        completion = nil
         return deliver
     }
 
