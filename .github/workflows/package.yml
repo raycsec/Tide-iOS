@@ -11,7 +11,7 @@ permissions:
   actions: read
 jobs:
   resign:
-    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview'
+    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview' && github.ref != 'refs/heads/verify/tide74-compat-install'
     runs-on: macos-26
     timeout-minutes: 6
     steps:
@@ -160,3 +160,59 @@ jobs:
           path: experimental/
           if-no-files-found: error
           retention-days: 7
+
+  # Separate compatibility *test* package only. No automatic builds, signature,
+  # deployment permission, or change to the full native Files acceptance.
+  tide74-compat:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'raycsec/Tide-iOS' &&
+      github.event.repository.private == false && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/verify/tide74-compat-install' && startsWith(inputs.build, 'compat-ipa:')
+    runs-on: xcode-27
+    timeout-minutes: 40
+    permissions: {contents: read, actions: read}
+    concurrency:
+      group: tide74-compat-only
+      cancel-in-progress: false
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Guard source and regress the isolated preparer
+        env:
+          REQUEST: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          python3 Scripts/Compat74/channel.py guard "$REQUEST"
+          python3 -m unittest discover -s Scripts/Compat74 -p 'test_channel.py'
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.3\nBuild version 27C47')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.3
+      - name: Verify previous tested identity and build the isolated unsigned flavor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/raycsec/Tide-iOS/actions/runs/53310446103 > "$RUNNER_TEMP/previous.json"
+          jq -e '.id==53310446103 and .head_sha=="1d0df386ed1fe72d063c8628cb3348afeab4bad4" and .event=="workflow_dispatch" and .conclusion=="success"' "$RUNNER_TEMP/previous.json"
+          stage="$RUNNER_TEMP/tide74-independent-flavor"
+          python3 Scripts/Compat74/channel.py stage "$stage"
+          (cd "$stage"; bash Scripts/build.sh)
+          mkdir compat-artifact
+          name="Tide-1.9.1-b74-Separate-ID-TEST-ONLY-Unsigned.ipa"
+          cp "$stage/out/Tide.ipa" "compat-artifact/$name"
+          python3 Scripts/Compat74/channel.py verify "compat-artifact/$name" > compat-artifact/CompatBuild.json
+          cp Scripts/Compat74/README.md compat-artifact/READ-ME.md
+          cp "$stage/out/Build.txt" compat-artifact/Build.txt
+          (cd compat-artifact; shasum -a 256 "$name" > SHA256SUMS)
+      - name: Retain compatibility test build for private signing only
+        uses: actions/upload-artifact@v6
+        with:
+          name: Tide74-COMPAT-TEST-ONLY-unsigned-${{ github.run_id }}
+          path: compat-artifact/
+          retention-days: 7
+          if-no-files-found: error
