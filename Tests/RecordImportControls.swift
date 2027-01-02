@@ -669,3 +669,80 @@ final class RecordImportControls: XCTestCase {
         }
     }
 }
+
+// Separate Beta 75 gate; no replacement for the original eight Files cases.
+// Only the host writes the synthetic source file; all reads, previews, export,
+// merges, and navigation below are via real production controls.
+extension RecordImportControls {
+    @MainActor func testUnifiedMixedBackupInOrdinaryDownloadsAfterRelaunch() {
+        let id = "5794E465-1DC2-4E90-A602-EF75BA354F6E"
+        let title = "Tide75 Synthetic Download"
+        let filename = "Tide75Mixed.tidebackup"
+        var app = openSettings()
+
+        @MainActor func tally(_ key: String, _ n: Int) {
+            let field = app.descendants(matching: .any)["records." + key].firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 12), field.debugDescription)
+            let values = [field.label, field.value as? String].compactMap { $0 }
+            XCTAssertTrue(values.contains { $0.range(of: "(?:^|[^0-9])" + String(n) + "(?:$|[^0-9])",
+                                                      options: .regularExpression) != nil } ||
+                          field.staticTexts[String(n)].exists, field.debugDescription)
+        }
+        @MainActor func counts(_ added: Int) {
+            for key in ["history", "favorites", "downloads"] { tally(key, added) }
+            tally("cookies", 0)
+        }
+        @MainActor func preview(_ file: String) {
+            shelfFile(file, app: app).tap()
+            XCTAssertTrue(app.buttons["records.merge"].waitForExistence(timeout: 20))
+            counts(1)
+        }
+        @MainActor func merge(added: Int) {
+            let button = app.buttons["records.merge"]
+            if !button.isHittable { app.swipeUp() }
+            button.tap()
+            XCTAssertTrue(app.descendants(matching: .any)["records.result"].firstMatch.waitForExistence(timeout: 20),
+                          app.debugDescription)
+            counts(added)
+        }
+        @MainActor func inspectOrdinaryDownloads() {
+            // Leave the backup UI; it is never a substitute for QueueView.
+            let back = app.navigationBars.buttons.firstMatch
+            XCTAssertTrue(back.waitForExistence(timeout: 10) && back.isHittable)
+            back.tap()
+            let downloads = app.tabBars.buttons["下载"]
+            XCTAssertTrue(downloads.waitForExistence(timeout: 12) && downloads.isHittable, app.debugDescription)
+            downloads.tap()
+            XCTAssertTrue(app.navigationBars["下载"].waitForExistence(timeout: 12), app.debugDescription)
+            let rows = app.staticTexts.matching(identifier: "queue.snapshot.title." + id)
+            XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 20), app.debugDescription)
+            XCTAssertEqual(rows.count, 1)
+            XCTAssertTrue(rows.firstMatch.isHittable)
+            XCTAssertEqual(rows.firstMatch.label, title)
+        }
+
+        preview(filename)
+        app.buttons["records.discard"].tap()
+        preview(filename)
+        merge(added: 1)  // cancel didn't insert anything
+        inspectOrdinaryDownloads()
+        // Reopen the real backup screen from Settings now that QueueView has rendered.
+        app.tabBars.buttons["设置"].tap()
+        let records = app.descendants(matching: .any)["settings.records"].firstMatch
+        XCTAssertTrue(records.waitForExistence(timeout: 10))
+        records.tap()
+        preview(filename)
+        merge(added: 0)  // same-file replay
+        let export = app.buttons["records.export"]
+        XCTAssertTrue(export.waitForExistence(timeout: 10))
+        if !export.isHittable { app.swipeUp() }
+        export.tap()
+        XCTAssertTrue(app.buttons["records.exportShare"].waitForExistence(timeout: 20))
+        counts(1)
+        app.terminate()
+        app = openSettings()
+        preview("拾流记录.tidebackup")  // app's own persisted, combined export
+        merge(added: 0)
+        inspectOrdinaryDownloads()
+    }
+}

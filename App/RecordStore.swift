@@ -11,7 +11,7 @@ enum RecordStore {
         try db.sql.int("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='imported_downloads')") != 0
     }
 
-    static func export(_ rows: [Transfer]) throws -> (Data, Totals) {
+    static func export(_ rows: [Transfer], allowEmpty: Bool = false) throws -> (Data, Totals) {
         guard rows.count <= RecordArchive.maxRecords else { throw RecordArchive.Failure.tooLarge }
         var writer = RecordArchive.Writer()
         var workKeys = Set<String>(), portableKeys = Set<String>()
@@ -79,11 +79,13 @@ enum RecordStore {
                 try append(item, favorite: false)
             }
         }
-        let data = try writer.finish()
+        let data = try writer.finish(allowEmpty: allowEmpty)
         return (data, writer.totals)
     }
 
     static func merge(_ archive: RecordArchive.Verified, localIDs: Set<UUID>) throws -> Totals {
+        // A cookie-only backup must not create a history database.
+        guard archive.totals.count > 0 else { return Totals() }
         let db = try HistoryDatabase()
         return try db.write(retryWriter: true) {
             try db.ensureSpace(Int64(archive.size) * 2 + Int64(archive.totals.count) * 1024)
@@ -133,7 +135,8 @@ enum RecordStore {
         return Int(try db.sql.int("SELECT count(*) FROM imported_downloads"))
     }
 
-    static func page(before cursor: Download?, search: String, limit: Int = 60) throws -> [Download] {
+    static func page(before cursor: Download?, search: String, limit: Int = 60,
+                     matching include: (Download) -> Bool = { _ in true }) throws -> [Download] {
         guard limit > 0, try HistoryDatabase.hasInput() else { return [] }
         let db = try HistoryDatabase(maintenanceOnly: true)
         guard try hasDownloads(db) else { return [] }
@@ -150,8 +153,8 @@ enum RecordStore {
             try Task.checkCancellation()
             let item = try decoder.decode(Download.self, from: row.data(0))
             try item.validate()
-            if search.isEmpty || item.title.localizedCaseInsensitiveContains(search) ||
-                item.site.label.localizedCaseInsensitiveContains(search) { result.append(item) }
+            if include(item) && (search.isEmpty || item.title.localizedCaseInsensitiveContains(search) ||
+                item.site.label.localizedCaseInsensitiveContains(search)) { result.append(item) }
             return result.count < min(limit, 128)
         }
         return result

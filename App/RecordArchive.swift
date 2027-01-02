@@ -5,10 +5,11 @@ import CryptoKit
 // manifest. Explicit fields keep newly added Transfer properties private.
 enum RecordArchive {
     enum Failure: Error { case invalid, tooLarge, empty, occupied, space }
-    struct Totals: Equatable {
+    struct Totals: Equatable, Sendable {
         var history = 0
         var favorites = 0
         var downloads = 0
+        var cookies = 0
         var count: Int { history + downloads }
         mutating func add(_ entry: Entry) {
             switch entry {
@@ -139,7 +140,7 @@ enum RecordArchive {
     // one record at a time without constructing a second in-memory library.
     static let limit = 64 * 1024 * 1024
     static let maxRecords = 100_000
-    private static let header = Data("Tide-Records/1\n".utf8)
+    private static let header = RecordArchiveWire.v1
     private static let digestSize = 32
     struct Writer {
         private var data = header
@@ -156,29 +157,26 @@ enum RecordArchive {
             data.append(row)
             totals.add(entry)
         }
-        mutating func finish() throws -> Data {
-            guard totals.count > 0 else { throw Failure.empty }
+        mutating func finish(allowEmpty: Bool = false) throws -> Data {
+            guard allowEmpty || totals.count > 0 else { throw Failure.empty }
             let digest = SHA256.hash(data: data)
             data.append(contentsOf: digest)
             return data
         }
     }
 
-    struct Verified {
+    struct Verified: Sendable {
         private let data: Data
+        private let frames: Range<Data.Index>
+        let cookies: RecordCookieBackup.Blob?
+        let cookieContext: Data?
         let totals: Totals
         var size: Int { data.count }
         init(_ bytes: Data) throws {
-            guard bytes.count <= limit else { throw Failure.tooLarge }
-            guard bytes.count > header.count + digestSize,
-                  bytes.starts(with: header),
-                  SHA256.hash(data: bytes.dropLast(digestSize)).elementsEqual(bytes.suffix(digestSize)) else {
-                throw Failure.invalid
-            }
-            data = bytes
+            let layout = try RecordArchiveWire.inspect(bytes)
             var count = Totals()
             var works = Set<String>(), downloads = Set<UUID>()
-            try Self.read(bytes) { entry in
+            try Self.read(bytes, frames: layout.frames) { entry in
                 guard count.count < maxRecords else { throw Failure.tooLarge }
                 try entry.validate()
                 switch entry {
@@ -189,13 +187,18 @@ enum RecordArchive {
                 }
                 count.add(entry)
             }
-            guard count.count > 0 else { throw Failure.empty }
+            guard count.count > 0 || layout.blob != nil else { throw Failure.empty }
+            count.cookies = layout.blob?.count ?? 0
+            data = bytes
+            frames = layout.frames
+            cookies = layout.blob
+            cookieContext = layout.context
             totals = count
         }
-        func visit(_ body: (Entry) throws -> Void) throws { try Self.read(data, body) }
-        private static func read(_ data: Data, _ body: (Entry) throws -> Void) throws {
-            let end = data.endIndex - digestSize
-            var offset = data.startIndex + header.count
+        func visit(_ body: (Entry) throws -> Void) throws { try Self.read(data, frames: frames, body) }
+        private static func read(_ data: Data, frames: Range<Data.Index>, _ body: (Entry) throws -> Void) throws {
+            let end = frames.upperBound
+            var offset = frames.lowerBound
             let decoder = JSONDecoder()
             while offset < end {
                 try Task.checkCancellation()

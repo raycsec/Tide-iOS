@@ -56,6 +56,7 @@ swiftc -parse-as-library -swift-version 5 App/RecordPickerOnce.swift Tests/Recor
 check_model build/check-record-handoff
 swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift App/RecordBackupShelf.swift Tests/RecordBackupShelfTest.swift -o build/check-record-shelf
 check_model build/check-record-shelf
+bash Scripts/unified-model-checks.sh
 cat build/activity-result.txt
 swift Scripts/icon.swift
 command -v xcodegen || brew install xcodegen

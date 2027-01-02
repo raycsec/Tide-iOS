@@ -16,33 +16,6 @@ private enum QueueDecision {
     }
 }
 
-enum QueueFilter:String,CaseIterable,Identifiable {
-    case all="全部状态",running="进行中",paused="已暂停",failed="失败",finished="已完成",album="存入相册失败",cancelled="已取消"
-    var id:String {rawValue}
-    var icon:String {
-        switch self {
-        case .all:return "tray.full"
-        case .running:return "arrow.down.circle"
-        case .paused:return "pause.circle"
-        case .failed:return "exclamationmark.circle"
-        case .finished:return "checkmark.circle"
-        case .album:return "exclamationmark.triangle"
-        case .cancelled:return "xmark.circle"
-        }
-    }
-    func matches(_ item:Transfer)->Bool {
-        switch self {
-        case .all:return true
-        case .running:return item.active
-        case .paused:return item.canResume
-        case .failed:return item.phase == .failed
-        case .finished:return item.phase == .finished
-        case .album:return item.phase == .finished && item.album && !item.saved
-        case .cancelled:return item.phase == .cancelled
-        }
-    }
-}
-
 /// Only visible active rows need byte-level updates. Resync on appearance
 /// because List may keep a recycled row offscreen without a subscription.
 private struct RunningRow<Content:View>:View {
@@ -67,6 +40,9 @@ struct QueueView:View {
     @State private var listWidth:CGFloat=0
     private struct Revision: Equatable { let records: UInt; let scope: UUID? }
     @State private var history=[Transfer]()
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var usingFilterFixture = false
+    #endif
     @State private var historyScope: UUID?
     @State private var projection=TransferProjection()
     @State private var current:Transfer?
@@ -75,8 +51,26 @@ struct QueueView:View {
     @State private var sharing:ShareFiles?
     @State private var decision:QueueDecision?
     @State private var swipe = RecordSwipeState()
-    @State private var importedCount = 0
-    @State private var importedRevision = 0
+    private struct ArchiveQuery: Equatable {
+        let search: String
+        let filter: QueueFilter
+        let locale: String
+        let revision: UInt
+    }
+    private struct ArchiveRead: Equatable { let query: ArchiveQuery; let after: UUID? }
+    private struct ArchiveWindow {
+        var query: ArchiveQuery?
+        var rows = [RecordArchive.Download]()
+        var cursor: RecordArchive.Download?
+        var shadowed = Set<UUID>()
+        var ended = false
+        var failed = false
+    }
+    @Environment(\.locale) private var locale
+    @State private var archive = ArchiveWindow()
+    @State private var archiveRevision: UInt = 0
+    @State private var visibleLimit = QueueHistory.pageSize
+    @State private var removingSnapshot: UUID?
     @State private var batchRemoval: Set<UUID>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var notice:String?
@@ -135,15 +129,19 @@ struct QueueView:View {
                 .disabled(busy)
                 .overlay {if busy {status}}
                 .task(id:Revision(records:events.recordRevision,scope:scope)){await refresh()}
-                .task(id: importedRevision) {
-                    let count = try? await Task.detached(priority: .utility) { try RecordStore.count() }.value
-                    if !Task.isCancelled, let count { importedCount = count }
+                .onReceive(events.updates.filter { $0.id == nil }) { _ in
+                    // Membership edits/reset only, not progress. Reconsider an
+                    // omitted snapshot if its local owner has actually vanished.
+                    if archive.query?.revision == archiveRevision && archive.shadowed.contains(where: { center.transfer($0) == nil }) {
+                        archiveRevision &+= 1
+                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: RecordStore.changed)) { _ in
-                    importedRevision &+= 1
+                    archiveRevision &+= 1
                 }
                 .onChange(of:destination?.id,initial:true){_,target in
                     swipe.close()
+                    visibleLimit = QueueHistory.pageSize
                     guard target != nil else{return}
                     search="";searching=false;filter = .all
                     current=nil;logItem=nil;decision=nil;notice=nil;sharing=nil
@@ -158,8 +156,8 @@ struct QueueView:View {
                     }
                 }
                 #endif
-                .onChange(of:search){_,_ in swipe.close();pruneSelection()}
-                .onChange(of:filter){_,_ in swipe.close();pruneSelection()}
+                .onChange(of:search){_,_ in visibleLimit = QueueHistory.pageSize;swipe.close();pruneSelection()}
+                .onChange(of:filter){_,_ in visibleLimit = QueueHistory.pageSize;swipe.close();pruneSelection()}
                 .onChange(of:selection){_,_ in batchRemoval=nil}
                 .onChange(of:selecting){_,_ in swipe.close();batchRemoval=nil}
                 .onChange(of:current?.id){_,_ in swipe.close()}
@@ -240,14 +238,16 @@ struct QueueView:View {
         } else {
             let running=runningRows
             let paused=pausedRows
-            let results=completed.filter(matches)
-            let showImported = importedCount > 0 && destination?.ids == nil && filter == .all && search.isEmpty
+            let window = currentArchive
+            let page = historyPage(window)
+            let results = page.rows
+            let read = page.needsArchive && !window.failed ? ArchiveRead(query: archiveQuery, after: window.cursor?.id) : nil
             List {
                 if (destination?.ids != nil || filter != .all) && (!running.isEmpty || !paused.isEmpty || !results.isEmpty) {
                     Section {
                         HStack {
                             Label(filter == .all ? tr("本次下载") : tr(filter.rawValue),systemImage:filter.icon).foregroundStyle(Color.tide)
-                            Text(String(running.count+paused.count+results.count)).monospacedDigit().foregroundStyle(.secondary)
+                            Text(String(running.count+paused.count+results.count) + (page.hasMore ? "+" : "")).monospacedDigit().foregroundStyle(.secondary)
                             Spacer()
                             Button("显示全部",action:showAll).buttonStyle(.borderless)
                         }.font(.subheadline)
@@ -283,41 +283,42 @@ struct QueueView:View {
                         }
                     }
                 }
-                if showImported {
-                    Section {
-                        NavigationLink {
-                            ImportedDownloads()
-                        } label: {
-                            Label("导入的下载记录", systemImage: "archivebox")
-                                .badge(importedCount)
-                        }
-                    }
-                }
                 if !results.isEmpty {
                     Section {
-                        ForEach(results.enumerated(),id:\.element.id){i,t in
-                            row(t).observeDepth(depth,id:t.id,offset:running.count+paused.count+i)
+                        ForEach(results.enumerated(),id:\.element.id){i,item in
+                            historyRow(item).observeDepth(depth,id:item.id,offset:running.count+paused.count+i)
                         }
                     }
                 }
+                if window.failed {
+                    ReadRetryBanner(source: .downloads) { archive.failed = false }
+                }
+                if read != nil {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if page.hasMore && (!window.failed || window.rows.isEmpty) {
+                    Button("加载更多") { visibleLimit += QueueHistory.pageSize }
+                        .accessibilityIdentifier("queue.loadMore")
+                }
             }
+            .task(id: read) { if let read { await readArchive(read) } }
             .id(destination?.id)
             .jumpToTop(depth,first:running.first?.id ?? paused.first?.id ?? results.first?.id,
                        last:results.last?.id ?? paused.last?.id ?? running.last?.id,count:running.count+paused.count+results.count)
-            .refreshable{await center.reload(requireFresh:true);center.reconcileStalled()}
+            .refreshable{archiveRevision &+= 1;await center.reload(requireFresh:true);center.reconcileStalled()}
             .overlay {
                 if let ids=destination?.ids, !ids.contains(where:{center.transfer($0) != nil}) {
                     ContentUnavailableView {
                         Label("相关下载记录已移除。",systemImage:"tray")
                     } actions:{Button("显示全部",action:showAll)}
-                } else if center.rows.isEmpty && !showImported && search.isEmpty {
-                    ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))
-                } else if running.isEmpty && paused.isEmpty && results.isEmpty {
+                } else if running.isEmpty && paused.isEmpty && results.isEmpty && read == nil && !window.failed {
                     if filter != .all {
                         ContentUnavailableView {
                             Label("无匹配的下载",systemImage:"line.3.horizontal.decrease.circle")
                         } description:{Text(tr(filter.rawValue))} actions:{Button("显示全部",action:showAll)}
                     }else if !search.isEmpty {ContentUnavailableView.search(text:search)}
+                    else if center.rows.isEmpty {
+                        ContentUnavailableView("暂无下载",systemImage:"arrow.down.circle",description:Text("选择图片或视频后，进度会显示在这里。"))
+                    }
                 }
             }
             .searchable(text:$search,isPresented:$searching,placement:.navigationBarDrawer(displayMode:.automatic),prompt:"搜索标题或平台")
@@ -341,7 +342,7 @@ struct QueueView:View {
                     Button("选择"){selecting=true}.disabled(busy)
                 }
             }
-            if !center.rows.isEmpty || filter != .all {
+            if !center.rows.isEmpty || !archive.rows.isEmpty || filter != .all || !search.isEmpty {
                 ToolbarItem(placement:.topBarTrailing) {
                     Menu {
                         Picker("下载状态",selection:$filter){
@@ -534,6 +535,93 @@ struct QueueView:View {
 
     }
 
+    private var archiveQuery: ArchiveQuery {
+        ArchiveQuery(search: search, filter: filter, locale: locale.identifier, revision: archiveRevision)
+    }
+
+    private var currentArchive: ArchiveWindow {
+        // A notification/deep link is scoped to actual local tasks. V1 also
+        // has no field that can establish a historical album-write failure.
+        if scope != nil || filter == .album { return ArchiveWindow(ended: true) }
+        return archive.query == archiveQuery ? archive : ArchiveWindow()
+    }
+
+    private func historyPage(_ window: ArchiveWindow) -> QueueHistory.Page {
+        // On an initial read failure keep the local list usable. A failed
+        // append keeps its already published prefix and can retry in place.
+        QueueHistory.window(local: completed, archive: window.rows,
+                            frontier: window.cursor, archiveEnded: window.ended || (window.failed && window.rows.isEmpty),
+                            limit: scope == nil ? visibleLimit : .max,
+                            localMatches: { item in
+                                guard matches(item) else { return false }
+                                #if DEBUG && targetEnvironment(simulator)
+                                if usingFilterFixture { return true }
+                                #endif
+                                // The asynchronous content-dedup projection may lag a
+                                // removal/retry. Do not show a stale local copy alongside
+                                // its snapshot or in both the live and history sections.
+                                guard let live = center.transfer(item.id) else { return false }
+                                return live.generation == item.generation && live.phase == item.phase
+                            }, owns: { center.transfer($0) != nil })
+    }
+
+    @ViewBuilder private func historyRow(_ item: QueueHistoryRow) -> some View {
+        switch item {
+        case .local(let live): row(live)
+        case .snapshot(let snapshot):
+            DownloadSnapshotRow(item: snapshot, swipe: $swipe,
+                                share: { sharing = ShareFiles(files: [$0]) },
+                                remove: { removeSnapshot(snapshot.id) })
+                .disabled(removingSnapshot != nil)
+        }
+    }
+
+    /// Keyed by query and raw database cursor, not the transfer revision.
+    /// Byte events only update RunningRow. A new live ID is suppressed at
+    /// display time even if this worker has already read its snapshot.
+    private func readArchive(_ read: ArchiveRead) async {
+        let cursor = currentArchive.cursor
+        guard read.query == archiveQuery, cursor?.id == read.after else { return }
+        if cursor == nil && !read.query.search.isEmpty {
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        }
+        let worker = Task.detached(priority: .userInitiated) {
+            try RecordStore.page(before: cursor, search: read.query.search, limit: QueueHistory.pageSize + 1,
+                                 matching: { read.query.filter.matches($0) })
+        }
+        let outcome = await withTaskCancellationHandler { await worker.result } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, scope == nil, read.query == archiveQuery,
+              currentArchive.cursor?.id == read.after else { return }
+        var updated = archive.query == read.query ? archive : ArchiveWindow(query: read.query)
+        switch outcome {
+        case .success(let page):
+            let batch = page.prefix(QueueHistory.pageSize)
+            for item in batch {
+                // Do not retain or repeatedly walk a whole library of
+                // suppressed payloads just to fill one visible page.
+                if center.transfer(item.id) != nil { updated.shadowed.insert(item.id) }
+                else { updated.rows.append(item) }
+            }
+            updated.cursor = batch.last ?? cursor
+            updated.ended = page.count <= QueueHistory.pageSize
+            updated.failed = false
+        case .failure: updated.failed = true
+        }
+        archive = updated
+    }
+
+    private func removeSnapshot(_ id: UUID) {
+        guard removingSnapshot == nil, center.transfer(id) == nil else { return }
+        removingSnapshot = id
+        Task { @MainActor in
+            defer { removingSnapshot = nil }
+            do {
+                try await Task.detached(priority: .userInitiated) { try RecordStore.delete(id) }.value
+                NotificationCenter.default.post(name: RecordStore.changed, object: nil)
+            } catch { notice = tr("无法读写记录。请检查文件和可用空间后重试。") }
+        }
+    }
+
     private func refresh() async {
         if let scope {
             history=rows{!$0.active && !$0.canResume}
@@ -542,7 +630,7 @@ struct QueueView:View {
             return
         }
         guard let result=await projection.build(from:center,including:{!$0.active && !$0.canResume},using:{
-            Transfer.deduplicated($0,shouldCancel:{Task.isCancelled})
+            QueueHistory.sortedLocal(Transfer.deduplicated($0,shouldCancel:{Task.isCancelled}))
         }) else{return}
         history=result
         historyScope=nil
@@ -550,6 +638,7 @@ struct QueueView:View {
         #if DEBUG && targetEnvironment(simulator)
         let args=ProcessInfo.processInfo.arguments
         if args.contains("-TideUITest") && args.contains("-QueueFilterProbe") {
+            usingFilterFixture = true
             let preview=SimulatorProbe.example().images[0].urls[0]
             history=BatchProbe.makePosts(preview).prefix(2).compactMap { result -> Transfer? in
                 guard let post=result.post,let asset=post.images.first ?? post.videos.first else{return nil}

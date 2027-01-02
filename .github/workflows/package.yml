@@ -11,7 +11,7 @@ permissions:
   actions: read
 jobs:
   resign:
-    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview' && github.ref != 'refs/heads/verify/tide74-compat-install' && github.ref != 'refs/heads/verify/tide74-compat-install2'
+    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview' && github.ref != 'refs/heads/verify/tide74-compat-install' && github.ref != 'refs/heads/verify/tide74-compat-install2' && github.ref != 'refs/heads/feature/tide75-unified-restore'
     runs-on: macos-26
     timeout-minutes: 6
     steps:
@@ -217,3 +217,67 @@ jobs:
           path: compat-artifact/
           retention-days: 7
           if-no-files-found: error
+
+  # No default-branch edit is required to register a new workflow. This job
+  # uses the existing manual workflow/input, but never uses its re-sign path.
+  unified75-candidate:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'raycsec/Tide-iOS' &&
+      github.actor == github.repository_owner && github.event.repository.private == false &&
+      github.ref == 'refs/heads/feature/tide75-unified-restore' && github.run_attempt == '1' &&
+      (inputs.build == format('unified75:{0}', github.sha) || inputs.build == format('unified75-ui:{0}', github.sha))
+    runs-on: xcode-27
+    timeout-minutes: 65
+    permissions: {contents: read}
+    concurrency:
+      group: tide75-manual-candidate
+      cancel-in-progress: false
+    env:
+      REQUEST: ${{ inputs.build }}
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Admit the exact owner-reviewed source, runner and candidate gates
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 -B Scripts/Compat75/candidate.py guard "$REQUEST"
+          python3 -B -m unittest discover -s Scripts/Compat75 -p 'test_*.py'
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.3\nBuild version 27C47')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.3
+      - name: Stage the reviewed commit, run all build gates, compile unsigned device app and both extensions
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          stage=$(python3 -B Scripts/Compat75/candidate.py stage "$REQUEST")
+          (cd "$stage"; bash Scripts/build.sh)
+          mkdir tide75-output
+          name=Tide-1.9.1-b75-Compat-TEST-ONLY-Unsigned.ipa
+          cp "$stage/out/Tide.ipa" "tide75-output/$name"
+          cp "$stage/out/Build.txt" tide75-output/
+          { xcodebuild -version; xcodegen --version; xcrun --sdk iphoneos --show-sdk-version; } > tide75-output/Toolchain.txt
+          cp Scripts/Compat75/README.md tide75-output/READ-ME.md
+          python3 -B Scripts/Compat75/candidate.py verify "$REQUEST" "tide75-output/$name" > tide75-output/Candidate.json
+          printf '%s\n' '{"result":"not-run","physicalDeviceTested":false}' > tide75-output/UI-evidence.json
+          (cd tide75-output; shasum -a 256 "$name" > SHA256SUMS)
+      - name: Run the optional mixed-backup UI case on a fresh exact simulator; no runtime download
+        if: startsWith(inputs.build, 'unified75-ui:')
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          stage="$(python3 -B Scripts/Compat74/channel.py runner-root)/tide75-candidate"
+          bash "$stage/Scripts/Compat75/ui.sh"
+          cp "$stage/build/unified75/UI-evidence.json" tide75-output/UI-evidence.json
+      - name: Retain only the verified unsigned test artifact and scoped evidence
+        uses: actions/upload-artifact@v6
+        with:
+          name: Tide75-COMPAT-TEST-ONLY-unsigned-${{ github.run_id }}
+          path: tide75-output/
+          if-no-files-found: error
+          retention-days: 3

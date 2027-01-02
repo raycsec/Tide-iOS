@@ -21,6 +21,8 @@ struct RecordBackupView: View {
     @State private var selectedFolder: RecordImportFolder?
     @State private var preview: RecordArchive.Verified?
     @State private var result: RecordArchive.Totals?
+    @State private var cookiePreview: RecordCookieBackup.Outcome?
+    @State private var cookieReport: RecordCookieBackup.Outcome?
     @State private var latest: URL?
     @State private var failure: String?
     @State private var progress: String?
@@ -68,17 +70,36 @@ struct RecordBackupView: View {
         } else if let backup = preview {
             Section {
                 counts(backup.totals)
+                if let blob = backup.cookies, let context = backup.cookieContext {
+                    Group {
+                        if let issue = cookiePreview?.issue {
+                            Text(cookieExplanation(issue))
+                        } else {
+                            Text("备份含受保护的本机偏好 Cookie。确认合并时仅补回缺失项，并保留当前登录状态。")
+                        }
+                    }
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .task(id: context + blob.sealed) {
+                        let report = await RecordCookieBackup.preflight(blob, context: context)
+                        if !Task.isCancelled { cookiePreview = report }
+                    }
+                }
                 LabeledContent("备份大小", value: DiskReport.bytes(Int64(backup.size)))
                 Button("合并导入") { merge(backup) }.accessibilityIdentifier("records.merge")
                 Button("取消", role: .cancel) { preview = nil }.accessibilityIdentifier("records.discard")
             } header: { Text("待导入") } footer: {
-                Text("保留本机记录，合并收藏，跳过重复项。导入的下载仅供查阅，不会重启任务或写入相册。")
+                Text("保留本机记录；历史、收藏和下载历史一次合并，跳过重复项。不会重新下载或写入相册。")
             }
         } else if let result {
             Section {
                 counts(result)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("records.result")
+                if let report = cookieReport {
+                    if report.kept > 0 { LabeledContent("保留本机 Cookie", value: report.kept.formatted()) }
+                    if report.skipped > 0 { LabeledContent("跳过的 Cookie", value: report.skipped.formatted()) }
+                    if let issue = report.issue { Text(cookieExplanation(issue)).font(.footnote) }
+                }
                 if let latest {
                     Button { sheet = .share(ShareFiles(files: [latest])) } label: {
                         Label("分享备份文件", systemImage: "square.and.arrow.up")
@@ -86,7 +107,7 @@ struct RecordBackupView: View {
                     .accessibilityIdentifier("records.exportShare")
                 }
             } header: { Text(latest == nil ? tr("本次新增") : tr("已导出")) } footer: {
-                if latest == nil { Text("可在「下载」中查看导入的下载记录。已存在的记录不会重复添加。") }
+                if latest == nil { Text("下载历史已并入「下载」列表。重复导入不会产生重复记录。") }
             }
         }
         if waitingForPicker && progress == nil && failure == nil {
@@ -99,7 +120,7 @@ struct RecordBackupView: View {
         }
         if preview == nil {
             Section {
-                Button(action: exportFile) { Label("导出记录", systemImage: "square.and.arrow.up") }
+                Button(action: exportFile) { Label("导出记录与本机偏好 Cookie", systemImage: "square.and.arrow.up") }
                     .accessibilityIdentifier("records.export")
                 Button {
                     failure = nil
@@ -119,7 +140,7 @@ struct RecordBackupView: View {
                 } label: { Label("选择备份所在文件夹", systemImage: "folder") }
                 .accessibilityIdentifier("records.pickFolder")
             } header: { Text("历史、收藏与下载记录") } footer: {
-                Text("包含标题、来源链接、时间和下载状态。不会备份媒体文件、缩略图、离线详情、登录数据或续传分片。备份未加密，请妥善保管。")
+                Text("历史、收藏及下载记录未加密。仅支持哔哩哔哩画质及 YouTube 语言偏好，Cookie 由本机当前应用加密保存。不含登录凭据、媒体文件或续传分片。")
             }
             Section {
                 Text("从文件导入：点「浏览」，进入保存备份的位置，然后点 .tidebackup 文件。若文件变灰，请用「选择备份所在文件夹」，在系统界面选中父文件夹，返回后再点文件。")
@@ -162,8 +183,9 @@ struct RecordBackupView: View {
 
     @ViewBuilder private func counts(_ totals: RecordArchive.Totals) -> some View {
         LabeledContent("历史记录", value: totals.history.formatted()).accessibilityIdentifier("records.history")
-        LabeledContent("收藏", value: totals.favorites.formatted())
-        LabeledContent("下载记录", value: totals.downloads.formatted())
+        LabeledContent("收藏", value: totals.favorites.formatted()).accessibilityIdentifier("records.favorites")
+        LabeledContent("下载记录", value: totals.downloads.formatted()).accessibilityIdentifier("records.downloads")
+        LabeledContent("偏好 Cookie", value: totals.cookies.formatted()).accessibilityIdentifier("records.cookies")
     }
 
     private func perform(_ status: String, _ task: @escaping @MainActor () async throws -> Void) {
@@ -172,6 +194,8 @@ struct RecordBackupView: View {
         failure = nil
         latest = nil
         result = nil
+        cookieReport = nil
+        cookiePreview = nil
         Task { @MainActor in
             defer { progress = nil }
             do { try await task() } catch { report(error) }
@@ -182,12 +206,21 @@ struct RecordBackupView: View {
         perform("正在导出记录…") {
             let rows = try await Transfers.shared.recordsForBackup()
             await HistoryItem.waitForIndex()
-            let outcome = try await Task.detached(priority: .userInitiated) {
-                let (bytes, totals) = try RecordStore.export(rows)
-                return (try RecordFiles.save(bytes), totals)
+            let (records, counts) = try await Task.detached(priority: .userInitiated) {
+                try RecordStore.export(rows, allowEmpty: true)
             }.value
-            latest = outcome.0
-            result = outcome.1
+            let context = Data(records.suffix(RecordArchiveWire.digestSize))
+            // One explicit, labeled export. No background capture, and a key
+            // failure cannot silently replace the previous complete backup.
+            let blob = try await RecordCookieBackup.capture(context: context)
+            let output = try await Task.detached(priority: .userInitiated) {
+                let bytes = try RecordArchiveWire.finish(records, rowCount: counts.count, blob: blob)
+                return try RecordFiles.save(bytes)
+            }.value
+            var totals = counts
+            totals.cookies = blob?.count ?? 0
+            latest = output
+            result = totals
         }
     }
 
@@ -231,9 +264,18 @@ struct RecordBackupView: View {
         perform("正在合并记录…") {
             let rows = try await Transfers.shared.recordsForBackup()
             await HistoryItem.waitForIndex()
-            result = try await Task.detached(priority: .userInitiated) {
+            var totals = try await Task.detached(priority: .userInitiated) {
                 try RecordStore.merge(backup, localIDs: Set(rows.map(\.id)))
             }.value
+            // Never write cookies until the history transaction has committed.
+            // WebKit is not a SQLite participant; report partial cookie
+            // recovery separately and never undo/replace good local records.
+            if let blob = backup.cookies, let context = backup.cookieContext {
+                let report = await RecordCookieBackup.restore(blob, context: context)
+                cookieReport = report
+                totals.cookies = report.added
+            }
+            result = totals
             preview = nil
             RecordImportTrace.mark("merge-finished")
             NotificationCenter.default.post(name: HistoryItem.historyUpdated, object: nil)
@@ -241,9 +283,22 @@ struct RecordBackupView: View {
         }
     }
 
+    private func cookieExplanation(_ issue: RecordCookieBackup.Issue) -> String {
+        switch issue {
+        case .unavailable: return tr("无法用本机应用密钥恢复 Cookie。历史记录不受影响。")
+        case .invalid: return tr("Cookie 数据验证失败，未写入无效项。")
+        case .writeFailed: return tr("部分 Cookie 未能写入。请检查可用空间后重试。")
+        case .cancelled: return tr("Cookie 恢复已中断；可重新导入，不会重复添加。")
+        }
+    }
+
     private func report(_ error: Error) {
         switch error {
         case is CancellationError, CocoaError.userCancelled: return
+        case RecordCookieBackup.Issue.invalid:
+            failure = tr("Cookie 数据验证失败，未写入无效项。")
+        case RecordCookieBackup.Issue.unavailable:
+            failure = tr("无法使用本机偏好 Cookie 密钥，原备份未被替换。请解锁设备后重试。")
         case RecordFilePickerPresenter.Failure.unavailable:
             failure = tr("暂时无法打开文件选择器，请稍后重试。")
         case RecordFilePickerPresenter.Failure.noSelection:

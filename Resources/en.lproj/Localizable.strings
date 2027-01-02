@@ -914,3 +914,18 @@
 "浏览拾流文件夹" = "Browse Tide folders";
 "备份在拾流的其他文件夹？无需移动或复制，直接选择即可。" = "Backup in another Tide folder? Select it here without moving or copying it.";
 "拾流文件夹" = "Tide folders";
+
+"备份含受保护的本机偏好 Cookie。确认合并时仅补回缺失项，并保留当前登录状态。" = "This backup includes protected preferences for this device. Merging restores only missing cookies and leaves your current sign-ins unchanged.";
+"保留本机记录；历史、收藏和下载历史一次合并，跳过重复项。不会重新下载或写入相册。" = "Merge history, favorites, and downloads together. Existing records are kept. Nothing is downloaded again or added to Photos.";
+"保留本机 Cookie" = "Kept on this device";
+"跳过的 Cookie" = "Cookies skipped";
+"下载历史已并入「下载」列表。重复导入不会产生重复记录。" = "Restored downloads appear in Downloads. Importing again won’t create duplicates.";
+"导出记录与本机偏好 Cookie" = "Export Records and Device Preference Cookies";
+"历史、收藏及下载记录未加密。仅支持哔哩哔哩画质及 YouTube 语言偏好，Cookie 由本机当前应用加密保存。不含登录凭据、媒体文件或续传分片。" = "History, favorites, and download records are not encrypted. Only Bilibili video quality and YouTube language preference cookies are supported and encrypted for this app on this device. Sign-in credentials, media, and partial downloads are excluded.";
+"偏好 Cookie" = "Preference cookies";
+"无法用本机应用密钥恢复 Cookie。历史记录不受影响。" = "The cookies could not be restored with this app’s device key. Your history was not affected.";
+"Cookie 数据验证失败，未写入无效项。" = "Cookie validation failed. No invalid cookie was written.";
+"部分 Cookie 未能写入。请检查可用空间后重试。" = "Some cookies could not be written. Check available storage and try again.";
+"Cookie 恢复已中断；可重新导入，不会重复添加。" = "Cookie restoration was interrupted. Import again to retry without duplicates.";
+"备份时：%@" = "At backup: %@";
+"无法使用本机偏好 Cookie 密钥，原备份未被替换。请解锁设备后重试。" = "This device’s preference-cookie key is unavailable. Your previous backup was left intact. Unlock the device and try again.";
