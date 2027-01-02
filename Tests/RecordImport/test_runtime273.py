@@ -144,7 +144,7 @@ class NativeProof(unittest.TestCase):
 
     def test_environment_and_artifact_scope(self):
         workflow=(ROOT/".github/workflows/record-import-273.yml").read_text()
-        for required in ("runs-on: xcode-27\n","branches: [verify/tide74-ios273-targeted]","github.event.repository.private == false",
+        for required in ("runs-on: xcode-27\n","branches: [verify/tide74-ios273-xcresult]","github.event.repository.private == false",
                          "github.run_attempt == '1'","TIDE_EXACT_RUNTIME273: '1'","record-import-check.sh all",
                          "timeout-minutes: 180","out/record-import/","build/record-import/*.xcresult"):
             self.assertIn(required,workflow)

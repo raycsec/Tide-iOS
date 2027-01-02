@@ -43,7 +43,7 @@ def admitted(root, ctx):
 
 def simctl(args, *, timeout, stage, stream=False):
     # Never set device identity from the host environment. Only named, nonsecret
-    # keys are queried, and diagnostic errors do not copy environment dumps.
+    # sources of identity are used, with no host environment overrides.
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("SIMCTL_CHILD_", "SIMULATOR_"))}
     try:
@@ -76,7 +76,7 @@ def create_device(root, group, *, call=simctl):
     return uid
 
 
-def prove_boot(root, group, device, *, call=simctl):
+def created_device(root, group, device):
     require(group in GROUPS, "Unknown group")
     ctx = context()
     registration = admitted(root, ctx)
@@ -86,43 +86,43 @@ def prove_boot(root, group, device, *, call=simctl):
                         "name": f"TideImport-{ctx['runID']}-{ctx['attempt']}-{group}",
                         "requestedType": PHONE, "requestedRuntime": registration["identifier"]},
             "Creation identity, run or destination mismatch")
+    return created
+
+
+def boot_record(created):
+    # Bootstatus is a real launch witness, NOT an OS identity or XCTest pass.
+    return {**created, "bootstatusCompleted": True, "evidence": "explicit-create-and-bootstatus",
+            "destinationVerification": "pending-xcresult"}
+
+
+def prove_boot(root, group, device, *, call=simctl):
+    created = created_device(root, group, device)
+    uid = created["simulatorUDID"]
     receipt_file = root / (group + "-boot.json")
     progress_file = root / (group + "-boot-stage.json")
-    require(not receipt_file.exists() and not progress_file.exists(), "Previous probe for this group")
-    progress = {**ctx, "group": group, "simulatorUDID": uid, "bootstatusCompleted": False,
-                "verifiedFields": [], "result": "not-yet-verified", "stage": "bootstatus"}
+    require(not receipt_file.exists() and not progress_file.exists(), "Previous launch for this group")
+    progress = {**context(), "group": group, "simulatorUDID": uid, "stage": "bootstatus",
+                "bootstatusCompleted": False, "destinationVerification": "pending-xcresult"}
     write_record(progress_file, progress, exclusive=True)
     try:
         call(["bootstatus", uid, "-b"], timeout=240, stage="bootstatus", stream=True)
-        progress["bootstatusCompleted"] = True
-        values = {}
-        # Each command addresses this exact created UUID. Missing/timeout/wrong
-        # build is a BLOCK, never a substitute SDK/host/"booted" alias or retry.
-        for key, expected in (("SIMULATOR_UDID", uid), ("SIMULATOR_DEVICE_NAME", created["name"]),
-                              ("SIMULATOR_RUNTIME_VERSION", registration["version"]),
-                              ("SIMULATOR_RUNTIME_BUILD_VERSION", registration["buildversion"])):
-            progress["stage"] = "getenv:" + key
-            write_record(progress_file, progress)
-            observed = call(["getenv", uid, key], timeout=45, stage=progress["stage"])
-            require(bool(observed), "Target did not report " + key)
-            if key == "SIMULATOR_UDID":
-                observed = str(UUID(observed))
-            require(observed == expected, "Incorrect target " + key)
-            values[key] = observed
-            progress["verifiedFields"].append(key)
-        receipt = {**ctx, "group": group, "simulatorUDID": values["SIMULATOR_UDID"],
-                   "runtimeID": registration["identifier"], "phoneType": created["requestedType"],
-                   "osVersion": values["SIMULATOR_RUNTIME_VERSION"],
-                   "osBuild": values["SIMULATOR_RUNTIME_BUILD_VERSION"],
-                   "deviceName": values["SIMULATOR_DEVICE_NAME"], "evidence": "target-getenv-after-bootstatus"}
+        progress.update(stage="bootstatus-complete", bootstatusCompleted=True)
+        receipt = boot_record(created)
         write_record(receipt_file, receipt, exclusive=True)
-        progress.update(stage="target-identity-verified", result="verified")
         print(json.dumps(receipt))
     except (OSError, ValueError) as exc:
-        progress["result"] = "blocked:" + type(exc).__name__
+        progress["stage"] = "blocked:" + type(exc).__name__
         raise
     finally:
         write_record(progress_file, progress)
+
+
+def checked_launch(root, label, group):
+    require(label in GROUPS | SETUP and group == label.removesuffix("-Publish"), "Unexpected test group")
+    receipt = json.loads((root / (group + "-boot.json")).read_text())
+    created = created_device(root, group, receipt["simulatorUDID"])
+    require(receipt == boot_record(created), "Missing the exact current bootstatus witness")
+    return receipt
 
 
 def result(label, receipt, report):
@@ -139,8 +139,10 @@ def result(label, receipt, report):
     require(d.get("platform") == "iOS Simulator" and d.get("architecture") == "arm64"
             and d.get("osVersion") == VERSION and d.get("osBuildNumber") == BUILD
             and d.get("deviceId", "").lower() == receipt["simulatorUDID"], "Native result is not the exact admitted device")
-    return {"group": label, "simulatorUDID": receipt["simulatorUDID"], "osVersion": VERSION, "osBuild": BUILD,
-            "passed": n, "skipped": 0, "failed": 0}
+    return {"group": label, "simulatorUDID": d["deviceId"].lower(), "osVersion": d["osVersion"],
+            "osBuild": d["osBuildNumber"], "architecture": d["architecture"], "platform": d["platform"],
+            "evidence": "xcresulttool-test-results-summary", "passed": c["passedTests"],
+            "skipped": c["skippedTests"], "failed": c["failedTests"]}
 
 
 def aggregate(proofs):
@@ -150,7 +152,9 @@ def aggregate(proofs):
     for name, expected in (GROUPS | SETUP).items():
         p = by_name[name]
         require(p["passed"] == expected and p["skipped"] == p["failed"] == 0
-                and p["osVersion"] == VERSION and p["osBuild"] == BUILD, "Group proof invalid")
+                and p["osVersion"] == VERSION and p["osBuild"] == BUILD and p["architecture"] == "arm64"
+                and p["platform"] == "iOS Simulator" and p["evidence"] == "xcresulttool-test-results-summary",
+                "Group proof invalid")
     ids = {name: by_name[name]["simulatorUDID"] for name in GROUPS}
     require(len(set(ids.values())) == len(ids), "Files/registration state reused across native groups")
     for group in SETUP:
@@ -174,21 +178,27 @@ def main(argv):
         prove_boot(root, argv[2], argv[3])
     elif mode == "result":
         label, group = argv[2:]
-        require(label in GROUPS | SETUP and group in GROUPS, "Unexpected test group")
-        receipt = json.loads((root / (group + "-boot.json")).read_text())
-        require(receipt.get("evidence") == "target-getenv-after-bootstatus" and
-                receipt.get("group") == group and receipt.get("osVersion") == VERSION and
-                receipt.get("osBuild") == BUILD and
-                all(receipt.get(k) == v for k, v in context().items()), "Missing current targeted boot proof")
+        receipt = checked_launch(root, label, group)
+        proof_path = root / (label + "-proof.json")
+        require(not proof_path.exists(), "Duplicate XCTest proof")
         raw = subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary",
                                        "--path", "build/record-import/" + label + ".xcresult"], timeout=120)
         report = json.loads(raw)
         # Keep actual counts on a failure, without a success receipt.
         summary = {k: report.get(k) for k in ("result","totalTestCount","passedTests","failedTests","skippedTests")}
+        summary["devicesAndConfigurations"] = [
+            {k: c.get("device", {}).get(k) for k in ("deviceId", "osVersion", "osBuildNumber", "architecture", "platform")}
+            for c in report.get("devicesAndConfigurations", [])]
         output(root / (label + "-summary.json"), summary)
-        output(root / (label + "-proof.json"), result(label, receipt, report))
+        write_record(proof_path, {**context(), **result(label, receipt, report)}, exclusive=True)
     elif mode == "aggregate":
-        output(root / "exact-acceptance.json", aggregate([json.loads(p.read_text()) for p in root.glob("*-proof.json")]))
+        proofs = [json.loads(p.read_text()) for p in root.glob("*-proof.json")]
+        ctx = context()
+        for proof in proofs:
+            require(all(proof.get(k) == v for k, v in ctx.items()), "Stale XCResult proof")
+            launch = checked_launch(root, proof["group"], proof["group"].removesuffix("-Publish"))
+            require(launch["simulatorUDID"] == proof["simulatorUDID"], "Result/launch destination mismatch")
+        output(root / "exact-acceptance.json", {**ctx, **aggregate(proofs)})
     else:
         raise ValueError("Unknown operation")
 

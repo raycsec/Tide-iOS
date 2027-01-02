@@ -6,8 +6,27 @@ export HOMEBREW_NO_AUTO_UPDATE=1
 mkdir -p build/record-import out/record-import Generated
 work="$PWD/build/record-import"
 out="$PWD/out/record-import"
+# No diagnostic host query is required between boot and compilation. Bound
+# the actual work instead; its failure remains a failure, not an inferred pass.
+current_group=preflight
+native_operation() {
+    local stage="$1"; shift
+    if [[ "${TIDE_EXACT_RUNTIME273:-0}" == 1 ]]; then
+        python3 -B Scripts/record-native-command.py "$stage" "$current_group" "$@"
+    else
+        "$@"
+    fi
+}
+device_operation() {
+    local op="$1" stage="$1"; shift
+    [[ "$op" != spawn ]] || stage=stage-logs
+    native_operation "$stage" xcrun simctl "$op" "$@"
+}
 capture_build() {
     local label="$1"; shift
+    if [[ "${TIDE_EXACT_RUNTIME273:-0}" == 1 && "$1" == xcodebuild ]]; then
+        set -- python3 -B Scripts/record-native-command.py "$label" "$current_group" "$@"
+    fi
     bash Scripts/record-import-build-stage.sh "$label" "$work/$label.log" "$out/$label-diagnostics.txt" "$@"
 }
 if [[ "${1:-all}" == "fixture-typecheck" ]]; then
@@ -72,9 +91,10 @@ fi
 # while verification found the real export in the *new* container.
 device=""
 new_device() {
+    current_group="$1"
     if [[ "$exact" == 1 ]]; then
         # One explicitly bound new device per group; no "booted" alias or
-        # global post-boot inventory. The child proof gates all product work.
+        # global post-boot inventory. Final exact destination proof is mandatory in each XCResult.
         device=$(python3 -B Scripts/record-runtime-proof.py create "$1")
         python3 -B Scripts/record-runtime-proof.py boot "$1" "$device"
     else
@@ -86,9 +106,11 @@ new_device() {
           -derivedDataPath "$work/DD" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -parallel-testing-enabled NO)
 }
 clean_device() {
+    # Leave evidence even when the service no longer answers. Never kill the
+    # host service or delete another simulator to make a test pass.
     if [[ -n "$device" ]]; then
-        xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
-        xcrun simctl delete "$device" >/dev/null 2>&1 || true
+        device_operation shutdown "$device" >/dev/null 2>&1 || true
+        device_operation delete "$device" >/dev/null 2>&1 || true
         device=""
     fi
 }
@@ -123,8 +145,8 @@ print(json.dumps({"handler": app["CFBundleIdentifier"], "external_source": sourc
                   "backup_uti": registered, "file_type_roles": app["CFBundleDocumentTypes"]}))
 PLISTS
 prepare_external_source() {
-    xcrun simctl install "$device" "$source_app"
-    source_container=$(xcrun simctl get_app_container "$device" app.raysec.tide.test-import-source data)
+    device_operation install "$device" "$source_app"
+    source_container=$(device_operation get_app_container "$device" app.raysec.tide.test-import-source data)
     # Write a single synthetic, private seed only. The helper itself will
     # publish each document through an actual user-confirmed native export.
     mkdir -p "$source_container/Library/Application Support"
@@ -136,7 +158,7 @@ from make_fixtures import archive
 with Path(sys.argv[1]).open("xb") as f:
     f.write(archive())
 FIXTURES
-    xcrun simctl launch "$device" app.raysec.tide.test-import-source
+    device_operation launch "$device" app.raysec.tide.test-import-source
 }
 # Run fixture setup as its own real UI test. This isolates provider setup
 # failures from the import result and gives us an independent byte baseline.
@@ -154,7 +176,7 @@ ROOT
 )
     # No broad filesystem search: only the native export receipt's synthetic
     # file names are checked under this specific disposable simulator.
-    if ! xcodebuild "${args[@]}" -only-testing:TideViewerTests/RecordImportControls/testPublishFixtureThroughSystemFiles \
+    if ! native_operation fixture-publish xcodebuild "${args[@]}" -only-testing:TideViewerTests/RecordImportControls/testPublishFixtureThroughSystemFiles \
           -resultBundlePath "$work/$label-Publish.xcresult" test-without-building > "$work/$label-Publish.log" 2>&1; then
         grep -E 'TIDEFILES |Test Case |error:|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)' \
             "$work/$label-Publish.log" > "$out/$label-Publish.txt" || true
@@ -180,8 +202,8 @@ run_group() {
     # navigation history, installed app container, or first-login state.
     if [[ -z "$device" ]]; then new_device "$label"; fi
     prepare_external_source
-    xcrun simctl install "$device" "$app_bundle"
-    container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
+    device_operation install "$device" "$app_bundle"
+    container=$(device_operation get_app_container "$device" app.raysec.tide data)
     mkdir -p "$container/Documents"
     python3 -B Tests/RecordImport/make_fixtures.py "$container/Documents"
     case "$label" in
@@ -195,11 +217,15 @@ run_group() {
     test ! -e "$container/Documents/记录备份/拾流记录.tidebackup"
     local start_time
     start_time="$(date '+%Y-%m-%d %H:%M:%S')"
-    xcrun simctl privacy "$device" revoke photos app.raysec.tide
-    xcodebuild "${args[@]}" "${filters[@]}" -resultBundlePath "$work/$label.xcresult" test-without-building > "$work/$label.log" 2>&1 || rc=$?
+    device_operation privacy "$device" revoke photos app.raysec.tide
+    native_operation product-tests xcodebuild "${args[@]}" "${filters[@]}" -resultBundlePath "$work/$label.xcresult" test-without-building > "$work/$label.log" 2>&1 || rc=$?
+    # Capture the mandatory actual destination before optional diagnostic logs.
+    if [[ "$exact" == 1 ]]; then
+        python3 -B Scripts/record-runtime-proof.py result "$label" "$label" || status=1
+    fi
     # Only our own static stage names/numeric codes from this disposable
     # simulator. Do not collect general unified logs or File Provider URLs.
-    xcrun simctl spawn "$device" log show --style compact --info --start "$start_time" --predicate \
+    device_operation spawn "$device" log show --style compact --info --start "$start_time" --predicate \
         'subsystem == "app.raysec.tide" AND category == "RecordImport"' \
         > "$out/$label-stages.log" 2>/dev/null || true
     grep -E 'TIDEFILES |Test Case |error:|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)' "$work/$label.log" > "$out/$label.txt" || true
@@ -209,10 +235,7 @@ run_group() {
         if ! grep -E "Test Case .*${suite}[. ].*${method}.*passed" "$out/$label.txt" >/dev/null; then status=1; fi
     done
     if ! grep -E "Executed ${expected} tests?, with 0 failures" "$out/$label.txt" >/dev/null; then status=1; fi
-    if [[ "$exact" == 1 ]]; then
-        python3 -B Scripts/record-runtime-proof.py result "$label" "$label" || status=1
-    fi
-    container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
+    container=$(device_operation get_app_container "$device" app.raysec.tide data)
     case "$label" in
       ExternalFiles|DocumentOpen)
         if ! python3 -B Tests/RecordImport/check_published_source.py "$(cat "$work/$label-device-root")" \
@@ -225,7 +248,7 @@ run_group() {
     if [[ "$label" == ExportFiles || "$label" == ExportShelf ]]; then
         # Re-resolve the application container after its real relaunch. Never
         # copy any IPA/user backup into the name being verified.
-        container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
+        container=$(device_operation get_app_container "$device" app.raysec.tide data)
         if ! python3 -B Scripts/record-import-verify.py "$container/Documents/记录备份/拾流记录.tidebackup" "$out/$label-export.json"; then status=1; fi
     fi
     clean_device

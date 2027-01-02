@@ -165,3 +165,49 @@ original acceptance. No change to app code, scope, 40 GiB/12 GiB limits,
 payment tier, or release policy. Run `python3 -B -m unittest discover -s
 Tests/RecordImport -p 'test_*runtime*.py'` for portable admission and target
 protocol checks: fixture executables alone are not Apple simulator results.
+
+### Result-bound exact-destination evidence (private candidate after 53273524427)
+
+The standard host really registered iOS 27.3 (24C64) and completed
+`bootstatus` on two runs. On **53269138788**, a subsequent global
+`list runtimes` timed out; on **53273524427**, the first subsequent
+`getenv <created UUID> SIMULATOR_UDID` timed out after 45 s. Neither ran
+a product case. These observations do **not** establish that the simulator
+can execute installs or XCTest, or that Tide's import behavior is correct.
+
+Only the optional identity-query layer is removed. The same-run,
+same-commit available registration (exact ID, version and build), successful
+`simctl create` with explicit phone/runtime, and the *returned UUID's*
+bounded `bootstatus -b` are mandatory. The launch receipt deliberately
+does not claim it observed a device OS, or produce any passing test proof.
+There is no global or target inspection command between boot and actual
+compilation. A failure to compile, install, read the test fixture or run
+a real case is still a failure. Required commands have per-operation time
+bounds; timing receipts log stage, not argv or data. Optional unified-log
+collection is bounded and occurs after the native result check. The runner
+still has a 118-minute test step/180-minute job bound, and an empty runner
+must pass its original 40/12 GiB preflight; no duplicate download or retries.
+
+For each actual `.xcresult` we invoke Apple's [test-results summary
+command](https://developer.apple.com/documentation/xcode-release-notes/xcode-16_3-release-notes)
+and reject a missing, mixed, cloned or wrong destination: one iOS Simulator,
+arm64, exact device ID from this group's creation and boot, OS 27.3 and
+build 24C64. No SDK matching, host environment or inferred build fallback.
+All original method filters and name/pass assertions still apply. Each real
+report must have exactly the expected number passed and zero failed, skipped
+or expected failures; six distinct devices, eight original product methods,
+two separate successful fixture exports on their groups' devices, matching
+unchanged source SHA/size/mode/mtime before/after, and actual exported
+archives remain required. Missing result evidence blocks aggregation.
+
+The actual older [27.2 source run](https://github.com/raycsec/Tide-iOS/actions/runs/53263085535),
+artifact 18452054194, contains separate XCTest target destination records
+for ExternalFiles, its fixture publish, ExportShelf and OriginalFiles.
+Inspection of those Apple-generated bundles found simulated iPhone 18 Pro,
+arm64, OS 27.2 (24B8117) with the **27.3 SDK**; the first product/fixture
+share an ID and the other groups have distinct IDs. That is evidence the
+result actually distinguishes runtime from SDK, and explicitly **would not
+pass** this candidate's gate. The Linux inspection of stored metadata is not
+a substitute for Apple's result reader: acceptance uses only the real
+`xcresulttool` on the Mac. Native execution of this new candidate is pending;
+do not publish based on portable tests, old results, boot, or registration.
