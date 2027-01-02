@@ -180,6 +180,7 @@ ROOT
           -resultBundlePath "$work/$label-Publish.xcresult" test-without-building > "$work/$label-Publish.log" 2>&1; then
         grep -E 'TIDEFILES |Test Case |error:|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)' \
             "$work/$label-Publish.log" > "$out/$label-Publish.txt" || true
+        python3 -B Scripts/record-files-diagnostics.py "$work/$label-Publish.log" "$out/$label-Publish-first-failure.txt" || true
         echo "External fixture not published; no import result for $label." >&2
         return 1
     fi
@@ -188,7 +189,8 @@ ROOT
         python3 -B Scripts/record-runtime-proof.py result "$label-Publish" "$label" || return 1
     fi
     python3 -B Tests/RecordImport/check_published_source.py "$device_data" "$source_container" "$container" \
-        > "$out/$label-before.json" || return 1
+        > "$work/$label-before.json.tmp" || return 1
+    mv "$work/$label-before.json.tmp" "$out/$label-before.json" || return 1
     printf '%s' "$device_data" > "$work/$label-device-root"
 }
 status=0
@@ -230,7 +232,10 @@ run_group() {
         > "$out/$label-stages.log" 2>/dev/null || true
     grep -E 'TIDEFILES |Test Case |error:|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)' "$work/$label.log" > "$out/$label.txt" || true
     cat "$out/$label.txt" | tee -a "$out/Test.txt"
-    if [[ "$rc" -ne 0 ]]; then tail -75 "$work/$label.log"; status=1; fi
+    if [[ "$rc" -ne 0 ]]; then
+        python3 -B Scripts/record-files-diagnostics.py "$work/$label.log" "$out/$label-first-failure.txt" || true
+        tail -75 "$work/$label.log"; status=1
+    fi
     for method in "$@"; do
         if ! grep -E "Test Case .*${suite}[. ].*${method}.*passed" "$out/$label.txt" >/dev/null; then status=1; fi
     done
@@ -260,8 +265,19 @@ run_group() {
 case "${1:-all}" in a|b|all) ;; *) exit 2;; esac
 if [[ "${1:-all}" != b ]]; then
     run_group ExternalFiles RecordImportControls testCrossContainerCopyAndOpenInPlace testExternalFolderGrantListsAndReadsChild
-    run_group ExportShelf RecordImportControls testActualExportThenLocalShelfCancelAndRelaunch
+    # Neither a warm reopen nor a local-shelf pass diagnoses first entry.
+    # Reuse two original cases on their own fresh devices; no warm-up, extra
+    # fixtures, alternate URL, or invented acceptance result. A blocked cold
+    # gate leaves later cases explicitly unexecuted rather than spending the
+    # remainder of a full session on a known-broken provider prerequisite.
+    if [[ "$exact" == 1 ]]; then
+        python3 -B Scripts/record-cold-prerequisite.py ExternalFiles "$out"
+    fi
     run_group OriginalFiles RecordImportControls testOriginalPickerDiscardsPreviewWithoutWriting
+    if [[ "$exact" == 1 ]]; then
+        python3 -B Scripts/record-cold-prerequisite.py OriginalFiles "$out"
+    fi
+    run_group ExportShelf RecordImportControls testActualExportThenLocalShelfCancelAndRelaunch
 fi
 if [[ "${1:-all}" != a ]]; then
     run_group DocumentOpen RecordDocumentHandoffTests testFilesOpensExternalBackupForPreviewAndMerge

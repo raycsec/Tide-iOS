@@ -240,3 +240,44 @@ with upper-, lower- and mixed-case synthetic tool outputs. No alternate
 device, query, retry, timing change, change to products, or relaxed checks.
 Only a subsequent successful native invocation can establish this repaired
 destination selection on the actual 27.3 host.
+
+### Exact 27.3 first-entry prerequisite, after run 53285220631
+
+[Official failure](https://github.com/raycsec/Tide-iOS/actions/runs/53285220631):
+3 original cases passed, 2 cold file-picker cases failed, and 3 were not
+executed because two independent fixture publishes failed (not five product
+failures). Source: the complete official artifact, SHA-256
+`3ef6192bd26df49940bc67127f228fb70fb182f511c243a0677c7ac60062609b`.
+The OS was verified from native results: iOS 27.3 (24C64), arm64.
+
+**Save fixture.** Both failed Apple result bundles showed the source's own
+folder, the native toolbar title `Tide Import Source, Actions Menu`, Save
+(`DOCPicker.actionButton`), and the unique `BackButton` labeled **Back**.
+The activity log recorded a tap on the fixture export action but no tap on
+Back or Save. The test accepted only a back button labeled with the name of
+the *parent* location. Accept the observed generic label only in that exact
+native Save context, and prove navigation reached the local provider root
+before permitting Save. The external provider destination and all three
+originals still have to pass independent byte, mode and modification checks.
+
+**Product cold picks.** In both failing groups the test actually tapped the
+84×84 thumbnail in the Tide container cell. The recording shows a brief
+empty Files view, then the local root again. There is no selected backup,
+no `did-pick` stage, and no basis to label this a decode, checksum or
+wrong-password bug, or to change where the automated test taps. Apple's
+[directoryURL](https://developer.apple.com/documentation/uikit/uidocumentpickerviewcontroller/directoryurl)
+is a starting-location hint, not proof of entry. The successful Legacy test
+already at the correct folder is not proof of a first-entry fix.
+
+**Avoid another full uninformative run.** Start with the real external
+publish and cold product entry on their original disposable devices.
+Proceed past each gate only if its *original native test* sees the unique,
+enabled expected document at the required location before selecting it.
+The external group additionally needs the verified native publish and its
+independent complete byte audit; partial audits aren't promoted into
+receipts. If the prerequisite fails, stop before later groups and keep the
+first scoped failure AX, screenshot and a compact diagnostic excerpt. A
+ready gate is **not** an import pass. This branch doesn't bypass a failing
+original, substitute a local shelf, manufacture a document URL/callback, or
+publish a build. The same eight original cases, two fixture-publish proofs,
+six independent destinations and unchanged files are still mandatory.

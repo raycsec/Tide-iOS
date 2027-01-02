@@ -26,7 +26,7 @@ PHONE = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
 GIB = 1024**3
 DOWNLOAD_FLOOR = 40 * GIB
 TEST_FLOOR = 12 * GIB
-BRANCH = "verify/tide74-ios273-raw-destination"
+BRANCH = "verify/tide74-ios273-cold-files-gate"
 class Blocked(Exception):
     """Only source-defined reasons are emitted, not paths or environment dumps."""
 

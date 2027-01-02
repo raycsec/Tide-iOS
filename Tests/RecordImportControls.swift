@@ -28,6 +28,15 @@ import XCTest
         })
     }
 
+    /// The first matching accessibility object is not proof of identity: a
+    /// provider may retain previous or offscreen cells during transitions.
+    /// Count only actionable rows within the actual system file grid.
+    private func visibleRows(_ names: [String]) -> [XCUIElement] {
+        grid.cells.matching(namePredicate(names)).allElementsBoundByIndex.filter {
+            $0.exists && $0.isHittable
+        }
+    }
+
     private func titleMatches(_ names: [String]) -> Bool {
         nav.descendants(matching: .any).matching(namePredicate(names)).firstMatch.exists
     }
@@ -48,7 +57,14 @@ import XCTest
         if failure {
             // Take a few snapshots, not remote queries for every attribute of
             // every descendant while XCTest is timing the interaction.
+            // The Save picker may expose no "Browse View" at all. Include
+            // only the system bar, exact current provider and its visible rows;
+            // capture the screen separately so no further navigation is needed.
             info += "\nbar: " + String(nav.firstMatch.debugDescription.prefix(3200))
+            let roots = app.descendants(matching: .other)
+                .matching(NSPredicate(format: "identifier BEGINSWITH %@", "DOC.browsingRoot Source: "))
+            info += "\nprovider: " + roots.allElementsBoundByIndex.prefix(6)
+                .map { $0.identifier }.joined(separator: " | ")
             for list in [sidebar, grid] where list.exists {
                 info += "\n" + String(list.debugDescription.prefix(7500))
             }
@@ -90,8 +106,19 @@ import XCTest
         // “BackButton / On My iPhone” inside an empty app folder. Save was
         // never tapped. Wait for actual navigation, not just an empty bar.
         func saveParent() -> XCUIElement {
-            nav.buttons.matching(identifier: "BackButton")
-                .matching(namePredicate(localNames)).firstMatch
+            let parents = nav.buttons.matching(identifier: "BackButton")
+            // On 24C64 the Save picker in the publisher's own folder labels
+            // its unique native parent action simply "Back". Only allow the
+            // generic label in that exact Save context; require the verified
+            // local root after the single tap and before ever pressing Save.
+            let fixtureTitle = nav.buttons.matching(
+                NSPredicate(format: "label == %@", "Tide Import Source, Actions Menu"))
+            let save = nav.buttons.matching(identifier: "DOCPicker.actionButton")
+            if fixtureTitle.count == 1 && save.count == 1 &&
+                save.firstMatch.label == "Save" && parents.count == 1 {
+                return parents.matching(namePredicate(localNames + ["Back"])).firstMatch
+            }
+            return parents.matching(namePredicate(localNames)).firstMatch
         }
         for _ in 0..<5 {
             if isLocalProviderRoot { return true }
@@ -219,8 +246,15 @@ import XCTest
             evidence("file-present-not-hittable-" + stem, failure: true)
             return nil
         }
+        let live = visibleRows(names)
+        guard live.count == 1, live[0].isEnabled else {
+            evidence("ambiguous-file-in-verified-folder-" + stem, failure: true)
+            return nil
+        }
+        let breadcrumb = path.compactMap { $0.first }.joined(separator: "/")
+        print("TIDEFILES first-verified-row " + breadcrumb + " | " + stem)
         evidence("file-enabled-in-verified-folder " + path.compactMap { $0.first }.joined(separator: "/") + " | " + file.identifier + " | " + file.label)
-        return file
+        return live[0]
     }
 }
 

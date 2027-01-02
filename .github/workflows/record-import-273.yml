@@ -1,7 +1,7 @@
-name: Tide exact iOS 27.3 Files acceptance (literal destination ID)
+name: Tide exact iOS 27.3 Files acceptance (cold Files prerequisite)
 on:
   push:
-    branches: [verify/tide74-ios273-raw-destination]
+    branches: [verify/tide74-ios273-cold-files-gate]
 permissions:
   contents: read
 concurrency:
@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   exact-native:
-    if: github.repository == 'raycsec/Tide-iOS' && github.event.repository.private == false && github.run_attempt == '1'
+    if: github.repository == 'raycsec/Tide-iOS' && github.event.repository.private == false && github.run_attempt == '1' && github.event.created && !github.event.forced && github.event.head_commit.message == '[verify-tide74-cold-files]'
     runs-on: xcode-27
     timeout-minutes: 180
     env:
@@ -24,7 +24,7 @@ jobs:
       - name: Confirm immutable source, host-independent admission tests and fixture SDK
         timeout-minutes: 8
         run: |
-          test "$(git rev-parse HEAD^)" = 1349f40e1cb7b1b7cd34a6d6f0991bd35a50126c
+          test "$(git rev-parse HEAD^)" = 75bc088b0c0136c1cec53c67d7dcda83697b166e
           test "$RUNNER_ARCH" = ARM64
           python3 -B -m unittest discover -s Tests/RecordImport -p 'test_*runtime*.py'
           bash Scripts/record-import-check.sh fixture-typecheck
