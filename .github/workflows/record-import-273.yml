@@ -1,0 +1,49 @@
+name: Tide exact iOS 27.3 Files acceptance
+on:
+  push:
+    branches: [verify/tide74-ios273]
+permissions:
+  contents: read
+concurrency:
+  group: tide-exact-record-import-273
+  cancel-in-progress: false
+jobs:
+  exact-native:
+    if: github.repository == 'raycsec/Tide-iOS' && github.event.repository.private == false && github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm immutable source, host-independent admission tests and fixture SDK
+        timeout-minutes: 8
+        run: |
+          test "$(git rev-parse HEAD^)" = 7a187c0f2c39dec2bc05f2ee6bc0054f43f91c99
+          test "$RUNNER_ARCH" = ARM64
+          python3 -B -m unittest discover -s Tests/RecordImport -p test_runtime273.py
+          bash Scripts/record-import-check.sh fixture-typecheck
+      - name: Admit the final 24C64 runtime once, only with sufficient measured disk
+        timeout-minutes: 42
+        run: python3 -u -B Scripts/record-runtime273.py
+      - name: Boot exact destinations and test all eight original Files behaviors
+        timeout-minutes: 118
+        env:
+          TIDE_EXACT_RUNTIME273: '1'
+        run: bash Scripts/record-import-check.sh all
+      - name: Preserve only test evidence, never Apple's runtime or an SDK
+        if: always()
+        timeout-minutes: 8
+        uses: actions/upload-artifact@v6
+        with:
+          name: Tide-record-import-273-${{ github.run_attempt }}
+          path: |
+            out/record-import/
+            build/record-import/*.xcresult
+          if-no-files-found: warn
+          retention-days: 7

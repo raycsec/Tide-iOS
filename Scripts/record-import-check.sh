@@ -32,6 +32,16 @@ swiftc -parse-as-library -swift-version 5 App/RecordPickerStart.swift Tests/Reco
 python3 -B -m unittest discover -s Tests/RecordImport -p test_published_source.py
 swift Scripts/icon.swift
 command -v xcodegen >/dev/null || brew install xcodegen
+exact=${TIDE_EXACT_RUNTIME273:-0}
+if [[ "$exact" == 1 ]]; then
+    # The registered runtime, not the 27.3 SDK, selects this destination.
+    # Don't require a pre-created default phone. The fresh device below must
+    # actually boot on the exact final build and be present in that runtime.
+    [[ "${1:-all}" == all ]] || { echo "The exact-runtime job must run both complete shards."; exit 2; }
+    runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-3
+    device_type=com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro
+    version=27.3
+else
 xcrun simctl list devices available --json > "$work/devices.json"
 read -r runtime device_type version < <(python3 - "$work/devices.json" <<'PY'
 import json, re, sys
@@ -49,6 +59,7 @@ ver,_,runtime,typ=max(available)
 print(runtime,typ,".".join(map(str,ver)))
 PY
 )
+fi
 if [[ "$version" == 27.2 ]]; then
     sed -e 's/iOS: "27.3"/iOS: "27.2"/' -e 's/$(TIDE_TEST_CONDITIONS)/TIDE_OLDER_SIM/' project.yml > "$PWD/RecordImportUI.yml"
     xcodegen generate --spec RecordImportUI.yml
@@ -62,8 +73,18 @@ fi
 device=""
 new_device() {
     device=$(xcrun simctl create "TideImport-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$1" "$device_type" "$runtime")
-    xcrun simctl boot "$device"
-    xcrun simctl bootstatus "$device" -b
+    if [[ "$exact" == 1 ]]; then
+        # Bounded in the calling job; verify OS/build and the clone-free booted
+        # destination for every group before installing the app or fixtures.
+        python3 - "$device" <<'BOOT'
+import subprocess, sys
+subprocess.run(["xcrun","simctl","bootstatus",sys.argv[1],"-b"],check=True,timeout=240)
+BOOT
+        python3 -B Scripts/record-runtime-proof.py boot "$1" "$device"
+    else
+        xcrun simctl boot "$device"
+        xcrun simctl bootstatus "$device" -b
+    fi
     args=(-project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$device"
           -derivedDataPath "$work/DD" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -parallel-testing-enabled NO)
 }
@@ -75,7 +96,7 @@ clean_device() {
     fi
 }
 trap clean_device EXIT
-new_device first
+if [[ "$exact" == 1 ]]; then new_device ExternalFiles; else new_device first; fi
 capture_build compile xcodebuild "${args[@]}" build-for-testing
 # Run each export path from an independently installed app on this job's
 # private simulator. Never uninstall from a user-provided device. One build,
@@ -144,6 +165,9 @@ ROOT
         return 1
     fi
     grep -E 'Test Case .*testPublishFixtureThroughSystemFiles.*passed' "$work/$label-Publish.log" >/dev/null || return 1
+    if [[ "$exact" == 1 ]]; then
+        python3 -B Scripts/record-runtime-proof.py result "$label-Publish" "$label" || return 1
+    fi
     python3 -B Tests/RecordImport/check_published_source.py "$device_data" "$source_container" "$container" \
         > "$out/$label-before.json" || return 1
     printf '%s' "$device_data" > "$work/$label-device-root"
@@ -188,6 +212,9 @@ run_group() {
         if ! grep -E "Test Case .*${suite}[. ].*${method}.*passed" "$out/$label.txt" >/dev/null; then status=1; fi
     done
     if ! grep -E "Executed ${expected} tests?, with 0 failures" "$out/$label.txt" >/dev/null; then status=1; fi
+    if [[ "$exact" == 1 ]]; then
+        python3 -B Scripts/record-runtime-proof.py result "$label" "$label" || status=1
+    fi
     container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
     case "$label" in
       ExternalFiles|DocumentOpen)
@@ -222,4 +249,7 @@ if [[ "${1:-all}" != a ]]; then
     run_group ExportFiles RecordImportControls testActualExportThenSystemFilesSelectionAndMerge
 fi
 if [[ "$status" -ne 0 ]]; then exit 1; fi
+if [[ "$exact" == 1 ]]; then
+    python3 -B Scripts/record-runtime-proof.py aggregate
+fi
 printf 'Verified every selected case in shard %s on iOS %s. All shards must pass before publishing.\n' "${1:-all}" "$version"

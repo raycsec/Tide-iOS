@@ -92,3 +92,38 @@ No package was downloaded or installed by this investigation.
 Sources: [GitHub's exact image inventory](https://github.com/actions/runner-images/blob/xcode-27-arm64/20261216.0451/images/macos/xcode-27-arm64-Readme.md),
 [Apple's public runtime catalog](https://devimages-cdn.apple.com/downloads/xcode/simulators/index2.dvtdownloadableindex),
 [Apple's component installation instructions](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components).
+
+### One approved public ARM runner, no automatic fallback
+
+The exact-runtime workflow runs only on the dedicated
+`verify/tide74-ios273` branch and the first push attempt in the public
+`raycsec/Tide-iOS` repo. There is no dispatch or release trigger. GitHub
+[documents the standard label](https://docs.github.com/en/actions/reference/runners/github-hosted-runners):
+`xcode-27` is 3 M1 cores, 7 GB RAM and 14 GB SSD on the public free tier.
+That *published disk specification is not the actual free bytes on a future
+runner*. No larger label or account credits are assumed. The job measures
+workspace, temp and developer-volume free bytes on its assigned Mac; it
+never adds values that may refer to the same APFS storage pool. It requires
+at least 12 GiB on **each** for an existing final 24C64 runtime, or at least
+40 GiB before attempting one official download/import. The latter comfortably
+exceeds the published storage specification and may therefore stop before
+downloading. Apple lists 8,992,677,376 download bytes; that is not enough
+alone to estimate space for staging, installation, the build and a simulator.
+
+The acquisition receipts distinguish: insufficient space, wrong runtime,
+download error, import failure, registration, actual phone boot, and product
+result. Download and import are limited to 24 and 12 minutes, with a 12 GiB
+remaining-space floor while they run; the exported image is discarded from
+its private runner temp directory afterwards. The whole job is bounded to
+180 minutes; no retry, paid runner, cleanup of preinstalled images, shared
+runtime cache or Apple SDK artifact. Images aren't built into an IPA.
+
+A single build is reused on this **one machine**; each of the six groups
+uses a fresh simulator and new Files state. The two independent Save-to-Files
+fixtures run on the matching group's device; all three originals are compared
+before/after as usual. Require matching per-group booted device, runtime/build
+and actual xcresult destination, no clone or fallback, original eight methods
+all executed and passed, zero failed/skipped, plus two separate genuine
+fixture-publish passes. The check emits an aggregate receipt only after all
+prior integrity and interaction gates pass. Mocked boundary tests, runtime
+registration, or successful package download **do not** count as Apple tests.
