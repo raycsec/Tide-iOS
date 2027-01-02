@@ -30,7 +30,7 @@ private struct Publisher: UIViewControllerRepresentable {
         view.backgroundColor = .systemBackground
         publish.setTitle("Save fixture to Files", for: .normal)
         publish.accessibilityIdentifier = "qa.export"
-        publish.addTarget(self, action: #selector(export), for: .touchUpInside)
+        publish.addTarget(self, action: #selector(SourceController.publishTestFixtureToFiles), for: .touchUpInside)
         status.numberOfLines = 0
         status.isAccessibilityElement = true
         status.accessibilityIdentifier = "qa.status"
@@ -48,7 +48,7 @@ private struct Publisher: UIViewControllerRepresentable {
                                      stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
                                      stack.widthAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.widthAnchor)])
     }
-    @objc private func export() {
+    @objc private func publishTestFixtureToFiles() {
         guard !fm.fileExists(atPath: receipt.path) else { return }
         do {
             let seed = try Data(contentsOf: support.appendingPathComponent("qa-seed.bin"))
