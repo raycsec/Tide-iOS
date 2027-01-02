@@ -56,7 +56,7 @@ if [[ "$exact" == 1 ]]; then
     # The registered runtime, not the 27.3 SDK, selects this destination.
     # Don't require a pre-created default phone. The fresh device below must
     # actually boot on the exact final build and be present in that runtime.
-    [[ "${1:-all}" == all ]] || { echo "The exact-runtime job must run both complete shards."; exit 2; }
+    [[ "${1:-all}" == all || ( "${1:-all}" == paired-observation && "${TIDE_MANUAL_PROVIDER_PROBE:-}" == 1 ) ]] || { echo "The exact-runtime job must run both complete shards."; exit 2; }
     runtime=com.apple.CoreSimulator.SimRuntime.iOS-27-3
     device_type=com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro
     version=27.3
@@ -115,7 +115,10 @@ clean_device() {
     fi
 }
 trap clean_device EXIT
-if [[ "$exact" == 1 ]]; then new_device OwnedLocal; else new_device first; fi
+if [[ "${1:-all}" == paired-observation ]]; then
+    [[ "$exact" == 1 && "${TIDE_MANUAL_PROVIDER_PROBE:-}" == 1 && "${TIDE_COMPARE_OWN_PROVIDER:-}" == 1 ]] || exit 2
+    new_device OriginalFiles
+elif [[ "$exact" == 1 ]]; then new_device OwnedLocal; else new_device first; fi
 capture_build compile xcodebuild "${args[@]}" build-for-testing
 # Run each export path from an independently installed app on this job's
 # private simulator. Never uninstall from a user-provided device. One build,
@@ -222,10 +225,19 @@ run_group() {
         fi ;;
     esac
     test ! -e "$container/Documents/记录备份/拾流记录.tidebackup"
+    if [[ "${TIDE_MANUAL_PROVIDER_PROBE:-}" == 1 ]]; then
+        python3 -B Scripts/tide74-triage.py snapshot "$container" "$source_container" "$out/probe-before.json"
+    fi
     local start_time
     start_time="$(date '+%Y-%m-%d %H:%M:%S')"
     device_operation privacy "$device" revoke photos app.raysec.tide
     native_operation product-tests xcodebuild "${args[@]}" "${filters[@]}" -resultBundlePath "$work/$label.xcresult" test-without-building > "$work/$label.log" 2>&1 || rc=$?
+    if [[ "${TIDE_MANUAL_PROVIDER_PROBE:-}" == 1 ]]; then
+        local mid_receiver mid_publisher
+        mid_receiver=$(device_operation get_app_container "$device" app.raysec.tide data)
+        mid_publisher=$(device_operation get_app_container "$device" app.raysec.tide.test-import-source data)
+        python3 -B Scripts/tide74-triage.py snapshot "$mid_receiver" "$mid_publisher" "$out/probe-after-original.json"
+    fi
     # Capture the mandatory actual destination before optional diagnostic logs.
     if [[ "$exact" == 1 ]]; then
         python3 -B Scripts/record-runtime-proof.py result "$label" "$label" || status=1
@@ -283,8 +295,31 @@ run_group() {
         python3 -B Scripts/record-runtime-proof.py control "$compare_status" || echo "No verified cross-process observation."
         echo "Independent Files diagnostic exited $compare_status; original failure remains."
     fi
+    if [[ "${TIDE_MANUAL_PROVIDER_PROBE:-}" == 1 ]]; then
+        # Same device, separate process/control. Keep the original failure.
+        local sibling_rc=0
+        native_operation product-tests xcodebuild "${args[@]}" \
+            -only-testing:TideViewerTests/RecordImportControls/testStandaloneSiblingAppContainerMarker \
+            -resultBundlePath "$work/SiblingFiles.xcresult" test-without-building \
+            > "$work/SiblingFiles.log" 2>&1 || sibling_rc=$?
+        grep -E 'TIDEFILES |Test Case |error:|Executed [0-9]+ test' "$work/SiblingFiles.log" > "$out/SiblingFiles.txt" || true
+        python3 -B Scripts/tide74-triage.py sibling "$sibling_rc" || status=1
+        container=$(device_operation get_app_container "$device" app.raysec.tide data)
+        source_container=$(device_operation get_app_container "$device" app.raysec.tide.test-import-source data)
+        python3 -B Scripts/tide74-triage.py snapshot "$container" "$source_container" "$out/probe-after.json"
+        python3 -B Scripts/tide74-triage.py identities "$out" || status=1
+    fi
     clean_device
 }
+run_original_files() {
+    run_group OriginalFiles RecordImportControls testOriginalPickerDiscardsPreviewWithoutWriting
+}
+# The separately admitted manual probe never creates the original aggregate
+# or qualifies a release; it records even the negatives and preserves rc.
+if [[ "${1:-all}" == paired-observation ]]; then
+    run_original_files
+    exit "$status"
+fi
 # Prioritize the independent source and the byte-identical local control;
 # never stop a failed original/copy test from producing the other evidence.
 # Two disjoint four-case acceptance shards. Neither substitutes a local pass
@@ -301,7 +336,7 @@ if [[ "${1:-all}" != b ]]; then
     if [[ "$exact" == 1 ]]; then
         python3 -B Scripts/record-cold-prerequisite.py ExternalFiles "$out" || status=1
     fi
-    run_group OriginalFiles RecordImportControls testOriginalPickerDiscardsPreviewWithoutWriting
+    run_original_files
     if [[ "$exact" == 1 ]]; then
         python3 -B Scripts/record-cold-prerequisite.py OriginalFiles "$out" || status=1
     fi

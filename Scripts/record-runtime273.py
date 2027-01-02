@@ -167,8 +167,8 @@ def provision(report, tmp, space, inventory, run):
     require_space(report["freeBytesAfter"], TEST_FLOOR)
 
 
-def main():
-    checked_host(os.environ, platform.system(), platform.machine())
+def main(check_host=checked_host):
+    check_host(os.environ, platform.system(), platform.machine())
     work = Path.cwd()
     report_file = work / "out/record-import/runtime-admission.json"
     report_file.parent.mkdir(parents=True, exist_ok=True)

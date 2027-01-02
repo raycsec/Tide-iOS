@@ -11,6 +11,7 @@ permissions:
   actions: read
 jobs:
   resign:
+    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview'
     runs-on: macos-26
     timeout-minutes: 6
     steps:
@@ -55,3 +56,107 @@ jobs:
           path: out/Tide-Resign/
           if-no-files-found: error
           retention-days: 14
+
+  # Existing default-branch manual workflow name/input, isolated test branch.
+  # A branch push will never start this job. No main write or release permission.
+  tide74-manual:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'raycsec/Tide-iOS' &&
+      github.event.repository.private == false && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/verify/tide74-owned-diagnostics-preview' &&
+      (inputs.build == 'test-ipa:9e007563ef2e4acc61b3a30bb39d1339e3d97cd8:53299653524' ||
+       inputs.build == 'provider-compare:9e007563ef2e4acc61b3a30bb39d1339e3d97cd8:53299653524')
+    runs-on: xcode-27
+    timeout-minutes: 85
+    permissions: {contents: read, actions: read}
+    concurrency:
+      group: tide74-manual-${{ inputs.build }}
+      cancel-in-progress: false
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Validate the immutable product source and manual dispatch
+        timeout-minutes: 3
+        env:
+          REQUEST: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          python3 Scripts/tide74-triage.py guard "${REQUEST%%:*}"
+          python3 -B -m unittest discover -s Tests/RecordImport -p 'test_triage.py'
+      - name: Verify the exact prior native evidence, including its two failed original cases
+        timeout-minutes: 7
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          gh api repos/raycsec/Tide-iOS/actions/runs/53299653524 > evidence/run.json
+          gh api 'repos/raycsec/Tide-iOS/actions/runs/53299653524/artifacts?per_page=100' > evidence/list.json
+          id=$(python3 Scripts/tide74-triage.py id evidence/run.json evidence/list.json)
+          gh api "repos/raycsec/Tide-iOS/actions/artifacts/$id/zip" > "$RUNNER_TEMP/tide-prior-evidence.zip"
+          python3 Scripts/tide74-triage.py evidence "$RUNNER_TEMP/tide-prior-evidence.zip" evidence/review.json
+      - name: Isolated simulator observation, not release acceptance
+        if: startsWith(inputs.build, 'provider-compare:')
+        timeout-minutes: 65
+        env:
+          TIDE_EXACT_RUNTIME273: '1'
+          TIDE_MANUAL_PROVIDER_PROBE: '1'
+          TIDE_COMPARE_OWN_PROVIDER: '1'
+        run: |
+          set -euo pipefail
+          python3 -B Scripts/tide74-triage.py admit
+          bash Scripts/record-import-check.sh paired-observation
+      - name: Preserve diagnostic evidence; an observed failure stays failed
+        if: ${{ !cancelled() && startsWith(inputs.build, 'provider-compare:') && hashFiles('out/record-import/*') != '' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: Tide-74-container-observation-${{ github.run_id }}
+          path: |
+            out/record-import/
+            build/record-import/OriginalFiles.xcresult
+            build/record-import/IndependentFiles.xcresult
+            build/record-import/SiblingFiles.xcresult
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check out the unchanged, actually tested application
+        if: startsWith(inputs.build, 'test-ipa:')
+        uses: actions/checkout@v6
+        with:
+          ref: 9e007563ef2e4acc61b3a30bb39d1339e3d97cd8
+          path: pinned-product
+          persist-credentials: false
+      - name: Unsigned experimental device build with the normal source and product checks
+        if: startsWith(inputs.build, 'test-ipa:')
+        timeout-minutes: 30
+        working-directory: pinned-product
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9e007563ef2e4acc61b3a30bb39d1339e3d97cd8
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 27.3\nBuild version 27C47')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.3
+          bash Scripts/build.sh
+          mkdir ../experimental
+          cp out/Tide.ipa ../experimental/Tide-1.9.1-b74-Owned-Documents-TEST-ONLY-Unsigned.ipa
+          cp out/Build.txt ../experimental/Build.txt
+      - name: Re-open final device IPA; write the known limitations alongside it
+        if: startsWith(inputs.build, 'test-ipa:')
+        run: |
+          set -euo pipefail
+          python3 -B Scripts/tide74-triage.py ipa experimental/Tide-1.9.1-b74-Owned-Documents-TEST-ONLY-Unsigned.ipa
+          cp evidence/review.json experimental/Native-evidence.json
+          cp Tests/RecordImport/triage.md experimental/READ-ME.md
+          cd experimental && shasum -a 256 *.ipa > SHA256SUMS
+      - name: Test-only unsigned artifact, never a Release
+        if: startsWith(inputs.build, 'test-ipa:')
+        uses: actions/upload-artifact@v6
+        with:
+          name: Tide-74-OWNED-DOCUMENTS-TEST-ONLY-unsigned-${{ github.run_id }}
+          path: experimental/
+          if-no-files-found: error
+          retention-days: 7

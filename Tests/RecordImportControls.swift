@@ -497,6 +497,26 @@ final class RecordImportControls: XCTestCase {
         add(witness)
     }
 
+    /// Diagnostic only. A known sibling *app container* is different from
+    /// the ordinary external folder that already passed the original suite.
+    /// Observe its publisher-created, immutable marker. Never import or tap it.
+    @MainActor func testStandaloneSiblingAppContainerMarker() {
+        continueAfterFailure = false
+        let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
+        files.activate()
+        XCTAssertTrue(files.wait(for: .runningForeground, timeout: 15))
+        let navigator = TideFilesNavigator(test: self, app: files)
+        let markers = ["Publisher", "Publisher.txt"]
+        guard navigator.openFolder([["Tide Import Source"]], finalChildren: markers) else { return }
+        let cells = files.collectionViews["File View"].cells.matching(
+            NSPredicate(format: "label IN %@ OR label BEGINSWITH %@ OR label BEGINSWITH %@ OR label BEGINSWITH %@ OR label BEGINSWITH %@",
+                        markers, "Publisher,", "Publisher.txt,", "Publisher，", "Publisher.txt，"))
+        let rows = cells.allElementsBoundByIndex.filter { $0.exists && $0.isHittable && $0.isEnabled }
+        XCTAssertEqual(rows.count, 1, "Expected one visible marker in the sibling app's native Files container")
+        guard rows.count == 1 else { return }
+        print("TIDEFILES diagnostic-only sibling-container-marker-visible; no-open-no-import")
+    }
+
     /// Additional product route, not part of the original eight Files proofs.
     /// Uses the very same genuinely exported file without opening the OS picker.
     @MainActor private func chooseOwned(_ app: XCUIApplication, folders: [String], file: String, records: Int) {
