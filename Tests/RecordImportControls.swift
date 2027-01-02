@@ -1,5 +1,148 @@
 import XCTest
 
+// This is test-only navigation of Apple's real document browser. In the
+// Beta 74 xcresult the app's *underlying* form still exposed an example
+// "拾流记录.tidebackup". Only a Cell in the system File View is a document.
+// Folder cell examples from that result: "Tide, Container" / "Tide, 3项".
+@MainActor struct TideFilesNavigator {
+    let test: XCTestCase
+    let app: XCUIApplication
+
+    private let localNames = ["On My iPhone", "On My iPad", "我的iPhone", "我的 iPhone",
+                              "我的iPad", "我的 iPad", "在我的 iPhone 上", "我的 iPhone 上"]
+    private var sidebar: XCUIElement { app.collectionViews["Browse View"].firstMatch }
+    private var grid: XCUIElement { app.collectionViews["File View"].firstMatch }
+    private var nav: XCUIElementQuery {
+        // Files as a standalone app can have a different bar identifier.
+        let documentBar = app.navigationBars.matching(identifier: "FullDocumentManagerViewControllerNavigationBar")
+        return documentBar.count > 0 ? documentBar : app.navigationBars
+    }
+
+    // A file or folder name, followed only by the standard Files metadata
+    // separator (date, size, item count, or a menu role), never a fuzzy prefix.
+    private func namePredicate(_ names: [String]) -> NSPredicate {
+        NSCompoundPredicate(orPredicateWithSubpredicates: names.flatMap { name in
+            [NSPredicate(format: "label ==[c] %@ OR identifier ==[c] %@", name, name),
+             NSPredicate(format: "label BEGINSWITH[c] %@ OR identifier BEGINSWITH[c] %@", name + ",", name + ","),
+             NSPredicate(format: "label BEGINSWITH[c] %@ OR identifier BEGINSWITH[c] %@", name + "，", name + "，")]
+        })
+    }
+
+    private func titleMatches(_ names: [String]) -> Bool {
+        nav.descendants(matching: .any).matching(namePredicate(names)).firstMatch.exists
+    }
+
+    private func wait(_ seconds: TimeInterval, for condition: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        repeat {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        } while Date() < end
+        return false
+    }
+
+    private func evidence(_ stage: String, failure: Bool = false) {
+        // Named stage and a short, scoped UI inventory. Only the clean
+        // simulator's synthetic fixture names are used by this harness.
+        var info = "TIDEFILES " + stage
+        if failure {
+            // Take a few snapshots, not remote queries for every attribute of
+            // every descendant while XCTest is timing the interaction.
+            info += "\nbar: " + String(nav.firstMatch.debugDescription.prefix(3200))
+            for list in [sidebar, grid] where list.exists {
+                info += "\n" + String(list.debugDescription.prefix(7500))
+            }
+        }
+        print(info)
+        let note = XCTAttachment(string: info)
+        note.name = stage
+        note.lifetime = .keepAlways
+        test.add(note)
+        if failure {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Failed Files state: " + stage
+            shot.lifetime = .keepAlways
+            test.add(shot)
+            XCTFail(info)
+        }
+    }
+
+    private func openLocalRoot() -> Bool {
+        // Don't use the DOC.browsingRoot identifier as the current folder:
+        // its title is the provider even when a folder *inside* it is open.
+        for attempt in 0..<5 {
+            let location = sidebar.cells.matching(namePredicate(localNames)).firstMatch
+            if location.exists && location.isHittable && location.isEnabled {
+                location.tap()
+                if wait(8, for: { self.grid.exists && self.titleMatches(self.localNames) }) { return true }
+            }
+            if grid.exists && titleMatches(localNames) { return true }
+            let browse = NSPredicate(format: "label IN %@", ["Browse", "浏览", "瀏覽"])
+            let systemTab = app.tabBars["DOC.browsingModeTabBar"].buttons.matching(browse).firstMatch
+            let tab = systemTab.exists ? systemTab : app.tabBars.buttons.matching(browse).firstMatch
+            let back = nav.buttons.matching(identifier: "DOC.navBarButton.backInHistory").firstMatch
+            if tab.exists && tab.isHittable && (attempt == 0 || !tab.isSelected) {
+                tab.tap()
+            } else if back.exists && back.isEnabled && back.isHittable {
+                back.tap()
+            } else if tab.exists && tab.isHittable {
+                tab.tap()
+            } else {
+                break
+            }
+            // A history-back action can reveal one of the intervening folders.
+            // Wait for the desired scope, but bound the time across ancestors.
+            _ = wait(1.2, for: { self.sidebar.exists || self.titleMatches(self.localNames) })
+        }
+        evidence("missing-local-provider-root", failure: true)
+        return false
+    }
+
+    /// Walk every path component in the real browser, with the heading as
+    /// acknowledgement of *each* folder-open action. A container title is
+    /// not proof that a fixture file inside a subfolder was reached.
+    func openFolder(_ path: [[String]], grantedLast: (() -> Bool)? = nil) -> Bool {
+        guard !path.isEmpty && openLocalRoot() else { return false }
+        for (index, names) in path.enumerated() {
+            let folder = grid.cells.matching(namePredicate(names)).firstMatch
+            guard folder.waitForExistence(timeout: 9), folder.isEnabled && folder.isHittable else {
+                evidence("missing-folder-" + (names.first ?? "?"), failure: true)
+                return false
+            }
+            folder.tap()
+            guard wait(8, for: {
+                self.titleMatches(names) || (index == path.count - 1 && grantedLast?() == true)
+            }) else {
+                evidence("folder-did-not-open-" + (names.first ?? "?"), failure: true)
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Return this file's own enabled, hittable cell. No injected URL, app
+    /// shelf or delegate call is part of this path.
+    func entry(stem: String, path: [[String]]) -> XCUIElement? {
+        guard openFolder(path) else { return nil }
+        let extensionName = stem == "TidePickerWrong" ? "txt" : "tidebackup"
+        let file = grid.cells.matching(namePredicate([stem, stem + "." + extensionName])).firstMatch
+        guard file.waitForExistence(timeout: 12) else {
+            evidence("file-absent-in-verified-folder-" + stem, failure: true)
+            return nil
+        }
+        guard file.isEnabled else {
+            evidence("file-present-disabled-" + stem, failure: true)
+            return nil
+        }
+        guard file.isHittable else {
+            evidence("file-present-not-hittable-" + stem, failure: true)
+            return nil
+        }
+        evidence("file-enabled-in-verified-folder " + path.compactMap { $0.first }.joined(separator: "/") + " | " + file.identifier + " | " + file.label)
+        return file
+    }
+}
+
 final class RecordImportControls: XCTestCase {
     @MainActor private func openSettings() -> XCUIApplication {
         continueAfterFailure = false
@@ -22,37 +165,18 @@ final class RecordImportControls: XCTestCase {
         button.tap()
         // Wait for the system sheet before looking for the Chinese filename;
         // the settings screen also contains a noninteractive example label.
-        let close = app.buttons.matching(NSPredicate(format: "label IN %@",
+        let close = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].buttons
+            .matching(NSPredicate(format: "label IN %@",
                             ["Close", "Cancel", "关闭", "取消", "關閉"])).firstMatch
         XCTAssertTrue(close.waitForExistence(timeout: 20), "No system Files picker\n" + app.debugDescription)
     }
 
-    @MainActor private func select(_ stem: String, app: XCUIApplication, buttonID: String = "records.import") {
+    @MainActor private func select(_ stem: String, app: XCUIApplication,
+                                   buttonID: String = "records.import",
+                                   path: [[String]] = [["Tide", "拾流"], ["记录备份"]]) {
         showPicker(app, buttonID: buttonID)
-        let predicate = NSPredicate(format: "label BEGINSWITH[c] %@ OR identifier BEGINSWITH[c] %@", stem, stem)
-        let files = app.descendants(matching: .any).matching(predicate)
-        let item = files.firstMatch
-        if !item.waitForExistence(timeout: 8) {
-            // Files may ignore directoryURL (a suggestion) on its first launch.
-            // Navigate only known Files locations; never select the first file.
-            let browse = app.buttons.matching(NSPredicate(format: "label IN %@", ["Browse", "浏览", "瀏覽"])).firstMatch
-            if browse.exists && browse.isHittable { browse.tap() }
-            for labels in [["On My iPhone", "我的 iPhone", "在我的 iPhone 上"], ["拾流", "Tide"], ["记录备份"]] {
-                if item.exists { break }
-                let node = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", labels)).firstMatch
-                if node.waitForExistence(timeout: 3), node.isHittable { node.tap() }
-            }
-        }
-        XCTAssertTrue(item.waitForExistence(timeout: 12), "Could not find fixture in system Files picker\n" + app.debugDescription)
-        let prioritized = [app.cells.matching(predicate), app.icons.matching(predicate), app.buttons.matching(predicate), files]
-        let candidates = prioritized.compactMap { group in
-            group.allElementsBoundByIndex.first(where: { $0.exists && $0.isEnabled && $0.isHittable })
-        }
-        guard let target = candidates.first else {
-            XCTFail("System Files did not enable \(stem)\n" + app.debugDescription)
-            return
-        }
-        // Capture the pre-tap system state as well as the later successful preview.
+        let files = TideFilesNavigator(test: self, app: app)
+        guard let target = files.entry(stem: stem, path: path) else { return }
         if stem == "拾流记录" {
             let attachment = XCTAttachment(screenshot: app.screenshot())
             attachment.name = "ActualExportInSystemFiles"
@@ -60,9 +184,27 @@ final class RecordImportControls: XCTestCase {
             add(attachment)
         }
         target.tap()
-        // Certain versions select first, then expose an explicit Open button.
         let confirm = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "開啟"])).firstMatch
-        if confirm.waitForExistence(timeout: 2), confirm.isHittable { confirm.tap() }
+        if confirm.waitForExistence(timeout: 2), confirm.isEnabled && confirm.isHittable { confirm.tap() }
+        print("TIDEFILES tapped-" + stem + " via " + buttonID)
+    }
+
+    @MainActor private func requireInteractivePreview(_ app: XCUIApplication, source: String) {
+        let merge = app.buttons["records.merge"]
+        guard merge.waitForExistence(timeout: 20) else {
+            XCTFail("File row tapped but no preview: " + source + "\n" + app.debugDescription)
+            return
+        }
+        let cancel = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].buttons
+            .matching(NSPredicate(format: "label IN %@", ["Cancel", "Close", "取消", "关闭", "關閉"])).firstMatch
+        let end = Date().addingTimeInterval(6)
+        while Date() < end && (!merge.isHittable || (cancel.exists && cancel.isHittable)) {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        }
+        XCTAssertFalse(cancel.exists && cancel.isHittable, "Files did not dismiss after delivery: " + source)
+        XCTAssertTrue(merge.isEnabled && merge.isHittable, "Preview exists but is not interactive: " + source)
+        assertHistory(2, app: app)
+        print("TIDEFILES interactive-verified-preview " + source)
     }
 
     @MainActor private func shelfFile(_ name: String, app: XCUIApplication) -> XCUIElement {
@@ -218,39 +360,9 @@ final class RecordImportControls: XCTestCase {
         let sourceName = "Tide Import Source"
         for (button, stem) in [("records.import", "TideExternalCopy"),
                                ("records.importOriginal", "TideExternalOriginal")] {
-            showPicker(app, buttonID: button)
-            func node(_ labels: [String]) -> XCUIElement? {
-                let group = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", labels))
-                return group.allElementsBoundByIndex.first { $0.exists && $0.isEnabled && $0.isHittable }
-            }
-            func file() -> XCUIElement? {
-                let match = NSPredicate(format: "label BEGINSWITH[c] %@", stem)
-                for group in [app.cells.matching(match), app.icons.matching(match), app.buttons.matching(match)] {
-                    if let hit = group.allElementsBoundByIndex.first(where: { $0.exists && $0.isEnabled && $0.isHittable }) { return hit }
-                }
-                return node([stem + ".tidebackup", stem])
-            }
-            // Providers can restore Recents, a folder, or the previous location.
-            for _ in 0..<8 {
-                if file() != nil { break }
-                if let source = node([sourceName]) { source.tap(); continue }
-                if let local = node(["On My iPhone", "我的 iPhone", "在我的 iPhone 上", "我的 iPhone 上"]) { local.tap(); continue }
-                let back = app.navigationBars.buttons.matching(NSPredicate(format: "identifier == 'BackButton' OR label IN %@",
-                    ["Back", "返回", "Browse", "浏览", "瀏覽", "Locations", "位置", "拾流", "Tide"])).firstMatch
-                if back.exists && back.isHittable { back.tap(); continue }
-                if let browse = node(["Browse", "浏览", "瀏覽"]) { browse.tap(); continue }
-                break
-            }
-            guard let hit = file() else {
-                XCTFail("External fixture was not selectable in system Files: " + app.debugDescription)
-                return
-            }
-            hit.tap()
-            let confirm = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "開啟"])).firstMatch
-            if confirm.waitForExistence(timeout: 2), confirm.isHittable { confirm.tap() }
+            select(stem, app: app, buttonID: button, path: [[sourceName]])
+            requireInteractivePreview(app, source: button + "/" + stem)
             let merge = app.buttons["records.merge"]
-            XCTAssertTrue(merge.waitForExistence(timeout: 20), app.debugDescription)
-            assertHistory(2, app: app)
             if button == "records.import" {
                 app.buttons["records.discard"].tap()
                 XCTAssertFalse(merge.exists)
@@ -258,8 +370,37 @@ final class RecordImportControls: XCTestCase {
                 merge.tap()
                 XCTAssertTrue(app.descendants(matching: .any)["records.result"].firstMatch.waitForExistence(timeout: 15))
                 assertHistory(2, app: app)
+                print("TIDEFILES confirmed-merge " + stem)
             }
         }
+    }
+
+    // Folder-grant fallback is a different native route, not an alternative
+    // passing outcome for a direct file pick. No file is copied into Tide.
+    @MainActor func testExternalFolderGrantListsAndReadsChild() {
+        let app = openSettings()
+        showPicker(app, buttonID: "records.pickFolder")
+        let files = TideFilesNavigator(test: self, app: app)
+        let row = app.buttons.matching(identifier: "records.local.file").matching(
+            NSPredicate(format: "label CONTAINS %@", "TideExternalCopy.tidebackup")).firstMatch
+        // Folder pickers can grant the selected folder immediately, or enter
+        // it first and require an explicit Open. The exact external child
+        // must still be listed in the resulting production shelf either way.
+        guard files.openFolder([["Tide Import Source"]], grantedLast: { row.exists && row.isHittable }) else { return }
+        if !row.exists || !row.isHittable {
+            let grant = app.buttons.matching(NSPredicate(format: "label IN %@",
+                ["Open", "打开", "開啟", "Choose", "选择", "選擇", "Done", "完成"])).firstMatch
+            XCTAssertTrue(grant.waitForExistence(timeout: 6) && grant.isEnabled && grant.isHittable,
+                          "No enabled folder grant at the verified source: " + app.debugDescription)
+            grant.tap()
+        }
+        XCTAssertTrue(row.waitForExistence(timeout: 20), "No actual external child: " + app.debugDescription)
+        XCTAssertTrue(row.isEnabled && row.isHittable, row.debugDescription)
+        row.tap()
+        requireInteractivePreview(app, source: "external-folder/TideExternalCopy")
+        app.buttons["records.discard"].tap()
+        XCTAssertFalse(app.buttons["records.merge"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["records.result"].firstMatch.exists)
     }
 
     @MainActor func testPickerCancelAndRejectInvalidFiles() {

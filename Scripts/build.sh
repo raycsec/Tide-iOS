@@ -94,6 +94,9 @@ for target,suffix in [(app,''),(app/'PlugIns/TideShare.appex','.share'),(app/'Pl
   backup=next(t for t in p.get('UTExportedTypeDeclarations',[]) if t['UTTypeIdentifier']==identity+'.records')
   assert {'public.data','public.content'} <= set(backup['UTTypeConformsTo'])
   assert 'tidebackup' in backup['UTTypeTagSpecification']['public.filename-extension']
+  assert any(d.get('CFBundleTypeRole')=='Viewer' and identity+'.records' in d.get('LSItemContentTypes',[])
+             for d in p.get('CFBundleDocumentTypes',[])), 'system document handler missing in release Info.plist'
+  assert p.get('UIFileSharingEnabled') and p.get('LSSupportsOpeningDocumentsInPlace')
  assert p['MinimumOSVersion']=='27.3' and p['DTSDKName'].startswith('iphoneos27.3') and (target/p['CFBundleExecutable']).stat().st_size>10000
  manifest=target/'PrivacyInfo.xcprivacy'
  if suffix!='.activity':

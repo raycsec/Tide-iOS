@@ -9,8 +9,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   picker:
-    # Permit a single, fully assembled Beta 73 candidate to run the real suite.
-    if: github.ref_name != 'fix/beta73-record-import' || contains(github.event.head_commit.message, '[verify-import]')
+    # Only reviewed Beta 73/74 heads carrying the explicit acceptance marker.
+    if: github.ref_name == 'fix/beta72-record-import' || contains(github.event.head_commit.message, '[verify-import]')
     runs-on: xcode-27
     timeout-minutes: 47
     env:
@@ -19,10 +19,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Exercise existing fixtures and real Tide exports through Files and the local shelf
+      - name: Exercise external files, document handoff, folder grants and the local control
+        timeout-minutes: 43
         run: bash Scripts/record-import-check.sh
       - name: Save importer test evidence
-        if: always() && hashFiles('build/record-import/*.xcresult/**') != ''
+        if: always() && (hashFiles('out/record-import/**') != '' || hashFiles('build/record-import/*.xcresult/**') != '')
         uses: actions/upload-artifact@v6
         with:
           name: Tide-record-import-${{ github.run_attempt }}

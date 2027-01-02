@@ -909,4 +909,4 @@
 
 "只读打开原件" = "Open Original Read-Only";
 "尚未收到所选文件。如果刚返回且没有预览，可改用另一种打开方式。" = "No file has been returned. If you just left Files without a preview, try the other open method.";
-"从文件导入：点「浏览」，进入保存备份的位置，然后点 .tidebackup 文件。若文件变灰，请用「选择备份所在文件夹」，在系统界面选中父文件夹，返回后再点文件。" = "To import a file, tap Browse, open its location, then tap the .tidebackup file. If the file is dimmed, choose Select Backup Folder, select its parent folder in Files, then tap the backup in Tide.";
+"从文件导入：点「浏览」，进入保存备份的位置，然后点 .tidebackup 文件。若文件变灰，请用「选择备份所在文件夹」，在系统界面选中父文件夹，返回后再点文件。" = "To import a file, tap Browse, open its location, then tap the .tidebackup file. If the file is dimmed, choose “Choose the backup’s folder”, select its parent folder in Files, then tap the backup in Tide.";
