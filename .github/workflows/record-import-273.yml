@@ -1,7 +1,7 @@
-name: Tide exact iOS 27.3 Files acceptance (cold Files prerequisite)
+name: Tide exact iOS 27.3 Files acceptance (owned Documents plus independent Files)
 on:
   push:
-    branches: [verify/tide74-ios273-cold-files-gate]
+    branches: [verify/tide74-ios273-owned-first]
 permissions:
   contents: read
 concurrency:
@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   exact-native:
-    if: github.repository == 'raycsec/Tide-iOS' && github.event.repository.private == false && github.run_attempt == '1' && github.event.created && !github.event.forced && github.event.head_commit.message == '[verify-tide74-cold-files]'
+    if: github.repository == 'raycsec/Tide-iOS' && github.event.repository.private == false && github.run_attempt == '1' && github.event.created && !github.event.forced && github.event.head_commit.message == '[verify-tide74-owned-first]'
     runs-on: xcode-27
     timeout-minutes: 180
     env:
@@ -24,17 +24,18 @@ jobs:
       - name: Confirm immutable source, host-independent admission tests and fixture SDK
         timeout-minutes: 8
         run: |
-          test "$(git rev-parse HEAD^)" = 75bc088b0c0136c1cec53c67d7dcda83697b166e
+          test "$(git rev-parse HEAD^)" = 3b44fca02dac0e8cdd366df4d4d0e561b93973e8
           test "$RUNNER_ARCH" = ARM64
           python3 -B -m unittest discover -s Tests/RecordImport -p 'test_*runtime*.py'
           bash Scripts/record-import-check.sh fixture-typecheck
       - name: Admit the final 24C64 runtime once, only with sufficient measured disk
         timeout-minutes: 42
         run: python3 -u -B Scripts/record-runtime273.py
-      - name: Boot exact destinations and test all eight original Files behaviors
+      - name: Test real owned Documents first, then original Files destinations independently
         timeout-minutes: 118
         env:
           TIDE_EXACT_RUNTIME273: '1'
+          TIDE_COMPARE_OWN_PROVIDER: '1'
         run: bash Scripts/record-import-check.sh all
       - name: Preserve only test evidence, never Apple's runtime or an SDK
         if: always()

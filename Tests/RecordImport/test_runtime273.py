@@ -151,6 +151,6 @@ class NativeProof(unittest.TestCase):
         for prohibited in ("xlarge","workflow_dispatch","actions/cache","contents: write","RUNNER_TEMP/","matrix:"):
             self.assertNotIn(prohibited,workflow)
         shell=(ROOT/"Scripts/record-import-check.sh").read_text()
-        for point in ("new_device ExternalFiles","record-runtime-proof.py boot","record-runtime-proof.py result",
+        for point in ("new_device OwnedLocal","record-runtime-proof.py boot","record-runtime-proof.py result",
                       "record-runtime-proof.py aggregate","check_published_source.py",'cmp -s "$out/$label-before.json"'):
             self.assertIn(point,shell)

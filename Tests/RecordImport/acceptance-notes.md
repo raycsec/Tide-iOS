@@ -313,3 +313,20 @@ nor changes the original failure. Success would distinguish the receiver's
 embedded picker from standalone Files on that simulator; failure would leave
 the common local provider path, registration and native test navigation open.
 Do not infer an Apple authorization rule from either outcome in isolation.
+
+### Independent owned-route acceptance candidate (product 3b44fca)
+
+One dedicated, first-push-only free public workflow, on the same exact arm64
+27.3 / 24C64 runtime and Xcode build, with the same 40 / 12 GiB and elapsed
+time limits. No tool credentials, product modifications, release or retries.
+The added seventh fresh simulator tests the owned Documents route **first**:
+the actual two-record app export, a one-record root file, and a three-record
+file with the same name in QA Documents/二级目录. They are distinct archives.
+The source comparer checks pre/post content, times and read-only permissions.
+Discard, explicit merge and relaunch duplicate handling must all pass.
+A separate named real XCTest result and owned-feature receipt do **not**
+count as any of the eight original tests. The original six fresh destinations,
+eight cases, two fixture publishes and origin/integrity gates remain intact.
+The earlier known cold failure is now retained as a failure while the same
+bounded run collects otherwise missing independent original evidence and
+optional independent Files observation; that observation cannot turn it green.

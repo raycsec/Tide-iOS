@@ -6,9 +6,9 @@ from pathlib import Path
 import struct
 
 
-def archive():
+def archive(*, start=0, count=2):
     frames = bytearray(b"Tide-Records/1\n")
-    for i in range(2):
+    for i in range(start, start + count):
         # Codable associated value representation; default Date is seconds since 2001.
         rows = {"history": {"_0": {"source": f"https://example.org/tide-backup-test/{i}",
                 "title": f"Synthetic history {i}", "site": "网页", "summary": "a" * 67500,

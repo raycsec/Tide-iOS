@@ -173,6 +173,14 @@ sys.exit(99)
                 c=r['devicesAndConfigurations'][0];c['passedTests']=n;c['device']['deviceId']=uid
                 proof=p.result(label,p.boot_record(created),r)
                 (self.out/(label+'-proof.json')).write_text(json.dumps({**p.context(),**proof}))
+        # A distinct real feature result is additionally required, never counted in the original 8.
+        self.cmd('aggregate',ok=False)
+        owned = {**p.context(), 'ownedRoute':'passed','nativePass':1,'originalFilesCasesProven':0,
+                 'sourceBytesPreserved': True,'simulatorUDID':uid}
+        (self.out/'owned-feature-acceptance.json').write_text(json.dumps(owned))
+        self.cmd('aggregate',ok=False)  # no destination sharing
+        owned['simulatorUDID']=str(uuid4())
+        (self.out/'owned-feature-acceptance.json').write_text(json.dumps(owned))
         self.cmd('aggregate');a=json.loads((self.out/'exact-acceptance.json').read_text())
         self.assertEqual((a['nativePass'],a['separateSetupPass'],a['freshDeviceCount']),(8,2,6))
         (self.out/'exact-acceptance.json').unlink()

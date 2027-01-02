@@ -115,7 +115,7 @@ clean_device() {
     fi
 }
 trap clean_device EXIT
-if [[ "$exact" == 1 ]]; then new_device ExternalFiles; else new_device first; fi
+if [[ "$exact" == 1 ]]; then new_device OwnedLocal; else new_device first; fi
 capture_build compile xcodebuild "${args[@]}" build-for-testing
 # Run each export path from an independently installed app on this job's
 # private simulator. Never uninstall from a user-provided device. One build,
@@ -208,6 +208,11 @@ run_group() {
     container=$(device_operation get_app_container "$device" app.raysec.tide data)
     mkdir -p "$container/Documents"
     python3 -B Tests/RecordImport/make_fixtures.py "$container/Documents"
+    if [[ "$label" == OwnedLocal ]]; then
+        # This seventh, independent destination cannot prewarm the original six.
+        python3 -B Tests/RecordImport/check_owned_files.py "$container/Documents" --create > "$work/owned-before.tmp"
+        mv "$work/owned-before.tmp" "$out/OwnedLocal-before.json"
+    fi
     case "$label" in
       ExternalFiles|DocumentOpen)
         if ! publish_external "$label" "$container"; then
@@ -250,11 +255,19 @@ run_group() {
             status=1
         fi ;;
     esac
-    if [[ "$label" == ExportFiles || "$label" == ExportShelf ]]; then
+    if [[ "$label" == ExportFiles || "$label" == ExportShelf || "$label" == OwnedLocal ]]; then
         # Re-resolve the application container after its real relaunch. Never
         # copy any IPA/user backup into the name being verified.
         container=$(device_operation get_app_container "$device" app.raysec.tide data)
         if ! python3 -B Scripts/record-import-verify.py "$container/Documents/记录备份/拾流记录.tidebackup" "$out/$label-export.json"; then status=1; fi
+    fi
+    if [[ "$label" == OwnedLocal ]]; then
+        if python3 -B Tests/RecordImport/check_owned_files.py "$container/Documents" > "$work/owned-after.tmp"; then
+            mv "$work/owned-after.tmp" "$out/OwnedLocal-after.json"
+        else
+            status=1
+        fi
+        python3 -B Scripts/record-runtime-proof.py owned || status=1
     fi
     if [[ "$exact" == 1 && "$label" == OriginalFiles && "$rc" -ne 0 &&
           "${TIDE_COMPARE_OWN_PROVIDER:-0}" == 1 ]]; then
@@ -267,6 +280,7 @@ run_group() {
             > "$work/IndependentFiles.log" 2>&1 || compare_status=$?
         grep -E 'TIDEFILES |Test Case |error:|Executed [0-9]+ test' "$work/IndependentFiles.log" \
             > "$out/IndependentFiles.txt" || true
+        python3 -B Scripts/record-runtime-proof.py control "$compare_status" || echo "No verified cross-process observation."
         echo "Independent Files diagnostic exited $compare_status; original failure remains."
     fi
     clean_device
@@ -276,19 +290,20 @@ run_group() {
 # Two disjoint four-case acceptance shards. Neither substitutes a local pass
 # for the other shard or reuses the current user's or a stale device.
 case "${1:-all}" in a|b|all) ;; *) exit 2;; esac
+if [[ "$exact" == 1 ]]; then
+    run_group OwnedLocal RecordImportControls testOwnedRootBrowseGenuineExport
+fi
 if [[ "${1:-all}" != b ]]; then
     run_group ExternalFiles RecordImportControls testCrossContainerCopyAndOpenInPlace testExternalFolderGrantListsAndReadsChild
-    # Neither a warm reopen nor a local-shelf pass diagnoses first entry.
-    # Reuse two original cases on their own fresh devices; no warm-up, extra
-    # fixtures, alternate URL, or invented acceptance result. A blocked cold
-    # gate leaves later cases explicitly unexecuted rather than spending the
-    # remainder of a full session on a known-broken provider prerequisite.
+    # Preserve independent original outcomes. A failed gate keeps the run
+    # red; it must not hide previously unexecuted groups or turn a different
+    # entry point into a passing substitute for an original case.
     if [[ "$exact" == 1 ]]; then
-        python3 -B Scripts/record-cold-prerequisite.py ExternalFiles "$out"
+        python3 -B Scripts/record-cold-prerequisite.py ExternalFiles "$out" || status=1
     fi
     run_group OriginalFiles RecordImportControls testOriginalPickerDiscardsPreviewWithoutWriting
     if [[ "$exact" == 1 ]]; then
-        python3 -B Scripts/record-cold-prerequisite.py OriginalFiles "$out"
+        python3 -B Scripts/record-cold-prerequisite.py OriginalFiles "$out" || status=1
     fi
     run_group ExportShelf RecordImportControls testActualExportThenLocalShelfCancelAndRelaunch
 fi

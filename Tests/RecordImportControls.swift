@@ -499,31 +499,59 @@ final class RecordImportControls: XCTestCase {
 
     /// Additional product route, not part of the original eight Files proofs.
     /// Uses the very same genuinely exported file without opening the OS picker.
-    @MainActor func testOwnedRootBrowseGenuineExport() {
-        makeGenuineExport().terminate()
-        let app = openSettings()
+    @MainActor private func chooseOwned(_ app: XCUIApplication, folders: [String], file: String, records: Int) {
         let local = app.buttons["records.localBrowse"]
-        XCTAssertTrue(local.waitForExistence(timeout: 8))
+        XCTAssertTrue(local.waitForExistence(timeout: 10))
         if !local.isHittable { app.swipeUp() }
         local.tap()
-        let root = app.buttons["records.owned.browse"]
-        XCTAssertTrue(root.waitForExistence(timeout: 12))
-        if !root.isHittable { app.swipeUp() }
-        root.tap()
-        let directory = app.buttons.matching(identifier: "records.owned.folder")
-            .matching(NSPredicate(format: "label == %@", "记录备份")).firstMatch
-        XCTAssertTrue(directory.waitForExistence(timeout: 12) && directory.isHittable)
-        directory.tap()
-        let file = app.buttons.matching(identifier: "records.owned.file")
-            .matching(NSPredicate(format: "label CONTAINS %@", "拾流记录.tidebackup")).firstMatch
-        XCTAssertTrue(file.waitForExistence(timeout: 12) && file.isHittable)
-        file.tap()
+        let browse = app.buttons["records.owned.browse"]
+        XCTAssertTrue(browse.waitForExistence(timeout: 12))
+        if !browse.isHittable { app.swipeUp() }
+        browse.tap()
+        for name in folders {
+            let matches = app.buttons.matching(identifier: "records.owned.folder")
+                .matching(NSPredicate(format: "label == %@", name))
+            XCTAssertTrue(matches.firstMatch.waitForExistence(timeout: 12))
+            XCTAssertEqual(matches.count, 1)
+            XCTAssertTrue(matches.firstMatch.isHittable)
+            matches.firstMatch.tap()
+        }
+        let rows = app.buttons.matching(identifier: "records.owned.file")
+            .matching(NSPredicate(format: "label BEGINSWITH %@", file))
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 12))
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertTrue(rows.firstMatch.isHittable)
+        rows.firstMatch.tap()
         let merge = app.buttons["records.merge"]
         XCTAssertTrue(merge.waitForExistence(timeout: 15) && merge.isHittable)
         XCTAssertFalse(app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].exists)
-        assertHistory(2, app: app)
+        assertHistory(records, app: app)
+    }
+
+    /// Reuses the genuine export path plus same-named, different archives
+    /// in the root and two levels below. Source bytes are checked by host.
+    @MainActor func testOwnedRootBrowseGenuineExport() {
+        makeGenuineExport().terminate()
+        var app = openSettings()
+        let file = "TideOwned.tidebackup", nested = ["QA Documents", "二级目录"]
+        chooseOwned(app, folders: ["记录备份"], file: "拾流记录.tidebackup", records: 2)
         app.buttons["records.discard"].tap()
-        XCTAssertFalse(merge.exists)
+        XCTAssertFalse(app.buttons["records.merge"].exists)
+        chooseOwned(app, folders: [], file: file, records: 1)
+        app.buttons["records.discard"].tap()
+        XCTAssertFalse(app.buttons["records.merge"].exists)
+        @MainActor func mergeOwned(_ directory: [String], count: Int, added: Int) {
+            chooseOwned(app, folders: directory, file: file, records: count)
+            app.buttons["records.merge"].tap()
+            XCTAssertTrue(app.descendants(matching: .any)["records.result"].firstMatch.waitForExistence(timeout: 15))
+            assertHistory(added, app: app)
+        }
+        // Root cancel must not have inserted its record.
+        mergeOwned([], count: 1, added: 1)
+        mergeOwned(nested, count: 3, added: 3)
+        app.terminate()
+        app = openSettings()
+        mergeOwned(nested, count: 3, added: 0)
     }
 
     // A different public UIKit mode: real Files, real open-in-place URL, same

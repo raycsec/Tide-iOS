@@ -14,6 +14,7 @@ PHONE = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
 VERSION, BUILD = "27.3", "24C64"
 GROUPS = {"ExternalFiles": 2, "ExportShelf": 1, "OriginalFiles": 1,
           "DocumentOpen": 1, "Legacy": 2, "ExportFiles": 1}
+OWNED = {"OwnedLocal": 1}  # Separate feature proof, never counted among the eight original cases.
 SETUP = {"ExternalFiles-Publish": 1, "DocumentOpen-Publish": 1}
 
 
@@ -72,7 +73,7 @@ def canonical_id(raw):
 
 
 def create_device(root, group, *, call=simctl):
-    require(group in GROUPS, "Unknown group")
+    require(group in (GROUPS | OWNED), "Unknown group")
     ctx = context()
     runtime = admitted(root, ctx)["identifier"]
     path = root / (group + "-created.json")
@@ -86,7 +87,7 @@ def create_device(root, group, *, call=simctl):
 
 
 def created_device(root, group, device):
-    require(group in GROUPS, "Unknown group")
+    require(group in (GROUPS | OWNED), "Unknown group")
     ctx = context()
     registration = admitted(root, ctx)
     uid = canonical_id(device)
@@ -130,7 +131,7 @@ def prove_boot(root, group, device, *, call=simctl):
 
 
 def checked_launch(root, label, group):
-    require(label in GROUPS | SETUP and group == label.removesuffix("-Publish"), "Unexpected test group")
+    require(label in GROUPS | SETUP | OWNED and group == label.removesuffix("-Publish"), "Unexpected test group")
     receipt = json.loads((root / (group + "-boot.json")).read_text())
     created = created_device(root, group, receipt["simulatorUDID"])
     require(receipt == boot_record(created), "Missing the exact current bootstatus witness")
@@ -138,7 +139,7 @@ def checked_launch(root, label, group):
 
 
 def result(label, receipt, report):
-    n = (GROUPS | SETUP)[label]
+    n = (GROUPS | SETUP | OWNED)[label]
     require(report.get("totalTestCount") == n and report.get("passedTests") == n
             and report.get("result") == "Passed" and report.get("failedTests") == 0
             and report.get("skippedTests") == 0 and report.get("expectedFailures") == 0,
@@ -175,6 +176,28 @@ def aggregate(proofs):
             "nativeFail": 0, "nativeSkip": 0, "separateSetupPass": len(SETUP), "freshDeviceCount": len(ids)}
 
 
+def control_report(summary, receipt, named_log, exit_code):
+    # A cross-process visibility observation cannot import or release. Return
+    # even a failed result's exact destination, but never call wrong-target
+    # or missing diagnostics a demonstration of a provider problem.
+    conf = summary.get("devicesAndConfigurations", [])
+    require(len(conf) == 1, "Ambiguous diagnostic target")
+    d = conf[0].get("device", {})
+    require((d.get("platform"), d.get("architecture"), d.get("osVersion"), d.get("osBuildNumber")) ==
+            ("iOS Simulator", "arm64", VERSION, BUILD) and canonical_id(d.get("deviceId")) == receipt["simulatorUDID"],
+            "Independent Files diagnostic did not run on the failed target")
+    require(summary.get("totalTestCount") == 1, "Missing independent diagnostic case")
+    visible = (exit_code == 0 and summary.get("result") == "Passed" and summary.get("passedTests") == 1 and
+               summary.get("failedTests") == summary.get("skippedTests") == 0 and summary.get("expectedFailures") == 0 and
+               any(re.fullmatch(r"Test Case '-\[TideViewerTests\.RecordImportControls testStandaloneFilesSeesSameOwnedBackup\]' passed \([0-9.]+ seconds\)\.", line)
+                   for line in named_log.splitlines()) and
+               "TIDEFILES cross-process-only same-owned-document-visible; not-imported" in named_log.splitlines())
+    return {"comparison": "same-original-files-device", "simulatorUDID": receipt["simulatorUDID"],
+            "osVersion": VERSION, "osBuild": BUILD, "architecture": "arm64", "systemFilesRowVisible": visible,
+            "conclusion": "observed-in-standalone-files" if visible else "not-demonstrated",
+            "originalProductPass": False, "importAttempted": False}
+
+
 def output(path, obj):
     path.write_text(json.dumps(obj, indent=2) + "\n")
     print(json.dumps(obj))
@@ -191,7 +214,7 @@ def main(argv):
     elif mode == "result":
         label, group = argv[2:]
         receipt = checked_launch(root, label, group)
-        proof_path = root / (label + "-proof.json")
+        proof_path = root / (label + ("-feature.json" if label in OWNED else "-proof.json"))
         require(not proof_path.exists(), "Duplicate XCTest proof")
         raw = subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary",
                                        "--path", "build/record-import/" + label + ".xcresult"], timeout=120)
@@ -203,6 +226,38 @@ def main(argv):
             for c in report.get("devicesAndConfigurations", [])]
         output(root / (label + "-summary.json"), summary)
         write_record(proof_path, {**context(), **result(label, receipt, report)}, exclusive=True)
+    elif mode == "control":
+        receipt = checked_launch(root, "OriginalFiles", "OriginalFiles")
+        raw = subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary",
+                                       "--path", "build/record-import/IndependentFiles.xcresult"], timeout=120)
+        output(root/"IndependentFiles-comparison.json", {**context(), **control_report(json.loads(raw), receipt,
+               (root/"IndependentFiles.txt").read_text(), int(argv[2]))})
+    elif mode == "owned":
+        # Deliberately outside the original proof glob. No release receipts
+        # are generated by the feature verification alone.
+        ctx = context()
+        receipt = checked_launch(root, "OwnedLocal", "OwnedLocal")
+        p = json.loads((root / "OwnedLocal-feature.json").read_text())
+        require(all(p.get(k) == v for k, v in ctx.items()) and
+                p.get("simulatorUDID") == receipt["simulatorUDID"] and p.get("group") == "OwnedLocal" and
+                p.get("evidence") == "xcresulttool-test-results-summary" and p.get("osVersion") == VERSION and
+                p.get("osBuild") == BUILD and p.get("platform") == "iOS Simulator" and p.get("architecture") == "arm64" and
+                (p.get("passed"), p.get("failed"), p.get("skipped")) == (1, 0, 0), "Missing actual owned-file native pass")
+        transcript = (root/"OwnedLocal.txt").read_text()
+        lines = [line.strip() for line in transcript.splitlines()]
+        named = [line for line in lines if re.fullmatch(
+            r"Test Case '-\[TideViewerTests\.RecordImportControls testOwnedRootBrowseGenuineExport\]' passed \([0-9.]+ seconds\)\.", line)]
+        require(len(named) == 1, "Missing unique named Apple XCTest pass")
+        before = json.loads((root/"OwnedLocal-before.json").read_text())
+        after = json.loads((root/"OwnedLocal-after.json").read_text())
+        require(before == after and set(before) == {"root", "nested"} and
+                before["root"]["count"] == 1 and before["nested"]["count"] == 3 and
+                before["root"]["sha256"] != before["nested"]["sha256"], "Owned originals not independently preserved")
+        exported = json.loads((root/"OwnedLocal-export.json").read_text())
+        require(exported.get("source") == "Tide record export UI" and exported.get("headerAndChecksumVerified") is True and
+                exported.get("syntheticRows") == 2, "Genuine export not proven")
+        output(root/"owned-feature-acceptance.json", {**ctx, "ownedRoute": "passed", "nativePass": 1,
+               "sourceBytesPreserved": True, "simulatorUDID": p["simulatorUDID"], "originalFilesCasesProven": 0})
     elif mode == "aggregate":
         proofs = [json.loads(p.read_text()) for p in root.glob("*-proof.json")]
         ctx = context()
@@ -210,7 +265,14 @@ def main(argv):
             require(all(proof.get(k) == v for k, v in ctx.items()), "Stale XCResult proof")
             launch = checked_launch(root, proof["group"], proof["group"].removesuffix("-Publish"))
             require(launch["simulatorUDID"] == proof["simulatorUDID"], "Result/launch destination mismatch")
-        output(root / "exact-acceptance.json", {**ctx, **aggregate(proofs)})
+        original = aggregate(proofs)
+        owned = json.loads((root / "owned-feature-acceptance.json").read_text())
+        require(all(owned.get(k) == v for k,v in ctx.items()) and owned.get("ownedRoute") == "passed" and
+                owned.get("originalFilesCasesProven") == 0 and owned.get("nativePass") == 1 and
+                owned.get("sourceBytesPreserved") is True and
+                canonical_id(owned["simulatorUDID"]) not in {canonical_id(p["simulatorUDID"]) for p in proofs},
+                "Owned feature absent, reused destination, or mixed with original gates")
+        output(root / "exact-acceptance.json", {**ctx, **original, "additionalOwnedFeaturePass": 1})
     else:
         raise ValueError("Unknown operation")
 
