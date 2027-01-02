@@ -12,7 +12,12 @@ jobs:
     # Only reviewed Beta 73/74 heads carrying the explicit acceptance marker.
     if: github.ref_name == 'fix/beta72-record-import' || contains(github.event.head_commit.message, '[verify-import]')
     runs-on: xcode-27
-    timeout-minutes: 47
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: [a, b]
+    timeout-minutes: 78
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     steps:
@@ -20,13 +25,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Exercise external files, document handoff, folder grants and the local control
-        timeout-minutes: 43
-        run: bash Scripts/record-import-check.sh
+        timeout-minutes: 70
+        run: bash Scripts/record-import-check.sh ${{ matrix.shard }}
       - name: Save importer test evidence
         if: always() && (hashFiles('out/record-import/**') != '' || hashFiles('build/record-import/*.xcresult/**') != '')
         uses: actions/upload-artifact@v6
         with:
-          name: Tide-record-import-${{ github.run_attempt }}
+          name: Tide-record-import-${{ matrix.shard }}-${{ github.run_attempt }}
           path: |
             out/record-import/
             build/record-import/*.xcresult

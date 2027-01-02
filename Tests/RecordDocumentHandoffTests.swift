@@ -2,8 +2,8 @@ import XCTest
 
 #if targetEnvironment(simulator)
 /// This group runs on the disposable acceptance simulator, not on a user's
-/// device. The only copy named TideExternalHandoff lives under another app's
-/// Files-exposed Documents. Open With is a document handoff, NOT a test of a
+/// device. The only copy named TideExternalHandoff lives under an ordinary folder exported by the separate fixture app
+/// through the native Save to Files UI. Open With is a document handoff, NOT a test of a
 /// share extension, the in-app picker, iCloud, or a third-party cloud provider.
 final class RecordDocumentHandoffTests: XCTestCase {
     @MainActor private func evidence(_ app: XCUIApplication, _ stage: String) {
@@ -44,7 +44,7 @@ final class RecordDocumentHandoffTests: XCTestCase {
         XCTAssertTrue(files.wait(for: .runningForeground, timeout: 18), "System Files is not in the foreground")
         let navigator = TideFilesNavigator(test: self, app: files)
         guard let row = navigator.entry(
-            stem: "TideExternalHandoff", path: [["Tide Import Source"]]
+            stem: "TideExternalHandoff", path: [["Tide QA Backups"]]
         ) else { return } // navigator retains its failure evidence
         XCTAssertTrue(row.exists && row.isHittable && row.isEnabled)
         navigator.touchPoint(in: row).press(forDuration: 1)

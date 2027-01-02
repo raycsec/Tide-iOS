@@ -10,6 +10,7 @@ swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift Tests/Rec
 "$work/reader"
 swiftc -parse-as-library -swift-version 5 App/RecordPickerOnce.swift Tests/RecordPickerOnceTest.swift -o "$work/handoff"
 "$work/handoff"
+python3 -B -m unittest discover -s Tests/RecordImport -p test_published_source.py
 swift Scripts/icon.swift
 command -v xcodegen >/dev/null || brew install xcodegen
 xcrun simctl list devices available --json > "$work/devices.json"
@@ -87,24 +88,48 @@ print(json.dumps({"handler": app["CFBundleIdentifier"], "external_source": sourc
                   "backup_uti": registered, "file_type_roles": app["CFBundleDocumentTypes"]}))
 PLISTS
 prepare_external_source() {
-xcrun simctl install "$device" "$source_app"
-xcrun simctl launch "$device" app.raysec.tide.test-import-source
-source_container=$(xcrun simctl get_app_container "$device" app.raysec.tide.test-import-source data)
-mkdir -p "$source_container/Documents"
-python3 -B - "$source_container/Documents" <<'FIXTURES'
+    xcrun simctl install "$device" "$source_app"
+    source_container=$(xcrun simctl get_app_container "$device" app.raysec.tide.test-import-source data)
+    # Write a single synthetic, private seed only. The helper itself will
+    # publish each document through an actual user-confirmed native export.
+    mkdir -p "$source_container/Library/Application Support"
+    python3 -B - "$source_container/Library/Application Support/qa-seed.bin" <<'FIXTURES'
 import sys
 from pathlib import Path
 sys.path.insert(0, "Tests/RecordImport")
 from make_fixtures import archive
-folder = Path(sys.argv[1])
-data = archive()
-assert folder.name == "Documents"
-for name in ("TideExternalCopy", "TideExternalOriginal", "TideExternalHandoff"):
-    f = folder / (name + ".tidebackup")
-    f.write_bytes(data)
-    f.chmod(0o444)
+with Path(sys.argv[1]).open("xb") as f:
+    f.write(archive())
 FIXTURES
-xcrun simctl terminate "$device" app.raysec.tide.test-import-source
+    xcrun simctl launch "$device" app.raysec.tide.test-import-source
+}
+# Run fixture setup as its own real UI test. This isolates provider setup
+# failures from the import result and gives us an independent byte baseline.
+# Private source paths are not logged or passed into the recipient app.
+publish_external() {
+    local label="$1" container="$2" device_data
+    device_data=$(python3 - "$container" "$device" <<'ROOT'
+from pathlib import Path
+import sys
+where=Path(sys.argv[1]).resolve(strict=True)
+hits=[p for p in where.parents if p.name=="data" and p.parent.name.lower()==sys.argv[2].lower()]
+assert len(hits)==1
+print(hits[0])
+ROOT
+)
+    # No broad filesystem search: only the native export receipt's synthetic
+    # file names are checked under this specific disposable simulator.
+    if ! xcodebuild "${args[@]}" -only-testing:TideViewerTests/RecordImportControls/testPublishFixtureThroughSystemFiles \
+          -resultBundlePath "$work/$label-Publish.xcresult" test-without-building > "$work/$label-Publish.log" 2>&1; then
+        grep -E 'TIDEFILES |Test Case |error:|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)' \
+            "$work/$label-Publish.log" > "$out/$label-Publish.txt" || true
+        echo "External fixture not published; no import result for $label." >&2
+        return 1
+    fi
+    grep -E 'Test Case .*testPublishFixtureThroughSystemFiles.*passed' "$work/$label-Publish.log" >/dev/null || return 1
+    python3 -B Tests/RecordImport/check_published_source.py "$device_data" "$source_container" "$container" \
+        > "$out/$label-before.json" || return 1
+    printf '%s' "$device_data" > "$work/$label-device-root"
 }
 status=0
 : > "$out/Test.txt"
@@ -121,10 +146,14 @@ run_group() {
     container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
     mkdir -p "$container/Documents"
     python3 -B Tests/RecordImport/make_fixtures.py "$container/Documents"
-    # Identical bytes at the two independent import locations; external names
-    # ONLY in the helper container, no file-URL injection into Tide.
-    python3 -B Tests/RecordImport/check_external_control.py "$source_container/Documents" \
-        "$container/Documents/记录备份/TidePickerValid.tidebackup" > "$out/$label-before.json"
+    case "$label" in
+      ExternalFiles|DocumentOpen)
+        if ! publish_external "$label" "$container"; then
+            status=1
+            clean_device
+            return 0
+        fi ;;
+    esac
     test ! -e "$container/Documents/记录备份/拾流记录.tidebackup"
     local start_time
     start_time="$(date '+%Y-%m-%d %H:%M:%S')"
@@ -143,12 +172,15 @@ run_group() {
     done
     if ! grep -E "Executed ${expected} tests?, with 0 failures" "$out/$label.txt" >/dev/null; then status=1; fi
     container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
-    if ! python3 -B Tests/RecordImport/check_external_control.py "$source_container/Documents" \
-        "$container/Documents/记录备份/TidePickerValid.tidebackup" > "$out/$label-after.json" ||
-       ! cmp -s "$out/$label-before.json" "$out/$label-after.json"; then
-        echo "FAIL: source/control bytes changed during $label" >&2
-        status=1
-    fi
+    case "$label" in
+      ExternalFiles|DocumentOpen)
+        if ! python3 -B Tests/RecordImport/check_published_source.py "$(cat "$work/$label-device-root")" \
+           "$source_container" "$container" > "$out/$label-after.json" ||
+           ! cmp -s "$out/$label-before.json" "$out/$label-after.json"; then
+            echo "FAIL: external source/control bytes or metadata changed during $label" >&2
+            status=1
+        fi ;;
+    esac
     if [[ "$label" == ExportFiles || "$label" == ExportShelf ]]; then
         # Re-resolve the application container after its real relaunch. Never
         # copy any IPA/user backup into the name being verified.
@@ -159,11 +191,18 @@ run_group() {
 }
 # Prioritize the independent source and the byte-identical local control;
 # never stop a failed original/copy test from producing the other evidence.
-run_group ExternalFiles RecordImportControls testCrossContainerCopyAndOpenInPlace testExternalFolderGrantListsAndReadsChild
-run_group ExportShelf RecordImportControls testActualExportThenLocalShelfCancelAndRelaunch
-run_group DocumentOpen RecordDocumentHandoffTests testFilesOpensExternalBackupForPreviewAndMerge
-run_group Legacy RecordImportControls testPickerCancelAndRejectInvalidFiles testSelectValidatePreviewCancelMergeAndRepeat
-run_group OriginalFiles RecordImportControls testOriginalPickerDiscardsPreviewWithoutWriting
-run_group ExportFiles RecordImportControls testActualExportThenSystemFilesSelectionAndMerge
+# Two disjoint four-case acceptance shards. Neither substitutes a local pass
+# for the other shard or reuses the current user's or a stale device.
+case "${1:-all}" in a|b|all) ;; *) exit 2;; esac
+if [[ "${1:-all}" != b ]]; then
+    run_group ExternalFiles RecordImportControls testCrossContainerCopyAndOpenInPlace testExternalFolderGrantListsAndReadsChild
+    run_group ExportShelf RecordImportControls testActualExportThenLocalShelfCancelAndRelaunch
+    run_group OriginalFiles RecordImportControls testOriginalPickerDiscardsPreviewWithoutWriting
+fi
+if [[ "${1:-all}" != a ]]; then
+    run_group DocumentOpen RecordDocumentHandoffTests testFilesOpensExternalBackupForPreviewAndMerge
+    run_group Legacy RecordImportControls testPickerCancelAndRejectInvalidFiles testSelectValidatePreviewCancelMergeAndRepeat
+    run_group ExportFiles RecordImportControls testActualExportThenSystemFilesSelectionAndMerge
+fi
 if [[ "$status" -ne 0 ]]; then exit 1; fi
-printf 'Verified external copy/original, scoped directory, document handoff, original negative/duplicate gates and both exports on iOS %s.\n' "$version"
+printf 'Verified every selected case in shard %s on iOS %s. All shards must pass before publishing.\n' "${1:-all}" "$version"

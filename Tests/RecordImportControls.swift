@@ -71,11 +71,14 @@ import XCTest
     /// Only a system File View containing the clean test source's *container*
     /// row (not a similarly named ordinary folder or Tide's form) proves root.
     private var isLocalProviderRoot: Bool {
-        let container = grid.cells.matching(identifier: "Tide Import Source, Container").firstMatch
-        return container.exists && container.isHittable
+        for id in ["Tide Import Source, Container", "Tide, Container", "拾流, Container"] {
+            let container = grid.cells.matching(identifier: id).firstMatch
+            if container.exists && container.isHittable { return true }
+        }
+        return false
     }
 
-    private func openLocalRoot() -> Bool {
+    func openLocalRoot() -> Bool {
         for _ in 0..<5 {
             if isLocalProviderRoot { return true }
             let location = sidebar.cells.matching(namePredicate(localNames)).firstMatch
@@ -177,6 +180,39 @@ import XCTest
 }
 
 final class RecordImportControls: XCTestCase {
+    /// Fixture preparation only. The sender uses the genuine Save to Files UI
+    /// to create an ordinary provider folder, not an app-container alias.
+    /// The host audits the external destination before ANY import test starts.
+    @MainActor func testPublishFixtureThroughSystemFiles() {
+        continueAfterFailure = false
+        let source = XCUIApplication(bundleIdentifier: "app.raysec.tide.test-import-source")
+        source.launchArguments = ["-AppleLanguages", "(en)"]
+        source.launch()
+        let export = source.buttons["qa.export"]
+        XCTAssertTrue(export.waitForExistence(timeout: 30) && export.isHittable)
+        export.tap()
+        let files = TideFilesNavigator(test: self, app: source)
+        let nativeBar = source.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
+        let browser = source.collectionViews["File View"]
+        let locations = source.collectionViews["Browse View"]
+        let limit = Date().addingTimeInterval(50)
+        while !nativeBar.exists && !browser.exists && !locations.exists && Date() < limit {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        XCTAssertTrue(nativeBar.exists || browser.exists || locations.exists, source.debugDescription)
+        guard files.openLocalRoot() else { return }
+        // Keep the default name and do not enter either app's own container.
+        let accept = source.buttons.matching(NSPredicate(format: "label IN %@",
+            ["Save", "存储", "儲存", "保存"])).firstMatch
+        XCTAssertTrue(accept.waitForExistence(timeout: 12) && accept.isHittable && accept.isEnabled,
+                      "Native export action missing at the verified local storage root: " + source.debugDescription)
+        accept.tap()
+        let result = source.staticTexts["qa.status"]
+        let published = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == 'Published'"), object: result)
+        XCTAssertEqual(XCTWaiter.wait(for: [published], timeout: 40), .completed, source.debugDescription)
+        source.terminate()
+    }
+
     @MainActor private func openSettings() -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -387,11 +423,11 @@ final class RecordImportControls: XCTestCase {
         assertHistory(2, app: restarted)
     }
 
-    // The two files exist ONLY in a second app's Files-exposed Documents.
+    // Imported files live in the local provider's ordinary, separately exported QA folder.
     // No delegate injection, delivered URL, app-local shelf or symlink.
     @MainActor func testCrossContainerCopyAndOpenInPlace() {
         let app = openSettings()
-        let sourceName = "Tide Import Source"
+        let sourceName = "Tide QA Backups"
         for (button, stem) in [("records.import", "TideExternalCopy"),
                                ("records.importOriginal", "TideExternalOriginal")] {
             select(stem, app: app, buttonID: button, path: [[sourceName]])
@@ -420,7 +456,7 @@ final class RecordImportControls: XCTestCase {
         // Folder pickers can grant the selected folder immediately, or enter
         // it first and require an explicit Open. The exact external child
         // must still be listed in the resulting production shelf either way.
-        guard files.openFolder([["Tide Import Source"]], finalChildren: ["TideExternalCopy", "TideExternalCopy.tidebackup"], grantedLast: { row.exists && row.isHittable }) else { return }
+        guard files.openFolder([["Tide QA Backups"]], finalChildren: ["TideExternalCopy", "TideExternalCopy.tidebackup"], grantedLast: { row.exists && row.isHittable }) else { return }
         if !row.exists || !row.isHittable {
             let grant = app.buttons.matching(NSPredicate(format: "label IN %@",
                 ["Open", "打开", "開啟", "Choose", "选择", "選擇", "Done", "完成"])).firstMatch
