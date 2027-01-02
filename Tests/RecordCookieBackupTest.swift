@@ -25,14 +25,30 @@ import CryptoKit
     static func fixture(_ rule: B.Rule, _ value: String, domain: String? = nil, path: String = "/",
                         name: String? = nil, secure: Bool = true, expires: Date? = Date().addingTimeInterval(3600),
                         httpOnly: Bool = false) -> HTTPCookie {
+        if httpOnly {
+            // Use Foundation's protocol parser to set HttpOnly. Its property
+            // dictionary has no documented HTTPOnly setter; do not infer true
+            // from an unmanaged string key. All header input here is synthetic.
+            let domain = domain ?? rule.domain
+            let fields = ["Set-Cookie": "\(name ?? rule.name)=\(value); Domain=\(domain); Path=\(path); Secure; Max-Age=3600; HttpOnly"]
+            let parsed = HTTPCookie.cookies(withResponseHeaderFields: fields, for: rule.url)
+            precondition(parsed.count == 1 && parsed[0].isHTTPOnly, "synthetic HttpOnly fixture not formed")
+            return parsed[0]
+        }
         var properties: [HTTPCookiePropertyKey: Any] = [
             .name: name ?? rule.name, .value: value, .domain: domain ?? rule.domain,
             .path: path, .version: "0"
         ]
         if let expires { properties[.expires] = expires }
         if secure { properties[.secure] = "TRUE" }
-        if httpOnly { properties[.init(rawValue: "HttpOnly")] = "TRUE" }
         return HTTPCookie(properties: properties)!
+    }
+    // This executable sees *only* locally generated test objects. Emit first
+    // mismatching predicate and synthetic SDK key names, never raw values,
+    // ciphertext, real jars, keychain entries, names, hosts or browsing records.
+    static func probe(_ label: String, _ cookie: HTTPCookie, rule: B.Rule) {
+        let status = B.fixtureVerdict(cookie, rule: rule, now: Date())
+        FileHandle.standardError.write(Data(("synthetic Foundation fixture \(label): " + status + "\n").utf8))
     }
     @MainActor static func main() async throws {
         let context = Data(SHA256.hash(data: Data("fixture non-cookie frames".utf8)))
@@ -41,12 +57,34 @@ import CryptoKit
         let origin = MemoryStores(), destination = MemoryStores()
         origin.native = [fixture(.biliQuality, "64")]
         origin.web = [fixture(.youtubeLanguage, "hl=zh-TW")]
+        probe("property-A", origin.native[0], rule: .biliQuality)
+        probe("property-B", origin.web[0], rule: .youtubeLanguage)
+        let date = Date().addingTimeInterval(3600)
+        let clean = fixture(.biliQuality, B.Rule.biliQuality.values[0], expires: date)
+        var props = clean.properties!
+        // A real preference may carry a partition, active provenance or an
+        // unrepresented scope. Even false unknown flags absent from the clean
+        // SDK dictionary are refused; never encode additional fields.
+        let extraValues: [Any] = ["", "FALSE", NSNumber(value:false), "synthetic-partition", NSNumber(value:1)]
+        for value in extraValues {
+            props[.init("TideSyntheticUnknown")] = value
+            precondition(!B.fixtureMetadataAccepted(props, rule:.biliQuality, expiry:date))
+        }
+        let secureHeader = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie":
+            "CURRENT_QUALITY=16; Domain=.bilibili.com; Path=/; Secure; Max-Age=3600"], for:B.Rule.biliQuality.url)
+        guard secureHeader.count == 1 else { throw TestFailure.headerConstruction }
+        probe("header-A", secureHeader[0], rule:.biliQuality)
+        let responseOrigin = MemoryStores()
+        responseOrigin.web = secureHeader
+        let response = try await B.capture(context: context, stores: responseOrigin) { key }
+        guard response?.count == 1 else { throw TestFailure.headerPreferenceRejected }
+
         let saved = try await B.capture(context: context, stores: origin) { key }
-        let blob = try require(saved)
+        guard let blob = saved else { throw TestFailure.captureReturnedNoPreferences }
         try blob.validate()
         precondition(blob.count == 2)
         let encoded = try JSONEncoder().encode(blob)
-        let root = try require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        guard let root = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else { throw TestFailure.encodedNotObject }
         precondition(Set(root.keys) == ["version", "count", "sealed"])
         let copy = try JSONDecoder().decode(B.Blob.self, from: encoded)
         precondition(copy == blob)
@@ -111,9 +149,5 @@ import CryptoKit
         }
         print("cookie preferences: bounded synthetic capture, merge, refusal and integrity checks passed")
     }
-    enum TestFailure: Error { case missing }
-    private static func require<T>(_ value: T?) throws -> T {
-        guard let value else { throw TestFailure.missing }
-        return value
-    }
+    enum TestFailure: Error { case captureReturnedNoPreferences, encodedNotObject, headerConstruction, headerPreferenceRejected }
 }

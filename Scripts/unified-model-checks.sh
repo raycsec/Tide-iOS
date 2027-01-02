@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 swiftc -parse-as-library -swift-version 5 App/QueueHistory.swift Tests/QueueHistoryTest.swift -o "$work/queue"
 "$work/queue"
-swiftc -parse-as-library -swift-version 5 App/RecordCookieBackupModel.swift App/RecordCookieBackup.swift Tests/RecordCookieBackupTest.swift -o "$work/cookies"
+swiftc -D TIDE_SYNTHETIC_COOKIE_CHECK -parse-as-library -swift-version 5 App/RecordCookieBackupModel.swift App/RecordCookieBackup.swift Tests/RecordCookieBackupTest.swift -o "$work/cookies"
 "$work/cookies"
 swiftc -parse-as-library -swift-version 5 App/RecordCookieBackupModel.swift App/RecordArchiveWire.swift App/RecordArchive.swift \
     Shared/DownloadBudget.swift Tests/UnifiedArchive/FixtureModels.swift Tests/UnifiedArchive/ArchiveTest.swift -o "$work/wire"

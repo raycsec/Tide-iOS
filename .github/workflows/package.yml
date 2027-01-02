@@ -11,7 +11,7 @@ permissions:
   actions: read
 jobs:
   resign:
-    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview' && github.ref != 'refs/heads/verify/tide74-compat-install' && github.ref != 'refs/heads/verify/tide74-compat-install2' && github.ref != 'refs/heads/feature/tide75-unified-restore'
+    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview' && github.ref != 'refs/heads/verify/tide74-compat-install' && github.ref != 'refs/heads/verify/tide74-compat-install2' && github.ref != 'refs/heads/feature/tide75-unified-restore' && github.ref != 'refs/heads/feature/tide75-unified-restore2'
     runs-on: macos-26
     timeout-minutes: 6
     steps:
@@ -224,7 +224,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && github.repository == 'raycsec/Tide-iOS' &&
       github.actor == github.repository_owner && github.event.repository.private == false &&
-      github.ref == 'refs/heads/feature/tide75-unified-restore' && github.run_attempt == '1' &&
+      github.ref == 'refs/heads/feature/tide75-unified-restore2' && github.run_attempt == '1' &&
       (inputs.build == format('unified75:{0}', github.sha) || inputs.build == format('unified75-ui:{0}', github.sha))
     runs-on: xcode-27
     timeout-minutes: 65
@@ -242,7 +242,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Admit the exact owner-reviewed source, runner and candidate gates
         timeout-minutes: 5
         run: |
@@ -251,6 +251,14 @@ jobs:
           python3 -B -m unittest discover -s Scripts/Compat75 -p 'test_*.py'
           test "$(xcodebuild -version)" = "$(printf 'Xcode 27.3\nBuild version 27C47')"
           test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.3
+      - name: Run standalone synthetic Darwin preference evidence before device build
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/tide-cookie-check.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          swiftc -D TIDE_SYNTHETIC_COOKIE_CHECK -parse-as-library -swift-version 5 App/RecordCookieBackupModel.swift App/RecordCookieBackup.swift Tests/RecordCookieBackupTest.swift -o "$work/check"
+          "$work/check"
       - name: Stage the reviewed commit, run all build gates, compile unsigned device app and both extensions
         timeout-minutes: 30
         run: |

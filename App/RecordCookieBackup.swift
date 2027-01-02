@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import CryptoKit
 import Security
 import WebKit
@@ -66,30 +67,79 @@ extension RecordCookieBackup {
         let expires: UInt64
 
         static func pick(_ c: HTTPCookie, rule: Rule, jar: Jar, now: Date) -> Row? {
-            // Read a value only after checking scope and cookie characteristics.
-            // Exact dotted domain required: never turn a host-only cookie into
-            // a domain cookie, nor a scoped path into "/".
-            guard c.name == rule.name, c.domain == rule.domain, c.path == "/",
-                  c.version == 0, c.isSecure, !c.isHTTPOnly, !c.isSessionOnly,
-                  c.portList == nil, let date = c.expiresDate, date > now,
-                  (1...253_402_300_799).contains(date.timeIntervalSince1970),
-                  let properties = c.properties,
-                  properties.keys.allSatisfy({ supported.contains($0) }),
-                  c.value.utf8.count <= 8, let index = rule.values.firstIndex(of: c.value) else { return nil }
-            // Dropping fractional seconds and capping a long expiry only narrow
-            // lifetime. Never turn max-age back into a fresh relative lifetime.
+            guard scopeFailure(c, rule: rule, now: now) == nil,
+                  let date = c.expiresDate, let props = c.properties,
+                  let index = rule.values.firstIndex(of: c.value) else { return nil }
+            guard inactiveExtrasOnly(props, rule: rule, index: index, expiry: date) else { return nil }
+            // Round down, never extend a site's actual deadline.
             let expiry = min(date.timeIntervalSince1970, now.timeIntervalSince1970 + 400 * 86400)
             guard expiry.rounded(.down) > now.timeIntervalSince1970 else { return nil }
             return Row(rule: rule, jar: jar, choice: UInt8(index), expires: UInt64(expiry))
         }
-        // HTTPCookie.properties is the public, round-trippable attribute map.
-        // Refuse additional attributes (e.g. a partition key) rather than
-        // dropping their semantics. Framework creation metadata isn't copied.
-        private static let supported: Set<HTTPCookiePropertyKey> = [
+
+        // Only enum-like reason labels are used by the synthetic test harness.
+        // Check all authorization/scope/persistence characteristics before value.
+        static func scopeFailure(_ c: HTTPCookie, rule: Rule, now: Date) -> String? {
+            guard c.name == rule.name else { return "name" }
+            guard c.domain == rule.domain else { return "exact-dotted-domain" }
+            guard c.path == "/" else { return "path" }
+            guard c.version == 0 else { return "version" }
+            guard c.isSecure else { return "secure" }
+            guard !c.isHTTPOnly else { return "httponly" }
+            guard !c.isSessionOnly else { return "session" }
+            guard c.portList == nil else { return "port" }
+            guard let date = c.expiresDate, date > now,
+                  (1...253_402_300_799).contains(date.timeIntervalSince1970) else { return "expiry" }
+            guard c.properties != nil else { return "properties" }
+            guard c.value.utf8.count <= 8, rule.values.contains(c.value) else { return "preference-choice" }
+            return nil
+        }
+
+        // Foundation's public properties round-trip, but do not promise a fixed
+        // key set on every OS. The envelope contains only the two fixed preference
+        // enums, never raw dictionary entries. Do not discard a site's restriction.
+        static let supported: Set<HTTPCookiePropertyKey> = [
             .name, .value, .domain, .path, .secure, .version, .expires, .maximumAge,
             .originURL, .discard, .sameSitePolicy, .init(rawValue: "Created"),
             .init(rawValue: "HttpOnly"), .init(rawValue: "SessionOnly")
         ]
+
+        private static func reference(rule: Rule, index: Int, expiry: Date) -> HTTPCookie? {
+            HTTPCookie(properties: [.name: rule.name, .domain: rule.domain, .path: "/",
+                .value: rule.values[index], .version: "0", .secure: "TRUE", .expires: expiry])
+        }
+
+        static func inactiveExtrasOnly(_ props: [HTTPCookiePropertyKey: Any], rule: Rule,
+                                       index: Int, expiry: Date) -> Bool {
+            let extra = Set(props.keys).subtracting(supported)
+            if extra.isEmpty { return true }
+            // A materialized SDK flag is acceptable only if the SDK itself
+            // emits it for a freshly built, unrestricted fixed preference and
+            // its scalar type and *inactive* value match exactly. A caller's
+            // arbitrary extra key/value, a partition ID, nonzero timestamp,
+            // active provenance flag or other opaque object never qualifies.
+            // No private API or private key names are assumed here.
+            guard rule.values.indices.contains(index),
+                  let baseline = reference(rule: rule, index: index, expiry: expiry)?.properties,
+                  extra == Set(baseline.keys).subtracting(supported) else { return false }
+            return extra.allSatisfy { key in
+                guard let candidate = props[key], let standard = baseline[key] else { return false }
+                return sameInactiveScalar(candidate, standard)
+            }
+        }
+
+        private static func sameInactiveScalar(_ a: Any, _ b: Any) -> Bool {
+            if type(of: a) == type(of: b), let x = a as? String, let y = b as? String {
+                return x == y && ["", "0", "false", "FALSE"].contains(x)
+            }
+            if let x = a as? NSNumber, let y = b as? NSNumber {
+                // CFBoolean(false), integer 0 and float 0 are not aliases.
+                return CFGetTypeID(x) == CFGetTypeID(y) &&
+                    String(cString: x.objCType) == String(cString: y.objCType) &&
+                    x.compare(0) == .orderedSame && y.compare(0) == .orderedSame
+            }
+            return a is NSNull && b is NSNull
+        }
         func cookie(now: Date) -> HTTPCookie? {
             guard expires > 0, Double(expires) > now.timeIntervalSince1970,
                   Int(choice) < rule.values.count else { return nil }
@@ -110,6 +160,24 @@ extension RecordCookieBackup {
             withUnsafeBytes(of: &timestamp) { data.append(contentsOf: $0) }
         }
     }
+
+    #if TIDE_SYNTHETIC_COOKIE_CHECK
+    // Not built into the app. Tests only call this on in-memory synthetic
+    // fixtures. No actual cookie attributes, names, sites or values are logged.
+    static func fixtureVerdict(_ c: HTTPCookie, rule: Rule, now: Date) -> String {
+        if let reason = Row.scopeFailure(c, rule: rule, now: now) { return "scope:" + reason }
+        guard let props = c.properties, let date = c.expiresDate,
+              let idx = rule.values.firstIndex(of: c.value) else { return "invariant" }
+        let extras = Set(props.keys).subtracting(Row.supported)
+        let keys = extras.map { String($0.rawValue.prefix(64)) }.sorted().joined(separator: ",")
+        let verdict = Row.inactiveExtrasOnly(props, rule: rule, index: idx, expiry: date) ? "accept" : "reject"
+        return "legacy-extra-count=\(extras.count),sdk-extra-keys=[\(keys)],candidate=\(verdict)"
+    }
+    static func fixtureMetadataAccepted(_ props: [HTTPCookiePropertyKey: Any],
+                                        rule: Rule, expiry: Date) -> Bool {
+        Row.inactiveExtrasOnly(props, rule: rule, index: 0, expiry: expiry)
+    }
+    #endif
 
     // Only the app's own, nonsynchronizable, unlock-required key. The import
     // path is read-only even on missing item, access denial or corrupt key.

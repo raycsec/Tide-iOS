@@ -38,7 +38,7 @@ class CandidateTests(unittest.TestCase):
             original = c.git
             def read(*args):
                 if args == ('rev-parse','HEAD'): return tree.encode()
-                if args == ('show','-s','--format=%P',tree): return c.BASE.encode()
+                if args == ('show','-s','--format=%P',tree): return c.PARENT.encode()
                 return original(*args)
             with mock.patch.object(c,'git',side_effect=read):
                 out = c.stage(tree,self.tmp/'staged')
@@ -55,7 +55,7 @@ class CandidateTests(unittest.TestCase):
         legacy=c.git('show',c.BASE+':.github/workflows/package.yml').decode()
         workflow=(c.ROOT/'.github/workflows/package.yml').read_text()
         prefix=workflow[:workflow.index('  # No default-branch edit')].rstrip()
-        self.assertEqual(legacy.rstrip(),prefix.replace(" && github.ref != 'refs/heads/"+c.BRANCH+"'",""))
+        self.assertEqual(legacy.rstrip(),prefix.replace(" && github.ref != 'refs/heads/feature/tide75-unified-restore'","").replace(" && github.ref != 'refs/heads/"+c.BRANCH+"'",""))
         job=workflow.split('  unified75-candidate:\n',1)[1]
         for string in ('permissions: {contents: read}','github.sha','github.repository_owner','persist-credentials: false','test-without-building'):
             self.assertIn(string,job+(c.ROOT/'Scripts/Compat75/ui.sh').read_text())
@@ -72,7 +72,7 @@ class CandidateTests(unittest.TestCase):
                  'GITHUB_EVENT_NAME':'workflow_dispatch','GITHUB_RUN_ATTEMPT':'1','GITHUB_REPOSITORY':c.REPO}
             with mock.patch.dict(os.environ,env), mock.patch.object(c,'check_source',return_value=sha):
                 self.assertEqual(c.guard(request),sha)
-                for key,val in (('GITHUB_REF','refs/heads/main'),('GITHUB_ACTOR','user'),('GITHUB_EVENT_NAME','push'),
+                for key,val in (('GITHUB_REF','refs/heads/main'),('GITHUB_REF','refs/heads/feature/tide75-unified-restore'),('GITHUB_ACTOR','user'),('GITHUB_EVENT_NAME','push'),
                                 ('GITHUB_RUN_ATTEMPT','2'),('GITHUB_REPOSITORY','fork/Tide-iOS'),('GITHUB_SHA',c.BASE)):
                     with mock.patch.dict(os.environ,{key:val}), self.assertRaises(ValueError): c.guard(request)
                 evt['repository']['private']=True;p.write_text(json.dumps(evt))

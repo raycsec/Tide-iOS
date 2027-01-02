@@ -14,7 +14,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = '710c1448985fb1614ba7b4b4b486d2ab3d665cf7'
-BRANCH = 'feature/tide75-unified-restore'
+PARENT = 'c8340e631fc350f49c194e07baa25989a44615f7'
+BRANCH = 'feature/tide75-unified-restore2'
 REPO = 'raycsec/Tide-iOS'
 RECIPE = 'Scripts/Compat74/channel.py'
 RECIPE_SHA256 = 'efd6a445468871b3d038868a80f6e91d469f407b3485cdddd5597ff9b7269190'
@@ -46,7 +47,13 @@ def recipe():
 def check_source(sha):
     must(re.fullmatch(r'[a-f0-9]{40}', sha) and git('rev-parse', 'HEAD').decode().strip() == sha, 'commit must be HEAD')
     parents = git('show', '-s', '--format=%P', sha).decode().strip()
-    must(parents == BASE, 'expected one direct candidate commit on the immutable compatibility base')
+    must(parents == PARENT and git('rev-parse', PARENT+'^').decode().strip() == BASE,
+         'expected one fix on the immutable first candidate/compatibility base')
+    fixpaths=set(git('diff','--name-only','--no-renames',PARENT,sha).decode().splitlines())
+    must(fixpaths == {'App/RecordCookieBackup.swift','Tests/RecordCookieBackupTest.swift',
+         'Scripts/unified-model-checks.sh','Scripts/Compat75/README.md','Scripts/Compat75/candidate.py',
+         'Scripts/Compat75/test_candidate.py','.github/workflows/package.yml'},
+         'unexpected fix-path set')
     spec = git('show', sha + ':project.yml')
     old = git('show', BASE + ':project.yml')
     must(old.count(b'CURRENT_PROJECT_VERSION: "74"') == 1 and
