@@ -281,3 +281,35 @@ ready gate is **not** an import pass. This branch doesn't bypass a failing
 original, substitute a local shelf, manufacture a document URL/callback, or
 publish a build. The same eight original cases, two fixture-publish proofs,
 six independent destinations and unchanged files are still mandatory.
+
+### Own Documents product route (candidate after run 53294942331)
+
+The [native gate](https://github.com/raycsec/Tide-iOS/actions/runs/53294942331) on exact
+27.3 / 24C64 accepted the external source (copy, original, and folder-grant paths).
+The original first-use picker still returned to the local provider root after a
+verified tap on Tide's own container. No file URL reached the app. Five original
+tests were not run after early termination. This result alone doesn't establish
+a UIKit, profile, Files indexing or UTType root cause.
+
+Use the app's existing direct Documents access for a genuinely new user path:
+browse root-level and nested user folders from the local backup sheet, read only
+the selected regular file and use the original full archive verifier and merge
+confirmation. No recursive scan, persisted grant, temporary file, synthesized
+provider URL or cross-container read. Exclude symlinks, hidden folders, logs
+and caches. File operations are descriptor-relative at every path component.
+
+The additional UI case `testOwnedRootBrowseGenuineExport` is separate from the
+eight Files acceptance methods. It is **not** proof of cold native Files access,
+and must run on Apple before claiming UI verification. No workflow trigger or
+existing gate changed. Apple's [File Provider documentation](https://developer.apple.com/documentation/fileprovider)
+describes providing access to shared Documents; [directoryURL](https://developer.apple.com/documentation/uikit/uidocumentpickerviewcontroller/directoryurl)
+is a best-effort hint. Don't use an unregistered File Provider domain, file
+provider private path, Documents' sandbox URL from another app or fake callbacks.
+
+The optional same-device differential (TIDE_COMPARE_OWN_PROVIDER=1) can observe
+the same synthetic file through standalone system Files only *after* the exact
+OriginalFiles failure was recorded. It neither supplies an alternative file
+nor changes the original failure. Success would distinguish the receiver's
+embedded picker from standalone Files on that simulator; failure would leave
+the common local provider path, registration and native test navigation open.
+Do not infer an Apple authorization rule from either outcome in isolation.

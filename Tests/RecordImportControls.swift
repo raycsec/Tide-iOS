@@ -479,6 +479,53 @@ final class RecordImportControls: XCTestCase {
         XCTAssertTrue(hasCount("0"), "Duplicate import must not overwrite existing history")
     }
 
+    /// Optional cross-process diagnosis on the *same* disposable device,
+    /// after retaining the failed own-app picker. No fake URL or import and
+    /// no qualifying original acceptance pass; only observes the real row.
+    @MainActor func testStandaloneFilesSeesSameOwnedBackup() {
+        continueAfterFailure = false
+        let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
+        files.activate()
+        XCTAssertTrue(files.wait(for: .runningForeground, timeout: 15))
+        let navigator = TideFilesNavigator(test: self, app: files)
+        guard let row = navigator.entry(stem: "TidePickerValid", path: [["Tide", "拾流"], ["记录备份"]]) else { return }
+        XCTAssertTrue(row.exists && row.isHittable && row.isEnabled)
+        print("TIDEFILES cross-process-only same-owned-document-visible; not-imported")
+        let witness = XCTAttachment(screenshot: files.screenshot())
+        witness.name = "IndependentFilesSameDeviceVisibleRow"
+        witness.lifetime = .keepAlways
+        add(witness)
+    }
+
+    /// Additional product route, not part of the original eight Files proofs.
+    /// Uses the very same genuinely exported file without opening the OS picker.
+    @MainActor func testOwnedRootBrowseGenuineExport() {
+        makeGenuineExport().terminate()
+        let app = openSettings()
+        let local = app.buttons["records.localBrowse"]
+        XCTAssertTrue(local.waitForExistence(timeout: 8))
+        if !local.isHittable { app.swipeUp() }
+        local.tap()
+        let root = app.buttons["records.owned.browse"]
+        XCTAssertTrue(root.waitForExistence(timeout: 12))
+        if !root.isHittable { app.swipeUp() }
+        root.tap()
+        let directory = app.buttons.matching(identifier: "records.owned.folder")
+            .matching(NSPredicate(format: "label == %@", "记录备份")).firstMatch
+        XCTAssertTrue(directory.waitForExistence(timeout: 12) && directory.isHittable)
+        directory.tap()
+        let file = app.buttons.matching(identifier: "records.owned.file")
+            .matching(NSPredicate(format: "label CONTAINS %@", "拾流记录.tidebackup")).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 12) && file.isHittable)
+        file.tap()
+        let merge = app.buttons["records.merge"]
+        XCTAssertTrue(merge.waitForExistence(timeout: 15) && merge.isHittable)
+        XCTAssertFalse(app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].exists)
+        assertHistory(2, app: app)
+        app.buttons["records.discard"].tap()
+        XCTAssertFalse(merge.exists)
+    }
+
     // A different public UIKit mode: real Files, real open-in-place URL, same
     // verifier, and discarding this preview may not insert any records.
     @MainActor func testOriginalPickerDiscardsPreviewWithoutWriting() {

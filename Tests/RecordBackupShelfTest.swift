@@ -46,6 +46,44 @@ import Glibc
         try fm.createSymbolicLink(at: folderLink, withDestinationURL: folder)
         mustFail { _ = try RecordBackupShelf.rows(in: folderLink) }
         mustFail { _ = try RecordBackupShelf.localBytes(named: name, in: folderLink, limit: bytes.count) }
+        let docs = root.appendingPathComponent("Documents", isDirectory: true)
+        let path = ["我的备份", "2027"]
+        let shelf = docs.appendingPathComponent("我的备份/2027", isDirectory: true)
+        try fm.createDirectory(at: shelf, withIntermediateDirectories: true)
+        try bytes.write(to: shelf.appendingPathComponent(name))
+        try Data([9]).write(to: docs.appendingPathComponent(name))
+        for n in ["缓存", "日志", ".hidden"] { try fm.createDirectory(at: docs.appendingPathComponent(n), withIntermediateDirectories: false) }
+        let otherFolder = root.appendingPathComponent("unrelated", isDirectory: true)
+        try fm.createDirectory(at: otherFolder, withIntermediateDirectories: false)
+        try Data([99]).write(to: otherFolder.appendingPathComponent(name))
+        try fm.createSymbolicLink(at: docs.appendingPathComponent("Escape"), withDestinationURL: otherFolder)
+        let listing = try RecordBackupShelf.localContents(root: docs, path: [])
+        precondition(listing.folders == ["我的备份"] && listing.files.map(\.name) == [name])
+        let deepListing = try RecordBackupShelf.localContents(root: docs, path: path)
+        precondition(deepListing.files.map(\.name) == [name])
+        let rootRead = try RecordBackupShelf.localBytes(named: name, root: docs, path: [], limit: 1)
+        let deepRead = try RecordBackupShelf.localBytes(named: name, root: docs, path: path, limit: bytes.count)
+        precondition(rootRead == Data([9]) && deepRead == bytes)
+        for invalid in [["."], [".."], [""], ["abc/../../unrelated"], ["Escape"], ["缓存"], ["日志"], [".hidden"],
+                        Array(repeating: "foo", count: 33)] {
+            mustFail { _ = try RecordBackupShelf.localContents(root: docs, path: invalid) }
+            mustFail { _ = try RecordBackupShelf.localBytes(named: name, root: docs, path: invalid, limit: bytes.count) }
+        }
+        mustFail { _ = try RecordBackupShelf.localContents(root: docs, path: [], maximumScanned: 1) }
+        // Neither an intermediate nor the final folder may be replaced by
+        // a link between listing and tapping a file.
+        let saved = shelf.deletingLastPathComponent().appendingPathComponent("old")
+        try fm.moveItem(at: shelf, to: saved)
+        try fm.createSymbolicLink(at: shelf, withDestinationURL: otherFolder)
+        mustFail { _ = try RecordBackupShelf.localBytes(named: name, root: docs, path: path, limit: bytes.count) }
+        let originalTop = docs.appendingPathComponent("我的备份")
+        let moved = docs.appendingPathComponent("moved")
+        try fm.moveItem(at: originalTop, to: moved)
+        try fm.createSymbolicLink(at: originalTop, withDestinationURL: moved)
+        mustFail { _ = try RecordBackupShelf.localBytes(named: name, root: docs, path: ["我的备份", "old"], limit: bytes.count) }
+        let deepAfter = try Data(contentsOf: moved.appendingPathComponent("old").appendingPathComponent(name))
+        let rootAfter = try Data(contentsOf: docs.appendingPathComponent(name))
+        precondition(deepAfter == bytes && rootAfter == Data([9]))
         let original = try Data(contentsOf: file)
         precondition(original == bytes)
         print("PASS Chinese export filename, byte/time metadata, local verified read boundary, no recursion, links, FIFOs or oversized selection; source preserved")

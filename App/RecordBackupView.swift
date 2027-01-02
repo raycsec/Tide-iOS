@@ -17,7 +17,7 @@ struct RecordBackupView: View {
     @State private var consumedExternal = false
     @StateObject private var filePicker = RecordFilePickerPresenter()
     @State private var sheet: Sheet?
-    @State private var pendingLocalRow: RecordBackupShelf.Row?
+    @State private var pendingLocalRow: (RecordShelfView.Source, RecordBackupShelf.Row)?
     @State private var selectedFolder: RecordImportFolder?
     @State private var preview: RecordArchive.Verified?
     @State private var result: RecordArchive.Totals?
@@ -54,8 +54,8 @@ struct RecordBackupView: View {
             switch route {
             case .share(let selection): SystemShare(selection: selection)
             case .localShelf:
-                RecordShelfView(source: .local) { row in
-                    pendingLocalRow = row
+                RecordShelfView { source, row in
+                    pendingLocalRow = (source, row)
                     sheet = nil
                 }
             }
@@ -134,9 +134,9 @@ struct RecordBackupView: View {
     // The local-only shelf is a SwiftUI sheet. The directory picker is not:
     // its delegate delivers directly, and the folder rows have no modal dependency.
     private func finishLocalSelection() {
-        guard let row = pendingLocalRow else { return }
+        guard let (source, row) = pendingLocalRow else { return }
         pendingLocalRow = nil
-        inspectRow(.local, row)
+        inspectRow(source, row)
     }
 
     private func inspectRow(_ source: RecordShelfView.Source, _ row: RecordBackupShelf.Row) {

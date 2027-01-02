@@ -256,6 +256,19 @@ run_group() {
         container=$(device_operation get_app_container "$device" app.raysec.tide data)
         if ! python3 -B Scripts/record-import-verify.py "$container/Documents/记录备份/拾流记录.tidebackup" "$out/$label-export.json"; then status=1; fi
     fi
+    if [[ "$exact" == 1 && "$label" == OriginalFiles && "$rc" -ne 0 &&
+          "${TIDE_COMPARE_OWN_PROVIDER:-0}" == 1 ]]; then
+        # Diagnostic only: do not mutate product status, original proofs or
+        # destination; do not classify a missing row as a provider denial.
+        local compare_status=0
+        native_operation product-tests xcodebuild "${args[@]}" \
+            -only-testing:TideViewerTests/RecordImportControls/testStandaloneFilesSeesSameOwnedBackup \
+            -resultBundlePath "$work/IndependentFiles.xcresult" test-without-building \
+            > "$work/IndependentFiles.log" 2>&1 || compare_status=$?
+        grep -E 'TIDEFILES |Test Case |error:|Executed [0-9]+ test' "$work/IndependentFiles.log" \
+            > "$out/IndependentFiles.txt" || true
+        echo "Independent Files diagnostic exited $compare_status; original failure remains."
+    fi
     clean_device
 }
 # Prioritize the independent source and the byte-identical local control;
