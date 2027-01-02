@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Create an isolated, unsigned test flavor from an immutable source archive."""
 from pathlib import Path, PurePosixPath
-import argparse, hashlib, io, json, os, plistlib, re, stat, struct, subprocess, tarfile, zipfile
+import argparse, hashlib, io, json, os, plistlib, re, stat, struct, subprocess, sys, tarfile, zipfile
 
 PRODUCT="9e007563ef2e4acc61b3a30bb39d1339e3d97cd8"
-PARENT="1d0df386ed1fe72d063c8628cb3348afeab4bad4"
-BRANCH="verify/tide74-compat-install"
+PARENT="ea4c988ab4919612894ee77f87b5e1e46f4d373b"
+BRANCH="verify/tide74-compat-install2"
 ID="com.raysec.tide.compat"
 SCHEME="tide-compat"
 TYPE="app.raysec.tide.records"
@@ -29,6 +29,20 @@ def guard(request):
 def rep(data,old,new,count=1):
     require(data.count(old)==count,"unexpected pinned source "+repr(old[:90]))
     return data.replace(old,new)
+def host_temp_spelling(raw,physical,platform):
+    # Accept only the exact Apple system-root alias; never a link inside it.
+    return (raw == physical or (platform == "darwin" and len(raw.parts)>2
+            and raw.parts[1] in ("var","tmp") and physical == Path("/private")/raw.relative_to("/")))
+
+def runner_root():
+    # RUNNER_TEMP is the workflow runner's directory, not a dispatch input.
+    root=Path(os.environ["RUNNER_TEMP"])
+    require(root.is_absolute() and ".." not in root.parts and root!=Path("/")
+            and root.is_dir() and not root.is_symlink(),"invalid runner temp")
+    physical=root.resolve(strict=True)
+    require(host_temp_spelling(root,physical,sys.platform),"untrusted runner temp alias")
+    return physical
+
 def create(dest):
     # New dir only. Never transform a working checkout or accept linked paths.
     dest=Path(dest).absolute()
@@ -161,7 +175,9 @@ def attest(ipa):
             if magic in (b'\xcf\xfa\xed\xfe',b'\xca\xfe\xba\xbe',b'\xca\xfe\xba\xbf'):require(n in executables,"unexpected embedded native code")
     return dict(build=74,channel="compatibility-test-only",originalProduct=PRODUCT,acceptedOriginalFiles=False,physicalDeviceTested=False,signed=False,originalDataShared=False,scheme=SCHEME,sha256=hashlib.sha256(Path(ipa).read_bytes()).hexdigest(),bytes=Path(ipa).stat().st_size)
 if __name__=="__main__":
-    p=argparse.ArgumentParser(); p.add_argument("action",choices=["stage","guard","verify"]);p.add_argument("arg");a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument("action",choices=["stage","guard","verify","runner-root"]);p.add_argument("arg",nargs="?");a=p.parse_args()
+    if (a.action=="runner-root")!=(a.arg is None):p.error("runner-root takes no argument; other commands take one")
+    if a.action=="runner-root":print(runner_root());sys.exit(0)
     if a.action=="stage":print(create(a.arg))
     elif a.action=="guard":guard(a.arg)
     else: print(json.dumps(attest(a.arg),indent=2))

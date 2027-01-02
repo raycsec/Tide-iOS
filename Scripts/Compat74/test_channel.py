@@ -26,9 +26,30 @@ def fixture(path,alter=lambda rows:None):
 class Channel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp=tempfile.TemporaryDirectory(); cls.root=Path(cls.tmp.name);cls.tree=c.create(cls.root/'staged')
-    @classmethod
-    def tearDownClass(cls):cls.tmp.cleanup()
+        cls.tmp=tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        # Canonicalize our newly-created private fixture, not a user-provided destination.
+        cls.root=Path(cls.tmp.name).resolve(strict=True)
+        cls.tree=c.create(cls.root/'staged')
+    def test_runner_root_alias_contract(self):
+        for prefix in ("var","tmp"):
+            raw=Path("/")/prefix/"runner"/"temp"
+            physical=Path("/private")/prefix/"runner"/"temp"
+            self.assertTrue(c.host_temp_spelling(raw,physical,"darwin"))
+            self.assertFalse(c.host_temp_spelling(raw,physical,"linux"))
+            self.assertFalse(c.host_temp_spelling(raw,physical.parent/"other","darwin"))
+        with mock.patch.dict(os.environ,{"RUNNER_TEMP":str(self.root)}):
+            self.assertEqual(c.runner_root(),self.root)
+    def test_user_controlled_alias_and_replacement_rejected(self):
+        # Two actual paths to the same directory, not just string mocks.
+        link=self.root/"link"; link.symlink_to(self.root,target_is_directory=True)
+        self.assertEqual(link.resolve(strict=True),self.root)
+        with mock.patch.dict(os.environ,{"RUNNER_TEMP":str(link)}):
+            self.assertRaises(ValueError,c.runner_root)
+        self.assertRaises(ValueError,c.create,link/"new")
+        broken=self.root/"dangling";broken.symlink_to(self.root/"absent")
+        self.assertRaises(ValueError,c.create,broken)
+        self.assertFalse((self.root/"new").exists())
     def test_schema_and_routes(self):
         s=(self.tree/'project.yml').read_text();self.assertEqual(s.count('CFBundleURLSchemes: ['+c.SCHEME+']'),1);self.assertNotIn('CFBundleURLSchemes: [tide]',s);self.assertIn('LSHandlerRank: Alternate',s);self.assertNotIn('UTExportedTypeDeclarations:',s);self.assertIn('UTImportedTypeDeclarations:',s);self.assertIn('public.filename-extension: [tidebackup]',s);self.assertNotIn('LSHandlerRank: Owner',s)
     def test_multiple_extensions(self):

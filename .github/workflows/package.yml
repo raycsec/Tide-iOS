@@ -11,7 +11,7 @@ permissions:
   actions: read
 jobs:
   resign:
-    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview' && github.ref != 'refs/heads/verify/tide74-compat-install'
+    if: github.ref != 'refs/heads/verify/tide74-owned-diagnostics-preview' && github.ref != 'refs/heads/verify/tide74-compat-install' && github.ref != 'refs/heads/verify/tide74-compat-install2'
     runs-on: macos-26
     timeout-minutes: 6
     steps:
@@ -167,7 +167,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && github.repository == 'raycsec/Tide-iOS' &&
       github.event.repository.private == false && github.run_attempt == '1' &&
-      github.ref == 'refs/heads/verify/tide74-compat-install' && startsWith(inputs.build, 'compat-ipa:')
+      github.ref == 'refs/heads/verify/tide74-compat-install2' && startsWith(inputs.build, 'compat-ipa:')
     runs-on: xcode-27
     timeout-minutes: 40
     permissions: {contents: read, actions: read}
@@ -197,9 +197,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api repos/raycsec/Tide-iOS/actions/runs/53310446103 > "$RUNNER_TEMP/previous.json"
-          jq -e '.id==53310446103 and .head_sha=="1d0df386ed1fe72d063c8628cb3348afeab4bad4" and .event=="workflow_dispatch" and .conclusion=="success"' "$RUNNER_TEMP/previous.json"
-          stage="$RUNNER_TEMP/tide74-independent-flavor"
+          runner_temp="$(python3 Scripts/Compat74/channel.py runner-root)"
+          gh api repos/raycsec/Tide-iOS/actions/runs/53310446103 > "$runner_temp/previous.json"
+          jq -e '.id==53310446103 and .head_sha=="1d0df386ed1fe72d063c8628cb3348afeab4bad4" and .event=="workflow_dispatch" and .conclusion=="success"' "$runner_temp/previous.json"
+          stage="$runner_temp/tide74-independent-flavor"
           python3 Scripts/Compat74/channel.py stage "$stage"
           (cd "$stage"; bash Scripts/build.sh)
           mkdir compat-artifact
