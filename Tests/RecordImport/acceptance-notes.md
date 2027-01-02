@@ -41,3 +41,12 @@ import pass. Negative, original, local-shelf and real export scenarios are
 preserved. The original eight acceptance cases are split into two disjoint
 four-case jobs; both must pass. Do not infer iCloud, physical phones, or
 other provider behavior from this simulator test.
+
+### Simulator fixture compile diagnostics
+
+The Apple SDK type-check is a prerequisite for both Files shards. It runs on
+the same Xcode image without creating a simulator. It **does not** import a
+backup or count toward the eight UI cases. A compiler failure retains both
+a short diagnostic summary and the full public CI build transcript (gzip).
+An unchanged fixture reproduces the previous compile defect independently
+of picker navigation or product import behavior.

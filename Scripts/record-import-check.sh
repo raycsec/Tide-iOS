@@ -6,6 +6,21 @@ export HOMEBREW_NO_AUTO_UPDATE=1
 mkdir -p build/record-import out/record-import Generated
 work="$PWD/build/record-import"
 out="$PWD/out/record-import"
+capture_build() {
+    local label="$1"; shift
+    bash Scripts/record-import-build-stage.sh "$label" "$work/$label.log" "$out/$label-diagnostics.txt" "$@"
+}
+if [[ "${1:-all}" == "fixture-typecheck" ]]; then
+    # The same SDK (DEVELOPER_DIR), simulator condition, Swift language
+    # version and minimal strict concurrency as the simulator-only target.
+    sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
+    sdk_version=$(xcrun --sdk iphonesimulator --show-sdk-version)
+    capture_build source-typecheck xcrun --sdk iphonesimulator swiftc -typecheck -parse-as-library \
+        -swift-version 5 -strict-concurrency=minimal -sdk "$sdk" \
+        -target "$(uname -m)-apple-ios${sdk_version}-simulator" Tests/RecordImportSource/SourceApp.swift
+    echo "Simulator fixture Swift SDK type-check passed; this is not a Files test."
+    exit 0
+fi
 swiftc -parse-as-library -swift-version 5 App/RecordImportReader.swift Tests/RecordImportReaderTest.swift -o "$work/reader"
 "$work/reader"
 swiftc -parse-as-library -swift-version 5 App/RecordPickerOnce.swift Tests/RecordPickerOnceTest.swift -o "$work/handoff"
@@ -57,18 +72,16 @@ clean_device() {
 }
 trap clean_device EXIT
 new_device first
-xcodebuild "${args[@]}" build-for-testing > "$work/compile.log" 2>&1 || { grep -E 'error:|BUILD FAILED' "$work/compile.log" | head -40; exit 1; }
+capture_build compile xcodebuild "${args[@]}" build-for-testing
 # Run each export path from an independently installed app on this job's
 # private simulator. Never uninstall from a user-provided device. One build,
 # independent xcresults: failure in a provider must not hide the app-local result.
 app_bundle="$work/DD/Build/Products/Debug-iphonesimulator/Tide.app"
 # Materialize a SOURCE outside Tide's own sandbox. An installed second
 # simulator app exposes its Documents directory through Apple's Files.
-xcodebuild -project Tide.xcodeproj -scheme TideImportTestSource -configuration Debug \
+capture_build source-build xcodebuild -project Tide.xcodeproj -scheme TideImportTestSource -configuration Debug \
   -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$work/DDSource" \
-  ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO build > "$work/source-build.log" 2>&1 || {
-  tail -40 "$work/source-build.log"; exit 1;
-}
+  ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO build
 source_app="$work/DDSource/Build/Products/Debug-iphonesimulator/TideImportTestSource.app"
 python3 -B - "$app_bundle/Info.plist" "$source_app/Info.plist" > "$out/DocumentTypes.json" <<'PLISTS'
 import json, plistlib, sys
