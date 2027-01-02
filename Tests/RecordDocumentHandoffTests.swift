@@ -42,11 +42,12 @@ final class RecordDocumentHandoffTests: XCTestCase {
     @MainActor private func openFromFiles(_ files: XCUIApplication, tide: XCUIApplication, stage: String) {
         files.activate()
         XCTAssertTrue(files.wait(for: .runningForeground, timeout: 18), "System Files is not in the foreground")
-        guard let row = TideFilesNavigator(test: self, app: files).entry(
+        let navigator = TideFilesNavigator(test: self, app: files)
+        guard let row = navigator.entry(
             stem: "TideExternalHandoff", path: [["Tide Import Source"]]
         ) else { return } // navigator retains its failure evidence
         XCTAssertTrue(row.exists && row.isHittable && row.isEnabled)
-        row.press(forDuration: 1)
+        navigator.touchPoint(in: row).press(forDuration: 1)
         guard tapChoice(files, labels: ["打开方式", "打開方式", "開啟方式", "Open With", "Open With…"], stage: stage + "-OpenWith") else { return }
         guard tapChoice(files, labels: ["拾流", "Tide", "拾流（默认）", "拾流（預設）", "Tide (Default)", "在拾流中打开", "在“拾流”中打开", "Open in Tide", "Open in “Tide”"], stage: stage + "-TideHandler") else { return }
         // Do NOT manually launch or activate Tide here. Only the OS's chosen

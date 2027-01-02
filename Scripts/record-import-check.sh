@@ -35,12 +35,27 @@ if [[ "$version" == 27.2 ]]; then
 else
     xcodegen generate
 fi
-device=$(xcrun simctl create "TideImport-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}" "$device_type" "$runtime")
-trap 'xcrun simctl shutdown "$device" >/dev/null 2>&1 || true; xcrun simctl delete "$device" >/dev/null 2>&1 || true' EXIT
-xcrun simctl boot "$device"
-xcrun simctl bootstatus "$device" -b
-args=(-project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$device"
-      -derivedDataPath "$work/DD" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -parallel-testing-enabled NO)
+# Each group owns one new, disposable Files provider registration. Removing
+# and reinstalling Tide on one booted device preserved the old Documents
+# location: the failure recording showed its empty, cached "Tide" folder
+# while verification found the real export in the *new* container.
+device=""
+new_device() {
+    device=$(xcrun simctl create "TideImport-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$1" "$device_type" "$runtime")
+    xcrun simctl boot "$device"
+    xcrun simctl bootstatus "$device" -b
+    args=(-project Tide.xcodeproj -scheme Tide -configuration Debug -destination "platform=iOS Simulator,id=$device"
+          -derivedDataPath "$work/DD" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO -parallel-testing-enabled NO)
+}
+clean_device() {
+    if [[ -n "$device" ]]; then
+        xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
+        xcrun simctl delete "$device" >/dev/null 2>&1 || true
+        device=""
+    fi
+}
+trap clean_device EXIT
+new_device first
 xcodebuild "${args[@]}" build-for-testing > "$work/compile.log" 2>&1 || { grep -E 'error:|BUILD FAILED' "$work/compile.log" | head -40; exit 1; }
 # Run each export path from an independently installed app on this job's
 # private simulator. Never uninstall from a user-provided device. One build,
@@ -71,6 +86,7 @@ assert any(v.get("CFBundleTypeRole") == "Viewer" and backup in v.get("LSItemCont
 print(json.dumps({"handler": app["CFBundleIdentifier"], "external_source": source["CFBundleIdentifier"],
                   "backup_uti": registered, "file_type_roles": app["CFBundleDocumentTypes"]}))
 PLISTS
+prepare_external_source() {
 xcrun simctl install "$device" "$source_app"
 xcrun simctl launch "$device" app.raysec.tide.test-import-source
 source_container=$(xcrun simctl get_app_container "$device" app.raysec.tide.test-import-source data)
@@ -89,6 +105,7 @@ for name in ("TideExternalCopy", "TideExternalOriginal", "TideExternalHandoff"):
     f.chmod(0o444)
 FIXTURES
 xcrun simctl terminate "$device" app.raysec.tide.test-import-source
+}
 status=0
 : > "$out/Test.txt"
 run_group() {
@@ -96,9 +113,10 @@ run_group() {
     shift 2
     local container rc=0 method expected="$#" filters=()
     for method in "$@"; do filters+=("-only-testing:TideViewerTests/$suite/$method"); done
-    if xcrun simctl get_app_container "$device" app.raysec.tide data > /dev/null 2>&1; then
-        xcrun simctl uninstall "$device" app.raysec.tide
-    fi
+    # Reuse only the compiled binaries, never Files' provider process,
+    # navigation history, installed app container, or first-login state.
+    if [[ -z "$device" ]]; then new_device "$label"; fi
+    prepare_external_source
     xcrun simctl install "$device" "$app_bundle"
     container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
     mkdir -p "$container/Documents"
@@ -137,6 +155,7 @@ run_group() {
         container=$(xcrun simctl get_app_container "$device" app.raysec.tide data)
         if ! python3 -B Scripts/record-import-verify.py "$container/Documents/记录备份/拾流记录.tidebackup" "$out/$label-export.json"; then status=1; fi
     fi
+    clean_device
 }
 # Prioritize the independent source and the byte-identical local control;
 # never stop a failed original/copy test from producing the other evidence.

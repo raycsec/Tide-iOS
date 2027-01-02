@@ -67,51 +67,83 @@ import XCTest
         }
     }
 
+    /// The folder-grant browser can omit the title completely on a compact phone.
+    /// Only a system File View containing the clean test source's *container*
+    /// row (not a similarly named ordinary folder or Tide's form) proves root.
+    private var isLocalProviderRoot: Bool {
+        let container = grid.cells.matching(identifier: "Tide Import Source, Container").firstMatch
+        return container.exists && container.isHittable
+    }
+
     private func openLocalRoot() -> Bool {
-        // Don't use the DOC.browsingRoot identifier as the current folder:
-        // its title is the provider even when a folder *inside* it is open.
-        for attempt in 0..<5 {
+        for _ in 0..<5 {
+            if isLocalProviderRoot { return true }
             let location = sidebar.cells.matching(namePredicate(localNames)).firstMatch
             if location.exists && location.isHittable && location.isEnabled {
                 location.tap()
-                if wait(8, for: { self.grid.exists && self.titleMatches(self.localNames) }) { return true }
+                // Do not back out of a successful transition just because
+                // the folder picker hides the current location's heading.
+                if wait(20, for: { self.isLocalProviderRoot }) { return true }
+                evidence("provider-row-tapped-no-container", failure: true)
+                return false
             }
-            if grid.exists && titleMatches(localNames) { return true }
-            let browse = NSPredicate(format: "label IN %@", ["Browse", "浏览", "瀏覽"])
-            let systemTab = app.tabBars["DOC.browsingModeTabBar"].buttons.matching(browse).firstMatch
-            let tab = systemTab.exists ? systemTab : app.tabBars.buttons.matching(browse).firstMatch
             let back = nav.buttons.matching(identifier: "DOC.navBarButton.backInHistory").firstMatch
-            if tab.exists && tab.isHittable && (attempt == 0 || !tab.isSelected) {
-                tab.tap()
-            } else if back.exists && back.isEnabled && back.isHittable {
-                back.tap()
-            } else if tab.exists && tab.isHittable {
-                tab.tap()
-            } else {
-                break
-            }
-            // A history-back action can reveal one of the intervening folders.
-            // Wait for the desired scope, but bound the time across ancestors.
-            _ = wait(1.2, for: { self.sidebar.exists || self.titleMatches(self.localNames) })
+            let browse = NSPredicate(format: "label IN %@", ["Browse", "浏览", "瀏覽"])
+            let tab = app.tabBars.buttons.matching(browse).firstMatch
+            if back.exists && back.isEnabled && back.isHittable { back.tap() }
+            else if tab.exists && tab.isHittable { tab.tap() }
+            else { break }
+            _ = wait(4, for: { self.isLocalProviderRoot || self.sidebar.exists })
         }
         evidence("missing-local-provider-root", failure: true)
         return false
     }
 
-    /// Walk every path component in the real browser, with the heading as
-    /// acknowledgement of *each* folder-open action. A container title is
-    /// not proof that a fixture file inside a subfolder was reached.
-    func openFolder(_ path: [[String]], grantedLast: (() -> Bool)? = nil) -> Bool {
-        guard !path.isEmpty && openLocalRoot() else { return false }
+    /// In icon mode Files' AX cells include thumbnail, title, metadata *and*
+    /// blank space. The reported 122x190 cell's centre was outside its 84x84
+    /// thumbnail. Use the real visible thumbnail, located inside that exact
+    /// named row, rather than an absolute screen coordinate or title tap.
+    func touchPoint(in row: XCUIElement) -> XCUICoordinate {
+        let centre = CGVector(dx: 0.5, dy: 0.5)
+        if let icon = row.images.allElementsBoundByIndex.first(where: {
+            let frame = $0.frame
+            return frame.width >= 24 && frame.height >= 24 && row.frame.contains(frame)
+        }) {
+            return icon.coordinate(withNormalizedOffset: centre)
+        }
+        // List view may expose no thumbnail. Prefer its actual text instead
+        // of tapping whitespace at the centre of an arbitrarily wide cell.
+        let name = row.staticTexts.firstMatch
+        return (name.exists && name.isHittable ? name : row).coordinate(withNormalizedOffset: centre)
+    }
+
+    /// Prove each transition by seeing the *specified next child* in Files'
+    /// grid after tapping its parent. A localized/absent navigation title is
+    /// not the assertion. A disabled final file is reported separately.
+    func openFolder(_ path: [[String]], finalChildren: [String],
+                    grantedLast: (() -> Bool)? = nil) -> Bool {
+        guard !path.isEmpty && !finalChildren.isEmpty && openLocalRoot() else { return false }
         for (index, names) in path.enumerated() {
             let folder = grid.cells.matching(namePredicate(names)).firstMatch
-            guard folder.waitForExistence(timeout: 9), folder.isEnabled && folder.isHittable else {
+            guard folder.waitForExistence(timeout: 12), folder.isEnabled && folder.isHittable else {
                 evidence("missing-folder-" + (names.first ?? "?"), failure: true)
                 return false
             }
-            folder.tap()
-            guard wait(8, for: {
-                self.titleMatches(names) || (index == path.count - 1 && grantedLast?() == true)
+            let next = index + 1 < path.count ? path[index + 1] : finalChildren
+            let child = grid.cells.matching(namePredicate(next)).firstMatch
+            let granted = { index == path.count - 1 && grantedLast?() == true }
+            touchPoint(in: folder).tap()
+            guard wait(20, for: {
+                if granted() { return true }
+                // In a folder-grant UI the child files may be hidden by the
+                // .folder filter. There the real folder title also witnesses
+                // entry; exact child rows are still required after the grant.
+                if index == path.count - 1 && grantedLast != nil && !folder.exists {
+                    let open = self.nav.buttons.matching(NSPredicate(format: "label IN %@",
+                        ["Open", "打开", "開啟", "Choose", "选择", "選擇", "Done", "完成"])).firstMatch
+                    if self.titleMatches(names) || (open.exists && open.isEnabled && open.isHittable) { return true }
+                }
+                return child.exists && !folder.exists
             }) else {
                 evidence("folder-did-not-open-" + (names.first ?? "?"), failure: true)
                 return false
@@ -123,9 +155,10 @@ import XCTest
     /// Return this file's own enabled, hittable cell. No injected URL, app
     /// shelf or delegate call is part of this path.
     func entry(stem: String, path: [[String]]) -> XCUIElement? {
-        guard openFolder(path) else { return nil }
         let extensionName = stem == "TidePickerWrong" ? "txt" : "tidebackup"
-        let file = grid.cells.matching(namePredicate([stem, stem + "." + extensionName])).firstMatch
+        let names = [stem, stem + "." + extensionName]
+        guard openFolder(path, finalChildren: names) else { return nil }
+        let file = grid.cells.matching(namePredicate(names)).firstMatch
         guard file.waitForExistence(timeout: 12) else {
             evidence("file-absent-in-verified-folder-" + stem, failure: true)
             return nil
@@ -165,10 +198,11 @@ final class RecordImportControls: XCTestCase {
         button.tap()
         // Wait for the system sheet before looking for the Chinese filename;
         // the settings screen also contains a noninteractive example label.
-        let close = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].buttons
-            .matching(NSPredicate(format: "label IN %@",
-                            ["Close", "Cancel", "关闭", "取消", "關閉"])).firstMatch
-        XCTAssertTrue(close.waitForExistence(timeout: 20), "No system Files picker\n" + app.debugDescription)
+        // Do not require a localized dismiss button for readiness. The
+        // prior result's failure tree contained the system browser *and*
+        // its close button after the first, slow provider launch.
+        let bar = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"].firstMatch
+        XCTAssertTrue(bar.waitForExistence(timeout: 45), "No native document browser after presentation\n" + app.debugDescription)
     }
 
     @MainActor private func select(_ stem: String, app: XCUIApplication,
@@ -183,7 +217,7 @@ final class RecordImportControls: XCTestCase {
             attachment.lifetime = .keepAlways
             add(attachment)
         }
-        target.tap()
+        files.touchPoint(in: target).tap()
         let confirm = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "開啟"])).firstMatch
         if confirm.waitForExistence(timeout: 2), confirm.isEnabled && confirm.isHittable { confirm.tap() }
         print("TIDEFILES tapped-" + stem + " via " + buttonID)
@@ -386,7 +420,7 @@ final class RecordImportControls: XCTestCase {
         // Folder pickers can grant the selected folder immediately, or enter
         // it first and require an explicit Open. The exact external child
         // must still be listed in the resulting production shelf either way.
-        guard files.openFolder([["Tide Import Source"]], grantedLast: { row.exists && row.isHittable }) else { return }
+        guard files.openFolder([["Tide Import Source"]], finalChildren: ["TideExternalCopy", "TideExternalCopy.tidebackup"], grantedLast: { row.exists && row.isHittable }) else { return }
         if !row.exists || !row.isHittable {
             let grant = app.buttons.matching(NSPredicate(format: "label IN %@",
                 ["Open", "打开", "開啟", "Choose", "选择", "選擇", "Done", "完成"])).firstMatch
