@@ -145,10 +145,14 @@ struct TideApp:App {
 }
 
 private struct RootPreview:Identifiable {
+    enum RecordDocument {
+        case selected(RecordFiles.Selection)
+        case unsupported
+    }
     enum Content {
         case post(Post,URL?)
         case batch(LinkBatchSession)
-        case records(RecordFiles.Selection)
+        case records(RecordDocument)
     }
     let id=UUID()
     let content:Content
@@ -255,13 +259,21 @@ struct Root:View {
         .sheet(item:$preview,onDismiss:{historyRevision &+= 1}){shown in
             NavigationStack {
                 switch shown.content {
-                case .records(let selection):
-                    RecordBackupView(externalSelection: selection)
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { close(shown) }
-                            }
+                case .records(let document):
+                    Group {
+                        switch document {
+                        case .selected(let selection):
+                            // Each OS handoff owns its preview and scope, even if the
+                            // previous document's review sheet was still on screen.
+                            RecordBackupView(externalSelection: selection).id(shown.id)
+                        case .unsupported:
+                            ContentUnavailableView("请选择 .tidebackup 记录备份文件。", systemImage: "doc.badge.ellipsis")
                         }
+                    }.toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { close(shown) }
+                        }
+                    }
                 case .post(let post,let input):
                     Detail(post:post,center:center,input:input){_ in close(shown,submitted:true)}
                 case .batch(let batch):
@@ -281,12 +293,22 @@ struct Root:View {
             guard url.isFileURL else { incoming.receive(url); return }
             // A file URL is a document, never remote text for the link extractor.
             // Take its short-lived security scope before returning to UIKit.
-            guard let picked = try? RecordFiles.Selection(url) else { return }
+            let document: RootPreview.RecordDocument
+            do {
+                document = .selected(try RecordFiles.Selection(url))
+                RecordImportTrace.mark("document-open-received")
+            } catch {
+                // A provider delivering an unsupported file must not leave the
+                // user on an unrelated screen with no explanation. Do not log
+                // its name, contents or security-scoped URL.
+                document = .unsupported
+                RecordImportTrace.mark("document-open-rejected")
+            }
             lookup?.cancel()
             busy = false
             incoming.takeControl()
             closePreview()
-            preview = RootPreview(content: .records(picked))
+            preview = RootPreview(content: .records(document))
         }
         .onChange(of:incoming.change){_,change in
             guard change.automatic else{return}

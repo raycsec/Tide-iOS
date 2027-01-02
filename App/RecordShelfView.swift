@@ -3,20 +3,24 @@ import SwiftUI
 struct RecordShelfView: View {
     enum Source: Sendable {
         case local
-        case selectedFolder(URL)
-        var directory: URL {
+        case selectedFolder(RecordImportFolder)
+
+        func rows() throws -> [RecordBackupShelf.Row] {
             switch self {
-            case .local: return LocalFiles.backups
-            case .selectedFolder(let url): return url
+            case .local:
+                if !FileManager.default.fileExists(atPath: LocalFiles.backups.path) { return [] }
+                guard LocalFiles.accessible(LocalFiles.backups) else { throw RecordBackupShelf.Failure.unavailable }
+                return try RecordBackupShelf.rows(in: LocalFiles.backups)
+            case .selectedFolder(let folder):
+                return try folder.rows()
             }
         }
-        func access<T>(_ action: () throws -> T) rethrows -> T {
-            if case let .selectedFolder(url) = self {
-                let access = url.startAccessingSecurityScopedResource()
-                defer { if access { url.stopAccessingSecurityScopedResource() } }
-                return try action()
+
+        func verified(_ row: RecordBackupShelf.Row) throws -> RecordArchive.Verified {
+            switch self {
+            case .local: return try RecordFiles.loadLocal(row)
+            case .selectedFolder(let folder): return try folder.verified(row)
             }
-            return try action()
         }
     }
     let source: Source
@@ -56,13 +60,7 @@ struct RecordShelfView: View {
                 do {
                     let source = source
                     let work = Task.detached(priority: .userInitiated) { () throws -> [RecordBackupShelf.Row] in
-                        try source.access {
-                            if case .local = source {
-                                if !FileManager.default.fileExists(atPath: source.directory.path) { return [] }
-                                guard LocalFiles.accessible(LocalFiles.backups) else { throw RecordBackupShelf.Failure.unavailable }
-                            }
-                            return try RecordBackupShelf.rows(in: source.directory)
-                        }
+                        try source.rows()
                     }
                     let loaded = try await withTaskCancellationHandler(operation: { try await work.value },
                                                                        onCancel: { work.cancel() })

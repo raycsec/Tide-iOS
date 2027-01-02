@@ -14,7 +14,7 @@ struct RecordBackupView: View {
         }
     }
     private enum Pending {
-        case folder(URL)
+        case folder(RecordImportFolder)
         case shelf(RecordShelfView.Source, RecordBackupShelf.Row)
     }
     let externalSelection: RecordFiles.Selection?
@@ -92,6 +92,7 @@ struct RecordBackupView: View {
                     Text("包含标题、来源链接、时间和下载状态。不会备份媒体文件、缩略图、离线详情、登录数据或续传分片。备份未加密，请妥善保管。")
                 }
                 Section {
+                    Text("从文件导入：点「浏览」，进入保存备份的位置，然后点 .tidebackup 文件。若文件变灰，请用「选择备份所在文件夹」，在系统界面选中父文件夹，返回后再点文件。")
                     Label("我的 iPhone 或 iPad › 拾流 › 记录备份", systemImage: "folder")
                     Text("拾流记录.tidebackup").font(.callout.monospaced()).foregroundStyle(.secondary)
                 } header: { Text("在「文件」中查看") } footer: {
@@ -131,19 +132,12 @@ struct RecordBackupView: View {
         let selection = pending
         pending = nil
         switch selection {
-        case .folder(let url):
-            sheet = .shelf(.selectedFolder(url))
+        case .folder(let folder):
+            sheet = .shelf(.selectedFolder(folder))
         case .shelf(let source, let row):
             perform("正在检查备份…") {
                 preview = try await Task.detached(priority: .userInitiated) {
-                    try source.access {
-                        switch source {
-                        case .local:
-                            return try RecordFiles.loadLocal(row)
-                        case .selectedFolder(let directory):
-                            return try RecordFiles.load(directory.appendingPathComponent(row.name, isDirectory: false))
-                        }
-                    }
+                    try source.verified(row)
                 }.value
             }
         case nil: break
@@ -225,6 +219,7 @@ struct RecordBackupView: View {
                 try RecordStore.merge(backup, localIDs: Set(rows.map(\.id)))
             }.value
             preview = nil
+            RecordImportTrace.mark("merge-finished")
             NotificationCenter.default.post(name: HistoryItem.historyUpdated, object: nil)
             NotificationCenter.default.post(name: RecordStore.changed, object: nil)
         }

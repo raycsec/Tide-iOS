@@ -48,13 +48,13 @@ enum RecordImportTrace {
             }
             ancestor = parent.parent
         }
-        // Request files, not folders/packages as selectable documents. Some
-        // providers publish our UTI, others identify the same file as data.
-        let backup = UTType(exportedAs: "app.raysec.tide.records", conformingTo: .data)
-        // Keep a maximally permissive fallback for providers that only report
-        // public.item. No selected document bypasses the archive verifier.
-        let types: [UTType] = asCopy ? [backup, .data] : [.item]
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: asCopy)
+        // The provider decides the UTType of the row *before* our delegate
+        // can inspect it. The exact same broad filter is used for copy and
+        // in-place mode. Do not narrow the default path to public.data or
+        // re-declare a second, runtime version of our exported document type.
+        // RecordFiles.Selection still rejects a directory or wrong extension;
+        // RecordArchive.Verified still checks the envelope before preview.
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: asCopy)
         picker.modalPresentationStyle = .formSheet
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
