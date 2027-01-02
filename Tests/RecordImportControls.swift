@@ -75,10 +75,24 @@ import XCTest
             let container = grid.cells.matching(identifier: id).firstMatch
             if container.exists && container.isHittable { return true }
         }
-        return false
+        // The Save presentation can report ordinary folder cells instead of
+        // Container IDs. Require BOTH independently installed app folders at
+        // the location plus the visible native title, not a lone parent label.
+        guard titleMatches(localNames) else { return false }
+        let receiver = grid.cells.matching(namePredicate(["Tide", "拾流"])).firstMatch
+        let sender = grid.cells.matching(namePredicate(["Tide Import Source"])).firstMatch
+        return receiver.exists && receiver.isHittable && sender.exists && sender.isHittable
     }
 
     func openLocalRoot() -> Bool {
+        // Save and Open use different system navigation presentations.
+        // The sixth run’s Save screenshot and AX tree showed a real
+        // “BackButton / On My iPhone” inside an empty app folder. Save was
+        // never tapped. Wait for actual navigation, not just an empty bar.
+        func saveParent() -> XCUIElement {
+            nav.buttons.matching(identifier: "BackButton")
+                .matching(namePredicate(localNames)).firstMatch
+        }
         for _ in 0..<5 {
             if isLocalProviderRoot { return true }
             let location = sidebar.cells.matching(namePredicate(localNames)).firstMatch
@@ -90,13 +104,26 @@ import XCTest
                 evidence("provider-row-tapped-no-container", failure: true)
                 return false
             }
+            let parent = saveParent()
+            if parent.exists && parent.isHittable && parent.isEnabled {
+                parent.tap()
+                guard wait(20, for: { self.isLocalProviderRoot }) else {
+                    evidence("save-parent-no-verified-local-root", failure: true)
+                    return false
+                }
+                return true
+            }
             let back = nav.buttons.matching(identifier: "DOC.navBarButton.backInHistory").firstMatch
             let browse = NSPredicate(format: "label IN %@", ["Browse", "浏览", "瀏覽"])
             let tab = app.tabBars.buttons.matching(browse).firstMatch
             if back.exists && back.isEnabled && back.isHittable { back.tap() }
             else if tab.exists && tab.isHittable { tab.tap() }
-            else { break }
-            _ = wait(4, for: { self.isLocalProviderRoot || self.sidebar.exists })
+            else {
+                guard wait(8, for: { self.isLocalProviderRoot || self.sidebar.exists ||
+                    saveParent().exists || back.exists || tab.exists }) else { break }
+                continue
+            }
+            _ = wait(4, for: { self.isLocalProviderRoot || self.sidebar.exists || saveParent().exists })
         }
         evidence("missing-local-provider-root", failure: true)
         return false
@@ -160,8 +187,18 @@ import XCTest
     func entry(stem: String, path: [[String]]) -> XCUIElement? {
         let extensionName = stem == "TidePickerWrong" ? "txt" : "tidebackup"
         let names = [stem, stem + "." + extensionName]
-        guard openFolder(path, finalChildren: names) else { return nil }
         let file = grid.cells.matching(namePredicate(names)).firstMatch
+        // Apple's directoryURL may open the exact local folder immediately;
+        // do not deliberately navigate back out of it. A matched file alone
+        // (e.g. Recents or Search) is never a folder witness. External paths
+        // still have to navigate the independent ordinary provider location.
+        let own = path == [["Tide", "拾流"], ["记录备份"]]
+        let alreadyAtTarget = own && wait(4, for: {
+            self.titleMatches(["记录备份"]) && self.grid.exists && file.exists
+        })
+        if !alreadyAtTarget {
+            guard openFolder(path, finalChildren: names) else { return nil }
+        }
         guard file.waitForExistence(timeout: 12) else {
             evidence("file-absent-in-verified-folder-" + stem, failure: true)
             return nil

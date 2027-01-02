@@ -55,6 +55,13 @@ enum RecordImportTrace {
         // RecordFiles.Selection still rejects a directory or wrong extension;
         // RecordArchive.Verified still checks the envelope before preview.
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: asCopy)
+        // On first use, if our real backup directory already exists, offer
+        // the documents themselves instead of an app-container tile. Users
+        // can still browse all providers. After any completed file choice,
+        // leave directoryURL nil and respect Files’ remembered location.
+        picker.directoryURL = RecordPickerStart.initialDirectory(
+            hasDelivered: UserDefaults.standard.bool(forKey: RecordPickerStart.didChoose),
+            ownBackups: LocalFiles.backups, accessible: LocalFiles.accessible)
         picker.modalPresentationStyle = .formSheet
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
@@ -74,6 +81,7 @@ enum RecordImportTrace {
             deliver(.failed(Failure.noSelection))
             return
         }
+        UserDefaults.standard.set(true, forKey: RecordPickerStart.didChoose)
         do {
             // Acquire the URL lease synchronously, while the provider grant
             // is delivered. Only the coordinated read/verification runs off-main.

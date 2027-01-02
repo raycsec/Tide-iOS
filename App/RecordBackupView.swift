@@ -177,8 +177,8 @@ struct RecordBackupView: View {
 
     private func showFiles(asCopy: Bool) {
         failure = nil
-        // Respect Files' remembered provider. Do not reset an external
-        // import to Tide's own Documents every time a backup exists there.
+        // The presenter may offer the existing backup directory on first
+        // use. Once a file was chosen, Files keeps its native location.
         waitingForPicker = true
         filePicker.show(asCopy: asCopy) { event in
             waitingForPicker = false
