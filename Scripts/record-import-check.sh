@@ -72,16 +72,13 @@ fi
 # while verification found the real export in the *new* container.
 device=""
 new_device() {
-    device=$(xcrun simctl create "TideImport-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$1" "$device_type" "$runtime")
     if [[ "$exact" == 1 ]]; then
-        # Bounded in the calling job; verify OS/build and the clone-free booted
-        # destination for every group before installing the app or fixtures.
-        python3 - "$device" <<'BOOT'
-import subprocess, sys
-subprocess.run(["xcrun","simctl","bootstatus",sys.argv[1],"-b"],check=True,timeout=240)
-BOOT
+        # One explicitly bound new device per group; no "booted" alias or
+        # global post-boot inventory. The child proof gates all product work.
+        device=$(python3 -B Scripts/record-runtime-proof.py create "$1")
         python3 -B Scripts/record-runtime-proof.py boot "$1" "$device"
     else
+        device=$(xcrun simctl create "TideImport-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$1" "$device_type" "$runtime")
         xcrun simctl boot "$device"
         xcrun simctl bootstatus "$device" -b
     fi

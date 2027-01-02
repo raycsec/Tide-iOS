@@ -1,7 +1,7 @@
-name: Tide exact iOS 27.3 Files acceptance
+name: Tide exact iOS 27.3 Files acceptance (targeted boot)
 on:
   push:
-    branches: [verify/tide74-ios273]
+    branches: [verify/tide74-ios273-targeted]
 permissions:
   contents: read
 concurrency:
@@ -24,9 +24,9 @@ jobs:
       - name: Confirm immutable source, host-independent admission tests and fixture SDK
         timeout-minutes: 8
         run: |
-          test "$(git rev-parse HEAD^)" = 7a187c0f2c39dec2bc05f2ee6bc0054f43f91c99
+          test "$(git rev-parse HEAD^)" = 8e56bbdf360c94bcc1f9dd63948563fa874b6b20
           test "$RUNNER_ARCH" = ARM64
-          python3 -B -m unittest discover -s Tests/RecordImport -p test_runtime273.py
+          python3 -B -m unittest discover -s Tests/RecordImport -p 'test_*runtime*.py'
           bash Scripts/record-import-check.sh fixture-typecheck
       - name: Admit the final 24C64 runtime once, only with sufficient measured disk
         timeout-minutes: 42

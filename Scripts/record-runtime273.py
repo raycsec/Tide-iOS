@@ -26,7 +26,7 @@ PHONE = "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"
 GIB = 1024**3
 DOWNLOAD_FLOOR = 40 * GIB
 TEST_FLOOR = 12 * GIB
-BRANCH = "verify/tide74-ios273"
+BRANCH = "verify/tide74-ios273-targeted"
 class Blocked(Exception):
     """Only source-defined reasons are emitted, not paths or environment dumps."""
 
@@ -153,7 +153,11 @@ def provision(report, tmp, space, inventory, run):
                 run(["xcodebuild", "-importPlatform", str(dmg)], "import", 12*60, space)
     # One bounded registration observation, never a second install or download.
     for i in range(6):
-        if installed(inventory()):
+        observed = inventory()
+        if installed(observed):
+            entry = next(r for r in observed["runtimes"] if r.get("identifier") == RUNTIME)
+            # Keep only Apple's returned identity, not bundle paths or the system inventory.
+            report["observedRuntime"] = {k: entry[k] for k in ("identifier", "version", "buildversion", "isAvailable")}
             break
         if i < 5:
             time.sleep(2)
@@ -168,7 +172,8 @@ def main():
     work = Path.cwd()
     report_file = work / "out/record-import/runtime-admission.json"
     report_file.parent.mkdir(parents=True, exist_ok=True)
-    report = {"runtimeID": RUNTIME, "expectedOS": VERSION, "expectedBuild": BUILD, "phoneType": PHONE,
+    report = {"runID": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "source": os.environ["GITHUB_SHA"], "runtimeID": RUNTIME, "expectedOS": VERSION, "expectedBuild": BUILD, "phoneType": PHONE,
               "downloadAttempts": 0, "importAttempts": 0, "stage": "host", "result": "blocked"}
     try:
         xcode = tool(["xcodebuild", "-version"])

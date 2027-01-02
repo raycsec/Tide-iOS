@@ -127,3 +127,41 @@ all executed and passed, zero failed/skipped, plus two separate genuine
 fixture-publish passes. The check emits an aggregate receipt only after all
 prior integrity and interaction gates pass. Mocked boundary tests, runtime
 registration, or successful package download **do not** count as Apple tests.
+
+### Targeted post-boot proof (candidate following run 53269138788)
+
+On that run Apple's catalog/install check registered final 27.3 build 24C64
+on the 3-core ARM standard host: 45,373,468,672 bytes free before, then
+36,255,825,920 bytes free. One download was sufficient; no separate import
+was needed. `bootstatus` for the first private device subsequently finished.
+The later global `simctl list runtimes -j` timed out after 40 seconds. **No
+product UI result** was established by this run. These disk measurements apply
+only to that host and workflow, not to a future runner or a different app.
+
+The `verify/tide74-ios273-targeted` candidate preserves pre-boot registration
+of the precise available Apple runtime (identifier, actual version and build),
+binding that observation to the Actions run ID, attempt and source commit.
+Each of six groups requests its own exact phone type and runtime via
+`simctl create` and uses its *returned* UUID. After bounded, successful
+`simctl bootstatus <UUID> -b`, it queries four non-secret values **from that
+device** with `simctl getenv <UUID> <key>`: UDID, unique device name, runtime
+version and runtime build. It does not query the host, set device environment
+values, infer a build from an SDK, or enumerate the entire registry again.
+Apple's open-source [libdispatch implementation](https://github.com/swiftlang/swift-corelibs-libdispatch/blob/main/src/init.c)
+uses `SIMULATOR_RUNTIME_BUILD_VERSION` to distinguish simulator software from
+the underlying Mac kernel. See also [Apple's simctl presentation](https://developer.apple.com/videos/play/wwdc2019/418/)
+and [Xcode's command-line tool reference](https://developer.apple.com/documentation/xcode/xcode-command-line-tool-reference).
+Availability of each target value on this precise new Xcode image still needs
+native verification. Missing/contradictory/timed-out fields block rather than
+substitute a default. A small receipt distinguishes creation, boot completion,
+the last target query, and actual matched fields; it is not a product pass.
+
+All original per-case and source-file invariants remain. Actual xcresult
+destination UUID, iOS version, OS build and architecture are independently
+checked, not replaced by the boot receipt. Cross-group destination reuse is
+still rejected. Only eight passing product cases, zero skips/failures, two
+matching fixture publishes and verified unmodified originals can finish the
+original acceptance. No change to app code, scope, 40 GiB/12 GiB limits,
+payment tier, or release policy. Run `python3 -B -m unittest discover -s
+Tests/RecordImport -p 'test_*runtime*.py'` for portable admission and target
+protocol checks: fixture executables alone are not Apple simulator results.

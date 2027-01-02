@@ -80,6 +80,7 @@ class RuntimeAdmission(unittest.TestCase):
             self.assertEqual(list(Path(tmp).iterdir()),[])
         self.assertEqual(calls,["download","import"])
         self.assertEqual((report["downloadAttempts"], report["importAttempts"]), (1,1))
+        self.assertEqual(report["observedRuntime"], REG["runtimes"][0])
 
     def test_failed_export_never_imports_or_retries(self):
         report,calls={},[]
@@ -118,14 +119,6 @@ class NativeProof(unittest.TestCase):
                                                           osBuildNumber="24C64",deviceId=uid))]
         return {"simulatorUDID":uid.lower()},r
 
-    def test_proof_of_real_boot_on_exact_device(self):
-        uid=str(uuid4()).upper()
-        devices={"devices":{admit.RUNTIME:[dict(udid=uid,isAvailable=True,state="Booted",deviceTypeIdentifier=admit.PHONE)]}}
-        self.assertEqual(proof.booted(uid,REG,devices)["simulatorUDID"],uid.lower())
-        for key,val in (("udid",str(uuid4())),("state","Shutdown"),("deviceTypeIdentifier","some-other-phone")):
-            wrong=copy.deepcopy(devices);wrong["devices"][admit.RUNTIME][0][key]=val
-            with self.assertRaises(ValueError):proof.booted(uid,REG,wrong)
-
     def test_native_totals_and_destination(self):
         uid=str(uuid4());b,r=self.fixture("ExternalFiles",uid)
         self.assertEqual(proof.result("ExternalFiles",b,r)["passed"],2)
@@ -151,7 +144,7 @@ class NativeProof(unittest.TestCase):
 
     def test_environment_and_artifact_scope(self):
         workflow=(ROOT/".github/workflows/record-import-273.yml").read_text()
-        for required in ("runs-on: xcode-27\n","branches: [verify/tide74-ios273]","github.event.repository.private == false",
+        for required in ("runs-on: xcode-27\n","branches: [verify/tide74-ios273-targeted]","github.event.repository.private == false",
                          "github.run_attempt == '1'","TIDE_EXACT_RUNTIME273: '1'","record-import-check.sh all",
                          "timeout-minutes: 180","out/record-import/","build/record-import/*.xcresult"):
             self.assertIn(required,workflow)

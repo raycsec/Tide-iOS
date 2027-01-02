@@ -2,6 +2,8 @@
 """Check exact simulator runtime/UDID and original case counts; never simulate these receipts."""
 from __future__ import annotations
 import json
+import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -20,16 +22,107 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def booted(device, runtime_data, device_data):
+def context():
+    run, attempt, sha = (os.environ.get(k, "") for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA"))
+    require(re.fullmatch(r"[1-9]\d*", run) and attempt == "1" and re.fullmatch(r"[0-9a-f]{40}", sha),
+            "Invalid run context")
+    return {"runID": run, "attempt": attempt, "source": sha}
+
+
+def admitted(root, ctx):
+    admission = json.loads((root / "runtime-admission.json").read_text())
+    require(all(admission.get(k) == v for k, v in ctx.items()) and admission.get("result") == "runtime-registered",
+            "No same-run admission")
+    reg = admission.get("observedRuntime", {})
+    require(reg.get("isAvailable") is True and reg.get("identifier") == RUNTIME and
+            reg.get("version") == VERSION and reg.get("buildversion") == BUILD and
+            admission.get("phoneType") == PHONE and admission.get("architecture") == "arm64",
+            "Registration did not observe the exact phone runtime")
+    return reg
+
+
+def simctl(args, *, timeout, stage, stream=False):
+    # Never set device identity from the host environment. Only named, nonsecret
+    # keys are queried, and diagnostic errors do not copy environment dumps.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("SIMCTL_CHILD_", "SIMULATOR_"))}
+    try:
+        r = subprocess.run(["xcrun", "simctl", *args], stdin=subprocess.DEVNULL,
+                           stdout=None if stream else subprocess.PIPE, stderr=None,
+                           text=True, encoding="utf-8", errors="strict", env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise ValueError(f"{stage}: timed out after {timeout}s") from e
+    require(r.returncode == 0, f"{stage}: nonzero exit {r.returncode}")
+    return "" if stream else r.stdout.strip()
+
+
+def write_record(path, value, *, exclusive=False):
+    # Same job, serial groups; a stale prior attempt cannot be counted as this one.
+    with path.open("x" if exclusive else "w", encoding="utf-8") as out:
+        json.dump(value, out, indent=2)
+        out.write("\n")
+
+
+def create_device(root, group, *, call=simctl):
+    require(group in GROUPS, "Unknown group")
+    ctx = context()
+    runtime = admitted(root, ctx)["identifier"]
+    path = root / (group + "-created.json")
+    require(not path.exists(), "This group already has a created device")
+    name = f"TideImport-{ctx['runID']}-{ctx['attempt']}-{group}"
+    uid = str(UUID(call(["create", name, PHONE, runtime], timeout=90, stage="create")))
+    write_record(path, {**ctx, "group": group, "simulatorUDID": uid, "name": name,
+                        "requestedType": PHONE, "requestedRuntime": runtime}, exclusive=True)
+    return uid
+
+
+def prove_boot(root, group, device, *, call=simctl):
+    require(group in GROUPS, "Unknown group")
+    ctx = context()
+    registration = admitted(root, ctx)
     uid = str(UUID(device))
-    runtimes = [r for r in runtime_data["runtimes"] if r.get("identifier") == RUNTIME]
-    require(len(runtimes) == 1 and runtimes[0].get("version") == VERSION
-            and runtimes[0].get("buildversion") == BUILD and runtimes[0].get("isAvailable") is True,
-            "Incorrect, ambiguous or unavailable runtime")
-    devices = [d for d in device_data["devices"].get(RUNTIME, []) if d.get("udid", "").lower() == uid]
-    require(len(devices) == 1 and devices[0].get("state") == "Booted" and devices[0].get("isAvailable") is True
-            and devices[0].get("deviceTypeIdentifier") == PHONE, "Device did not boot on the admitted runtime")
-    return {"simulatorUDID": uid, "runtimeID": RUNTIME, "osVersion": VERSION, "osBuild": BUILD, "phoneType": PHONE}
+    created = json.loads((root / (group + "-created.json")).read_text())
+    require(created == {**ctx, "group": group, "simulatorUDID": uid,
+                        "name": f"TideImport-{ctx['runID']}-{ctx['attempt']}-{group}",
+                        "requestedType": PHONE, "requestedRuntime": registration["identifier"]},
+            "Creation identity, run or destination mismatch")
+    receipt_file = root / (group + "-boot.json")
+    progress_file = root / (group + "-boot-stage.json")
+    require(not receipt_file.exists() and not progress_file.exists(), "Previous probe for this group")
+    progress = {**ctx, "group": group, "simulatorUDID": uid, "bootstatusCompleted": False,
+                "verifiedFields": [], "result": "not-yet-verified", "stage": "bootstatus"}
+    write_record(progress_file, progress, exclusive=True)
+    try:
+        call(["bootstatus", uid, "-b"], timeout=240, stage="bootstatus", stream=True)
+        progress["bootstatusCompleted"] = True
+        values = {}
+        # Each command addresses this exact created UUID. Missing/timeout/wrong
+        # build is a BLOCK, never a substitute SDK/host/"booted" alias or retry.
+        for key, expected in (("SIMULATOR_UDID", uid), ("SIMULATOR_DEVICE_NAME", created["name"]),
+                              ("SIMULATOR_RUNTIME_VERSION", registration["version"]),
+                              ("SIMULATOR_RUNTIME_BUILD_VERSION", registration["buildversion"])):
+            progress["stage"] = "getenv:" + key
+            write_record(progress_file, progress)
+            observed = call(["getenv", uid, key], timeout=45, stage=progress["stage"])
+            require(bool(observed), "Target did not report " + key)
+            if key == "SIMULATOR_UDID":
+                observed = str(UUID(observed))
+            require(observed == expected, "Incorrect target " + key)
+            values[key] = observed
+            progress["verifiedFields"].append(key)
+        receipt = {**ctx, "group": group, "simulatorUDID": values["SIMULATOR_UDID"],
+                   "runtimeID": registration["identifier"], "phoneType": created["requestedType"],
+                   "osVersion": values["SIMULATOR_RUNTIME_VERSION"],
+                   "osBuild": values["SIMULATOR_RUNTIME_BUILD_VERSION"],
+                   "deviceName": values["SIMULATOR_DEVICE_NAME"], "evidence": "target-getenv-after-bootstatus"}
+        write_record(receipt_file, receipt, exclusive=True)
+        progress.update(stage="target-identity-verified", result="verified")
+        print(json.dumps(receipt))
+    except (OSError, ValueError) as exc:
+        progress["result"] = "blocked:" + type(exc).__name__
+        raise
+    finally:
+        write_record(progress_file, progress)
 
 
 def result(label, receipt, report):
@@ -74,15 +167,19 @@ def output(path, obj):
 def main(argv):
     root = Path("out/record-import")
     mode = argv[1]
-    if mode == "boot":
-        label, uid = argv[2:]
-        def fetch(kind):
-            return json.loads(subprocess.check_output(["xcrun", "simctl", "list", kind, "-j"], timeout=40))
-        output(root / (label + "-boot.json"), booted(uid, fetch("runtimes"), fetch("devices")))
+    if mode == "create":
+        # The shell consumes just this UUID, not a human-readable status line.
+        print(create_device(root, argv[2]))
+    elif mode == "boot":
+        prove_boot(root, argv[2], argv[3])
     elif mode == "result":
         label, group = argv[2:]
         require(label in GROUPS | SETUP and group in GROUPS, "Unexpected test group")
         receipt = json.loads((root / (group + "-boot.json")).read_text())
+        require(receipt.get("evidence") == "target-getenv-after-bootstatus" and
+                receipt.get("group") == group and receipt.get("osVersion") == VERSION and
+                receipt.get("osBuild") == BUILD and
+                all(receipt.get(k) == v for k, v in context().items()), "Missing current targeted boot proof")
         raw = subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary",
                                        "--path", "build/record-import/" + label + ".xcresult"], timeout=120)
         report = json.loads(raw)
